@@ -35,14 +35,6 @@ def _pt2_with_calc() -> Atoms:
     return atoms
 
 
-def _records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
-    return [
-        record
-        for record in caplog.records
-        if record.name == _SIMPLE_GO_LOGGER and record.levelno == level
-    ]
-
-
 def test_simple_go_verbosity_zero_emits_no_info_logs(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, rng: Generator
 ) -> None:
@@ -57,8 +49,11 @@ def test_simple_go_verbosity_zero_emits_no_info_logs(
 
     assert len(minima) == 1
     assert len(minima[0][1]) == 2
-    assert not _records(caplog, logging.INFO)
-    assert not _records(caplog, logging.DEBUG)
+    assert not [
+        r
+        for r in caplog.records
+        if r.name == _SIMPLE_GO_LOGGER and r.levelno in (logging.INFO, logging.DEBUG)
+    ]
 
 
 def test_simple_go_verbosity_one_emits_info_logs(
@@ -73,7 +68,11 @@ def test_simple_go_verbosity_one_emits_info_logs(
             verbosity=1,
         )
 
-    messages = [record.getMessage() for record in _records(caplog, logging.INFO)]
+    messages = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == _SIMPLE_GO_LOGGER and r.levelno == logging.INFO
+    ]
     assert any("simple optimization" in msg for msg in messages)
 
 

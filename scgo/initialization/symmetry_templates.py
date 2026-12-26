@@ -19,6 +19,7 @@ from ase import Atoms
 from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.initialization.atomic_radii import (
     resolve_steric_floor,
+    symbols_to_atomic_numbers,
 )
 from scgo.initialization.geometry_helpers import (
     reorder_cluster_to_composition,
@@ -28,7 +29,6 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
 )
 from scgo.symmetry.assembly import (
-    _symbols_to_z,
     build_wyckoff_cluster,
     has_enumerable_wyckoff_plans,
 )
@@ -69,20 +69,6 @@ _PACK_DISCOVERY_MAX_ATOMS = 60
 _SEED_RETRY_OFFSETS = (0, 1)
 
 
-def _wyckoff_plan_exists(point_group: str, composition: Sequence[str]) -> bool:
-    """True when ``point_group`` admits at least one Wyckoff plan for ``composition``."""
-    if point_group == "Kh":
-        return len(composition) == 1
-    if point_group in ("Cinfv", "Dinfh"):
-        return len(composition) >= 2
-    try:
-        sites = cached_wyckoff_positions(point_group)
-        zs = _symbols_to_z(list(composition))
-    except (RuntimeError, TypeError, ValueError):
-        return False
-    return has_enumerable_wyckoff_plans(sites, zs)
-
-
 def symmetry_template_type(point_group: str) -> str:
     """Return the ``template_type`` string for a symmetry-assembled seed."""
     return f"{_TYPE_PREFIX}{require_point_group_label(point_group)}"
@@ -110,7 +96,7 @@ def _discovery_groups(composition: Sequence[str] | int) -> tuple[str, ...]:
     else:
         comp_list = list(composition)
         n_atoms = len(comp_list)
-        zs = _symbols_to_z(comp_list) if n_atoms > 1 else None
+        zs = symbols_to_atomic_numbers(comp_list) if n_atoms > 1 else None
         n_species = len(set(comp_list))
     if n_atoms <= 1:
         return ()
@@ -191,7 +177,19 @@ def generate_symmetry_template_for_group(
 
     def _try_offsets(offsets: Sequence[int]) -> Atoms | None:
         canonical_list = list(canonical_comp)
-        if not _wyckoff_plan_exists(pg, canonical_list):
+        if pg == "Kh":
+            plan_ok = len(canonical_list) == 1
+        elif pg in ("Cinfv", "Dinfh"):
+            plan_ok = len(canonical_list) >= 2
+        else:
+            try:
+                plan_ok = has_enumerable_wyckoff_plans(
+                    cached_wyckoff_positions(pg),
+                    symbols_to_atomic_numbers(canonical_list),
+                )
+            except (RuntimeError, TypeError, ValueError):
+                plan_ok = False
+        if not plan_ok:
             return None
         base_seed = _stable_rng_seed(pg, canonical_list)
         atoms: Atoms | None = None

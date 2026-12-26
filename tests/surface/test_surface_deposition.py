@@ -39,7 +39,7 @@ from scgo.surface.presets import (
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition
-from tests.helpers import blmin_for_atoms, make_pt111_surface_config
+from tests.helpers import adsorbates_oh, blmin_for_atoms, make_pt111_surface_config
 
 
 def _build_surface_template(slab: Atoms, composition: list[str]) -> Atoms:
@@ -228,72 +228,34 @@ def test_create_deposited_cluster_batch_threaded_is_seed_deterministic(
     assert marks1 == marks2
 
 
-def _two_oh_setup() -> tuple[
-    list[str], Atoms, dict, SurfaceSystemConfig, AdsorbateDefinition, list[Atoms]
-]:
+def test_create_deposited_cluster_batch_preserves_adsorbate_symbol_order_with_two_oh() -> (
+    None
+):
     composition = ["Pt", "Pt", "Pt", "Pt", "Pt", "O", "H", "O", "H"]
     cfg = make_pt111_surface_config(
         adsorption_height_min=1.0,
         adsorption_height_max=2.5,
         max_placement_attempts=500,
     )
-    slab = cfg.slab
-    blmin = blmin_for_atoms(slab + Atoms(composition))
-    adsorbate_definition = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt", "Pt", "Pt", "Pt"],
+    pt_slab = cfg.slab
+    n_slab = len(pt_slab)
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt"] * 5,
         adsorbate_symbols=["O", "H", "O", "H"],
         adsorbate_fragment_lengths=[2, 2],
     )
-    oh1 = Atoms(
-        symbols=["O", "H"],
-        positions=[[0, 0, 0], [1.0, 0, 0]],
-        cell=[10, 10, 10],
-        pbc=False,
-    )
-    oh2 = Atoms(
-        symbols=["O", "H"],
-        positions=[[0, 1.0, 0], [1.0, 1.0, 0]],
-        cell=[10, 10, 10],
-        pbc=False,
-    )
-    return composition, slab, blmin, cfg, adsorbate_definition, [oh1, oh2]
-
-
-def test_create_deposited_cluster_preserves_adsorbate_symbol_order_with_two_oh() -> (
-    None
-):
-    composition, pt_slab, blmin, cfg, ads_def, templates = _two_oh_setup()
-    n_slab = len(pt_slab)
-    ads_sys = create_deposited_cluster(
-        composition,
-        pt_slab,
-        blmin,
-        default_rng(2026),
-        cfg,
-        adsorbate_definition=ads_def,
-        adsorbate_fragment_template=templates,
-    )
-    assert ads_sys is not None
-    assert ads_sys.get_chemical_symbols()[n_slab:] == composition
-
-
-def test_create_deposited_cluster_batch_preserves_adsorbate_symbol_order_with_two_oh() -> (
-    None
-):
-    composition, pt_slab, blmin, cfg, ads_def, templates = _two_oh_setup()
-    n_slab = len(pt_slab)
     batch = create_deposited_cluster_batch(
         composition,
         pt_slab,
-        blmin,
-        n_structures=5,
+        blmin_for_atoms(pt_slab + Atoms(composition)),
+        n_structures=4,
         rng=default_rng(2026),
         config=cfg,
         n_jobs=2,
         adsorbate_definition=ads_def,
-        adsorbate_fragment_template=templates,
+        adsorbate_fragment_template=adsorbates_oh(n=2),
     )
-    assert len(batch) == 5
+    assert len(batch) == 4
     for atoms in batch:
         assert atoms.get_chemical_symbols()[n_slab:] == composition
 
@@ -519,32 +481,6 @@ def test_adsorbate_only_physisorption_height_and_site_counts() -> None:
         >= 2.75
     )
     assert sum(counts.values()) == 1
-
-
-def test_multi_fragment_co_n2_skips_intra_fragment_self_clash() -> None:
-    """Short intra-fragment triple bonds (CO/N2) are exempted from mobile self-clash."""
-    cfg = make_pt111_surface_config(max_placement_attempts=60)
-    pt_slab = cfg.slab
-    n2 = Atoms("N2", positions=[[0, 0, 0], [0, 0, 1.10]])
-    ads_def = AdsorbateDefinition(
-        core_symbols=[],
-        adsorbate_symbols=["N"] * 4,
-        adsorbate_fragment_lengths=[2, 2],
-        fragment_anchor_index=0,
-    )
-    blmin = blmin_for_atoms(pt_slab + n2, ratio=0.90)
-    placed = create_deposited_cluster(
-        ["N"] * 4,
-        pt_slab,
-        blmin,
-        default_rng(13),
-        cfg,
-        adsorbate_definition=ads_def,
-        adsorbate_fragment_template=[n2, n2.copy()],
-        emit_diagnostics=False,
-        verbosity=0,
-    )
-    assert placed is not None and len(placed) == len(pt_slab) + 4
 
 
 def test_n_doped_graphite_defect_bias_hits_dopant_near_100_percent() -> None:

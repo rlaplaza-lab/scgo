@@ -8,7 +8,6 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from ase import Atoms
 from ase.calculators.emt import EMT
 
 from scgo.surface.config import SurfaceSystemConfig
@@ -288,49 +287,6 @@ def single_atom():
 def pt2_with_calc():
     """Create a Pt2 dimer with EMT calculator attached."""
     return create_test_atoms("Pt2", positions=PT2_DIMER_POSITIONS, calc=EMT())
-
-
-@pytest.fixture
-def test_database(tmp_path):
-    """Create a temporary database with sample structures.
-
-    Provides a database path with pre-populated test structures:
-    - Pt2 dimer (energy=-10.0)
-    - Pt3 triangle (energy=-15.0)
-    - Au2 dimer (energy=-8.0)
-    """
-    from ase.db import connect
-
-    db_path = tmp_path / "test.db"
-    with connect(str(db_path)) as db:
-        pt2 = Atoms("Pt2", positions=PT2_DIMER_POSITIONS)
-        db.write(
-            pt2,
-            relaxed=True,
-            key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-            gaid=1,
-        )
-
-        pt3 = Atoms("Pt3", positions=PT3_TRIANGLE_POSITIONS)
-        db.write(
-            pt3,
-            relaxed=True,
-            key_value_pairs={"raw_score": -15.0, "final_unique_minimum": True},
-            gaid=2,
-        )
-
-        au2 = Atoms("Au2", positions=[[0, 0, 0], [2.8, 0, 0]])
-        db.write(
-            au2,
-            relaxed=True,
-            key_value_pairs={"raw_score": -8.0, "final_unique_minimum": True},
-            gaid=3,
-        )
-
-    from scgo.metadata.db_stamp import stamp_db
-
-    stamp_db(db_path)
-    return str(db_path)
 
 
 def _needs_initialization_cache_isolation(request: pytest.FixtureRequest) -> bool:

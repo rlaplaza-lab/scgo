@@ -441,13 +441,13 @@ def _compute_sorted_dist_list(
         positions_arr = all_pos[start:stop]
         numbers = all_numbers[start:stop]
 
-    # Honor ``mic`` literally so GA uniqueness and Pure stay coherent when
-    # callers pass mic=False on periodic cells (e.g. comparator_use_mic=False).
+    # Honor ``mic`` literally when PBC is present; skip MIC matrix when non-periodic.
+    effective_mic = bool(mic) and bool(np.any(atoms.pbc))
     all_d = (
         pairwise_distances(
             positions_arr, cell=atoms.cell.array, pbc=atoms.pbc, use_mic=True
         )
-        if bool(mic)
+        if effective_mic
         else None
     )
     _, _, pair_cor = _intra_species_distances(positions_arr, numbers, full_mic_d=all_d)
@@ -527,8 +527,9 @@ def _compute_block_distance_units(
     """
     positions = atoms.arrays["positions"]
     numbers = atoms.arrays["numbers"]
-    cell = atoms.cell.array if mic else None
     pbc = tuple(bool(x) for x in atoms.pbc)
+    effective_mic = bool(mic) and any(pbc)
+    cell = atoms.cell.array if effective_mic else None
 
     block_indices = blocks._idx_arrays
     sub_positions = [positions[idx] for idx in block_indices]
@@ -538,7 +539,7 @@ def _compute_block_distance_units(
     # atoms (blocks are pairwise disjoint) and slice per-species subsets from it.
     full_mic_d: np.ndarray | None = None
     block_offsets: list[int] = []
-    if mic:
+    if effective_mic:
         off = 0
         for idx in block_indices:
             block_offsets.append(off)
@@ -623,7 +624,7 @@ def _get_mobile_atom_indices(atoms: Atoms) -> np.ndarray:
     if not fixed or len(fixed) >= n_atoms:
         return np.arange(n_atoms, dtype=int)
     fixed_mask = np.zeros(n_atoms, dtype=bool)
-    fixed_mask[sorted(fixed)] = True
+    fixed_mask[list(fixed)] = True
     return np.flatnonzero(~fixed_mask).astype(int, copy=False)
 
 
@@ -887,7 +888,7 @@ class PureInteratomicDistanceComparator:
         block_sizes = [len(arr) for arr in idx_arrays]
         total_cum_diff = 0.0
         max_diff = 0.0
-        for key, c1 in iter_ordered_units(units1):
+        for key, c1 in units1.items():
             c2 = units2.get(key)
             if c2 is None or len(c1) != len(c2):
                 raise SCGOValidationError(
@@ -1021,8 +1022,13 @@ def uniqueness_settings_from_mapping(
     weights_raw = params.get("comparator_component_weights")
     weights: dict[str, float] | None = None
     if weights_raw is not None:
+        if not isinstance(weights_raw, Mapping):
+            raise SCGOValidationError(
+                "comparator_component_weights must be a mapping or None, "
+                f"got {type(weights_raw).__name__}."
+            )
         weights = {}
-        for role_raw, weight in dict(weights_raw).items():
+        for role_raw, weight in weights_raw.items():
             role = _validate_block_role(str(role_raw))
             weights[role] = _validate_non_negative_weight(
                 f"comparator_component_weights[{role!r}]", weight

@@ -38,6 +38,15 @@ POPULATION_OFFSET = 3
 POPULATION_SLOPE = 35.0
 POPULATION_MIN = 3
 POPULATION_MAX = 1000
+_SOFT_DOF_FRAG_WEIGHT = 6.0
+_SOFT_DOF_ADS_ATOM_WEIGHT = 1.5
+_SOFT_DOF_SURF_MOB_WEIGHT = 3.5
+_RELAX_TOL_LOG_COEFF = 0.35
+_RELAX_EXTRA_DOF_BASE = 18.0
+_RELAX_EXTRA_DOF_SURF_MULT = 3.5
+_RELAX_EXTRA_DOF_GAS_MULT = 1.8
+_BUDGET_COMPARE_TOL = 1e-6
+_BUDGET_CEIL_EPS = 1e-9
 
 
 def _scale_by_atom_count(
@@ -77,15 +86,19 @@ def auto_niter_local_relaxation(
         n_frags = len(frag_lens)
         n_ads_atoms = len(getattr(adsorbate_definition, "adsorbate_symbols", ()))
     soft_dof = (
-        6.0 * float(n_frags)
-        + 1.5 * float(n_ads_atoms)
-        + (3.5 * float(n_mob) if uses_surf else 0.0)
+        _SOFT_DOF_FRAG_WEIGHT * float(n_frags)
+        + _SOFT_DOF_ADS_ATOM_WEIGHT * float(n_ads_atoms)
+        + (_SOFT_DOF_SURF_MOB_WEIGHT * float(n_mob) if uses_surf else 0.0)
     )
     f_eff = max(MIN_FMAX_FLOOR_EV_A, float(fmax))
-    tol_factor = 1.0 + 0.35 * max(0.0, log(DEFAULT_FMAX_THRESHOLD / f_eff))
+    tol_factor = 1.0 + _RELAX_TOL_LOG_COEFF * max(
+        0.0, log(DEFAULT_FMAX_THRESHOLD / f_eff)
+    )
     base_raw = float(base) + float(scaling) * log1p(n_mob)
     extra_dof_steps = (
-        18.0 * sqrt(max(0.0, soft_dof)) * (3.5 if uses_surf else 1.8)
+        _RELAX_EXTRA_DOF_BASE
+        * sqrt(max(0.0, soft_dof))
+        * (_RELAX_EXTRA_DOF_SURF_MULT if uses_surf else _RELAX_EXTRA_DOF_GAS_MULT)
         if soft_dof > 0.0
         else 0.0
     )
@@ -384,13 +397,17 @@ def _split_slots(evaluations: float, floor: int) -> tuple[int, int, bool]:
     """Split a slot budget into population and generations."""
     floor = max(POPULATION_MIN, min(MAX_GENERATIONS, floor))
     budget = min(float(evaluations), float(_MAX_SLOTS))
-    if budget <= float(floor * floor) + 1e-6:
+    if budget <= float(floor * floor) + _BUDGET_COMPARE_TOL:
         return floor, floor, False
-    population = min(MAX_POPULATION, max(floor, ceil(budget / floor - 1e-9)))
+    population = min(
+        MAX_POPULATION, max(floor, ceil(budget / floor - _BUDGET_CEIL_EPS))
+    )
     generations = floor
     raised = False
-    if population * generations + 1e-6 < budget:
-        generations = min(MAX_GENERATIONS, max(floor, ceil(budget / population - 1e-9)))
+    if population * generations + _BUDGET_COMPARE_TOL < budget:
+        generations = min(
+            MAX_GENERATIONS, max(floor, ceil(budget / population - _BUDGET_CEIL_EPS))
+        )
         raised = generations > floor
     return population, generations, raised
 

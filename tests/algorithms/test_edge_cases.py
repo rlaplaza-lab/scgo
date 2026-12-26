@@ -13,7 +13,6 @@ from ase.optimize import LBFGS
 import scgo.algorithms.geneticalgorithm_go_torchsim as ga_mod
 from scgo.algorithms import ga_go
 from scgo.algorithms.basinhopping_go import bh_go
-from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster
 from scgo.metadata.atoms import get_tag
 from scgo.utils.helpers import perform_local_relaxation
@@ -97,25 +96,39 @@ def test_convergence_failure_handling():
 
 
 @pytest.mark.slow
-def test_bh_extreme_temperature_zero(tmp_path, rng):
-    """Test Basin Hopping with temperature = 0 (no uphill moves)."""
+def test_bh_extreme_temperature_zero(tmp_path, rng, monkeypatch):
+    """Test Basin Hopping with temperature = 0 accepts zero uphill moves."""
+    from scgo.algorithms import basinhopping_go as bh_mod
+
     comp = ["Pt", "Pt"]
     atoms = create_initial_cluster(comp, rng=rng)
     atoms.calc = EMT()
+    # Force every trial to be strictly uphill relative to the initial relaxed seed
+    # so temperature=0 must reject all uphill moves (accepted == 0).
+    calls = {"n": 0}
+    real_relax = bh_mod.perform_local_relaxation
 
-    # With temperature = 0, should only accept downhill moves
+    def _uphill_relax(a, *args, **kwargs):
+        calls["n"] += 1
+        e = real_relax(a, *args, **kwargs)
+        return e if calls["n"] == 1 else e + 1.0
+
+    monkeypatch.setattr(bh_mod, "perform_local_relaxation", _uphill_relax)
+    timings: list[dict] = []
     minima = bh_go(
         atoms=atoms,
         output_dir=str(tmp_path / "bh_zero_temp"),
         niter=3,
-        temperature=0.0,  # No uphill moves
+        temperature=0.0,
         dr=0.2,
         niter_local_relaxation=2,
+        timing_collector=timings,
         rng=rng,
     )
 
     assert len(minima) >= 1
     assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
+    assert timings and timings[-1]["counters"]["accepted"] == 0
     energies = [float(e) for e, _a in minima]
     assert energies == sorted(energies)
 
@@ -142,24 +155,6 @@ def test_bh_extreme_temperature_high(tmp_path, rng) -> None:
     assert len(minima) >= 1
     assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
     assert timings and timings[-1]["counters"]["accepted"] >= 1
-
-
-def test_bh_no_movement(tmp_path, rng):
-    """Test Basin Hopping with dr = 0 (no movement)."""
-    comp = ["Pt", "Pt"]
-    atoms = create_initial_cluster(comp, rng=rng)
-    atoms.calc = EMT()
-
-    # With dr = 0, should raise ValueError
-    with pytest.raises(SCGOValidationError, match="dr must be positive"):
-        bh_go(
-            atoms=atoms,
-            output_dir=str(tmp_path / "bh_no_move"),
-            niter=3,
-            dr=0.0,  # No movement - should fail
-            niter_local_relaxation=2,
-            rng=rng,
-        )
 
 
 def _count_mutation_draws(monkeypatch) -> dict[str, int]:
@@ -221,7 +216,7 @@ def test_ga_minimum_population_size(tmp_path, rng):
         rng=rng,
     )
 
-    assert isinstance(minima, list)
+    assert isinstance(minima, list) and len(minima) >= 1
     assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
 
 

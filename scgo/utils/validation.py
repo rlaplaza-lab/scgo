@@ -27,14 +27,7 @@ def validation_context_prefix(context: str | None) -> str:
 
 
 def validate_atoms(atoms: Atoms) -> None:
-    """Validate that atoms is a valid ASE Atoms object.
-
-    Args:
-        atoms: Object to validate.
-
-    Raises:
-        SCGOValidationError: If atoms is not an Atoms instance.
-    """
+    """Validate that ``atoms`` is an ASE ``Atoms`` instance."""
     if not isinstance(atoms, Atoms):
         raise SCGOValidationError("Input 'atoms' must be an ASE Atoms object.")
 
@@ -43,19 +36,7 @@ def validate_calculator_attached(
     atoms: Atoms,
     algorithm_name: str,
 ) -> Calculator:
-    """Validate that atoms has a calculator attached.
-
-    Args:
-        atoms: Atoms object to check.
-        algorithm_name: Name of algorithm for error message (e.g., "basin hopping",
-            "genetic algorithm").
-
-    Returns:
-        The calculator instance.
-
-    Raises:
-        SCGOValidationError: If calculator is not attached.
-    """
+    """Return ``atoms.calc`` or raise if no calculator is attached."""
     calculator = atoms.calc
     if calculator is None:
         raise SCGOValidationError(
@@ -65,17 +46,7 @@ def validate_calculator_attached(
 
 
 def validate_positive(name: str, value: float, strict: bool = False) -> None:
-    """Validate that a numeric value is positive.
-
-    Args:
-        name: Name of parameter for error message.
-        value: Value to validate.
-        strict: If True, value must be > 0. If False, value must be >= 0.
-
-    Raises:
-        SCGOValidationError: If value is not a finite real number or is not
-            positive (or negative when ``strict`` is False).
-    """
+    """Validate that ``value`` is a finite real number (> 0 if ``strict``, else >= 0)."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise SCGOValidationError(
             f"{name} must be a real number, got {type(value).__name__}"
@@ -123,17 +94,7 @@ def validate_in_range(
     min_val: float,
     max_val: float,
 ) -> None:
-    """Validate that a value is within a specified range.
-
-    Args:
-        name: Name of parameter for error message.
-        value: Value to validate.
-        min_val: Minimum allowed value (inclusive).
-        max_val: Maximum allowed value (inclusive).
-
-    Raises:
-        SCGOValidationError: If value is outside the range.
-    """
+    """Validate that ``value`` is a real number in ``[min_val, max_val]``."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise SCGOValidationError(
             f"{name} must be a real number, got {type(value).__name__}"
@@ -145,39 +106,25 @@ def validate_in_range(
 
 
 def validate_integer(name: str, value: Any, strict: bool = True) -> None:
-    """Validate that a value is an integer.
-
-    Args:
-        name: Name of parameter for error message.
-        value: Value to validate.
-        strict: If True, must be an integral type (non-bool). If False, allows
-            finite int-like floats (e.g., 5.0).
-
-    Raises:
-        SCGOValidationError: If value is not an integer.
-    """
+    """Validate that ``value`` is an integer (or finite int-like real if ``strict=False``)."""
     if strict:
-        try:
-            validate_int_bounds(name, value)
-        except SCGOValidationError as exc:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, numbers.Integral
+        ):
             raise SCGOValidationError(
                 f"Input '{name}' must be an integer, got {type(value).__name__}"
-            ) from exc
+            )
         return
-    if isinstance(value, (bool, np.bool_)):
+    if not isinstance(value, numbers.Real):
         raise SCGOValidationError(
             f"Input '{name}' must be an integer, got {type(value).__name__}"
         )
-    if isinstance(value, numbers.Integral):
-        return
-    if not (
-        isinstance(value, numbers.Real)
-        and math.isfinite(float(value))
-        and float(value).is_integer()
-    ):
+    try:
+        as_int_like(name, value)
+    except SCGOValidationError as exc:
         raise SCGOValidationError(
             f"Input '{name}' must be an integer, got {type(value).__name__}"
-        )
+        ) from exc
 
 
 def validate_int_bounds(
@@ -238,16 +185,7 @@ def validate_in_choices(
     value: Any,
     choices: list[str] | tuple[str, ...],
 ) -> None:
-    """Validate that a value is one of the allowed choices.
-
-    Args:
-        name: Name of parameter for error message.
-        value: Value to validate.
-        choices: List or tuple of allowed string values.
-
-    Raises:
-        SCGOValidationError: If value is not in choices.
-    """
+    """Validate that ``value`` is one of ``choices``."""
     if value not in choices:
         choices_str = ", ".join(f"'{c}'" for c in choices)
         raise SCGOValidationError(
@@ -275,19 +213,7 @@ def validate_composition(
     allow_empty: bool = False,
     allow_tuple: bool = False,
 ) -> None:
-    """Validate that composition is a valid list/tuple of atomic symbols.
-
-    Args:
-        composition: Composition to validate.
-        allow_empty: If True, empty composition is valid. If False, raises
-            SCGOValidationError.
-        allow_tuple: If True, accepts both list and tuple. If False, only
-            accepts list.
-
-    Raises:
-        SCGOValidationError: If composition is None, is not a list/tuple, is
-            empty (when allow_empty=False), or contains non-string elements.
-    """
+    """Validate that ``composition`` is a list (or tuple if allowed) of valid element symbols."""
     if composition is None:
         raise SCGOValidationError("composition cannot be None")
 
@@ -314,10 +240,11 @@ def validate_safe_path_segment(value: Any, label: str) -> str:
         raise SCGOValidationError(
             f"Invalid {label}: must be a string, got {type(value).__name__}"
         )
+    stripped = value.strip()
     if (
-        not value
-        or not value.strip()
-        or value.strip() in (".", "..")
+        not stripped
+        or stripped == "."
+        or ".." in value
         or "/" in value
         or "\\" in value
         or "\x00" in value

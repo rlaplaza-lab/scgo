@@ -121,42 +121,7 @@ def simple_go(
     logfile: str | None = None,
     trajectory: str | None = None,
 ) -> list[tuple[float, Atoms]]:
-    """Simple local optimization for 1-2 atom clusters.
-
-    Performs a single local optimization without Basin Hopping iterations.
-
-    Args:
-        atoms: Initial Atoms object representing the cluster. Calculator must be attached.
-        output_dir: Directory where ASE database will be stored.
-        rng: Random number generator (numpy.random.Generator). Required. Used to
-            break a degenerate (coincident-atom) starting geometry reproducibly.
-        niter: Accepted for signature parity with the other optimizers and
-            ignored; exactly one local relaxation is performed. Default 1.
-        fmax: Maximum force criterion for convergence (eV/Å). Default 0.05.
-        niter_local_relaxation: Maximum steps for each local relaxation. Default 250.
-        optimizer: ASE optimizer class (e.g., BFGS) for local relaxations. Default LBFGS.
-        verbosity: Verbosity level (0=quiet, 1=normal, 2=debug, 3=trace). Default 1.
-            Gates the progress/diagnostic logging emitted by this function.
-        run_id: Optional run id for database provenance (same as other optimizers).
-        clean: If True, remove an existing database in the trial directory.
-        system_type: Structural gate system type (default ``gas_cluster``).
-        logfile: Optional ASE optimizer logfile path.
-        trajectory: Optional ASE optimizer trajectory path.
-
-    Returns:
-        List of (energy, Atoms) tuples for local minima found. With
-        ``clean=False``, this is every relaxed row already in the trial
-        database (same ``get_all_relaxed_candidates`` +
-        :func:`~scgo.utils.helpers.extract_minima_from_database` contract as
-        BH/GA), so prior runs in the same ``.db`` can appear alongside the
-        structure just optimized. Downstream ``run_trials`` dedupes via
-        :func:`~scgo.utils.helpers.filter_unique_minima`. Typically a single
-        structure when ``clean=True`` or the DB is empty.
-
-    Raises:
-        SCGOValidationError: If atoms is not an ASE Atoms object, no calculator
-            is attached, fmax is not positive, or the cluster is not 1-2 atoms.
-    """
+    """Single local optimization for 1-2 atom clusters (returns all relaxed DB minima)."""
     validate_atoms(atoms)
     calculator = validate_calculator_attached(atoms, "simple optimization")
     validate_positive("fmax", fmax, strict=True)

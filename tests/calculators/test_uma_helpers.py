@@ -6,6 +6,8 @@ from typing import Any, cast
 
 import pytest
 
+from tests.calculators.conftest import make_dummy_torchsim_model, patch_module_tree
+
 
 def test_uma_class_and_registry() -> None:
     from ase.calculators.calculator import Calculator
@@ -78,9 +80,6 @@ def test_uma_calculator_stores_resolved_device_and_inference_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Explicit ``device="cpu"`` and ``inference_settings`` must be forwarded."""
-    import sys
-    from types import ModuleType
-
     from scgo.calculators import uma_helpers as uh
 
     class _FakeInner:
@@ -105,11 +104,10 @@ def test_uma_calculator_stores_resolved_device_and_inference_settings(
                 device=device,
             )
 
-    fake_fc = ModuleType("fairchem")
-    fake_fc_core = ModuleType("fairchem.core")
-    fake_fc_core.FAIRChemCalculator = _FakeFairChemCalculator  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fairchem", fake_fc)
-    monkeypatch.setitem(sys.modules, "fairchem.core", fake_fc_core)
+    patch_module_tree(
+        monkeypatch,
+        {"fairchem.core": {"FAIRChemCalculator": _FakeFairChemCalculator}},
+    )
     monkeypatch.setattr(uh, "ensure_mace_uma_not_both_installed", lambda: None)
 
     calc = uh.UMA(
@@ -245,26 +243,16 @@ def test_fairchem_relaxer_populates_omol_spin_and_explicit_charge_spin() -> None
     """FairChem SimState prep must default omol spin=1 and forward atoms.info charge/spin."""
     import torch
     from ase import Atoms
-    from torch_sim.models.interface import ModelInterface
 
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-    class _DummyFairChem(ModelInterface):
-        def __init__(self, task_name: str) -> None:
-            super().__init__()
-            self._device = torch.device("cpu")
-            self._dtype = torch.float32
-            self._compute_stress = False
-            self._compute_forces = True
-            self.task_name = task_name
-
-        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
-            del state, kwargs
-            return {}
-
     omol_relaxer = TorchSimBatchRelaxer(
         device="cpu",
-        model=_DummyFairChem("omol"),
+        model=make_dummy_torchsim_model(
+            dtype=torch.float32,
+            cls_name="_DummyFairChem",
+            extra_attrs={"task_name": "omol"},
+        ),
         model_kind="fairchem",
         fairchem_model_name="uma-s-1p2p1-ft-d4rev",
         fairchem_task_name="omol",
@@ -281,7 +269,11 @@ def test_fairchem_relaxer_populates_omol_spin_and_explicit_charge_spin() -> None
 
     oc25_relaxer = TorchSimBatchRelaxer(
         device="cpu",
-        model=_DummyFairChem("oc25"),
+        model=make_dummy_torchsim_model(
+            dtype=torch.float32,
+            cls_name="_DummyFairChem",
+            extra_attrs={"task_name": "oc25"},
+        ),
         model_kind="fairchem",
         fairchem_model_name="uma-s-1p2p1",
         fairchem_task_name="oc25",
@@ -297,16 +289,13 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compat patch handles TorchSim 0.7.0 (n_systems, 3) SimState.pbc including mixed PBC."""
-    import sys
-    from types import ModuleType
+    from types import SimpleNamespace
 
     import torch
     import torch_sim as ts
     from ase import Atoms
 
     from scgo.calculators.uma_helpers import ensure_fairchem_torchsim_pbc_compat
-
-    fake_fti: Any = ModuleType("fairchem.core.calculate.torchsim_interface")
 
     class _FakeAtomicData:
         def __init__(self, data: dict[str, Any]) -> None:
@@ -331,27 +320,20 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(
     def _legacy_simstate_to_atomicdata_batch(
         sim_state: Any, task_name: Any = None, target_dtype: Any = torch.float32
     ) -> Any:
-        # Legacy fairchem-core <= 2.26 behaviour that crashes on 2D pbc.
         _ = (task_name, target_dtype)
-        pbc = sim_state.pbc.unsqueeze(0).expand(sim_state.n_systems, 3)
-        return pbc
+        return sim_state.pbc.unsqueeze(0).expand(sim_state.n_systems, 3)
 
-    fake_fti.__dict__.update(
-        _simstate_to_atomicdata_batch=_legacy_simstate_to_atomicdata_batch,
-        AtomicData=_FakeAtomicData,
-        pbc_wrap_batched=ts.transforms.pbc_wrap_batched,
+    mods = patch_module_tree(
+        monkeypatch,
+        {
+            "fairchem.core.calculate.torchsim_interface": {
+                "_simstate_to_atomicdata_batch": _legacy_simstate_to_atomicdata_batch,
+                "AtomicData": _FakeAtomicData,
+                "pbc_wrap_batched": ts.transforms.pbc_wrap_batched,
+            }
+        },
     )
-
-    fake_fc = ModuleType("fairchem")
-    fake_fc_core = ModuleType("fairchem.core")
-    fake_fc_calc = ModuleType("fairchem.core.calculate")
-    fake_fc_calc.__dict__["torchsim_interface"] = fake_fti
-    monkeypatch.setitem(sys.modules, "fairchem", fake_fc)
-    monkeypatch.setitem(sys.modules, "fairchem.core", fake_fc_core)
-    monkeypatch.setitem(sys.modules, "fairchem.core.calculate", fake_fc_calc)
-    monkeypatch.setitem(
-        sys.modules, "fairchem.core.calculate.torchsim_interface", fake_fti
-    )
+    fake_fti: Any = mods["fairchem.core.calculate.torchsim_interface"]
 
     assert ensure_fairchem_torchsim_pbc_compat() is True
     # Second call is idempotent.
@@ -368,6 +350,10 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(
     batch = fake_fti._simstate_to_atomicdata_batch(state, "oc25", torch.float32)
     assert isinstance(batch, _FakeAtomicData)
     assert batch.batch_stats is not None
+    _slices, cumsum, _cat_dims, _natoms = batch.batch_stats
+    # edge_index cumsum accumulates atom counts; cell_offsets are periodic shifts (zero cumsum).
+    assert cumsum["edge_index"] == [0, 2, 4]
+    assert cumsum["cell_offsets"] == [0, 0, 0]
     assert batch.data["pbc"].tolist() == [
         [False, False, False],
         [True, True, False],
@@ -381,9 +367,7 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(
         atol=1e-5,
     )
 
-    # Also cover cell=None + 1D pbc fallback and already-patched upstream no-op.
-    from types import SimpleNamespace
-
+    # Cover cell=None + 1D pbc fallback.
     state_1d = SimpleNamespace(
         positions=torch.zeros((2, 3), dtype=torch.float32),
         atomic_numbers=torch.tensor([1, 1]),
@@ -396,14 +380,20 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(
     batch_1d = fake_fti._simstate_to_atomicdata_batch(state_1d, None, torch.float32)
     assert batch_1d.data["cell"].shape == (2, 3, 3)
 
-    fake_fti.__dict__.pop("_scgo_pbc_070_patched", None)
-    fake_fti.__dict__["_simstate_to_atomicdata_batch"] = lambda s: s
-    assert ensure_fairchem_torchsim_pbc_compat() is False
-
-    # Real installed fairchem-core < 2.27 fails OPEN to patching on TypeError/AttributeError.
+    # Installed fairchem-core >= 2.27 skips patching; < 2.27 applies patch directly.
     fake_fti.__file__ = (
         "/fake/site-packages/fairchem/core/calculate/torchsim_interface.py"
     )
+    fake_fti.__dict__.pop("_scgo_pbc_070_patched", None)
+    fake_fti.__dict__.pop("_scgo_pbc_070_checked", None)
+    monkeypatch.setattr(
+        "scgo.calculators.uma_helpers.package_version_at_least",
+        lambda dist, _min: True if dist == "fairchem-core" else None,
+    )
+    assert ensure_fairchem_torchsim_pbc_compat() is False
+    assert getattr(fake_fti, "_scgo_pbc_070_checked", False) is True
+
+    fake_fti.__dict__.pop("_scgo_pbc_070_checked", None)
     monkeypatch.setattr(
         "scgo.calculators.uma_helpers.package_version_at_least",
         lambda dist, _min: False if dist == "fairchem-core" else None,
@@ -445,12 +435,20 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(
 
     class _FakeHessCalc:
         def __init__(self) -> None:
-            self.results = {"hessian": raw}
+            self.atoms: Atoms | None = None
+            self.results: dict[str, Any] = {"hessian": raw}
             self.predictor = SimpleNamespace(model=lin)
             self.seen_constraints: list[object] = []
+            self.reset_calls = 0
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+            self.atoms = None
+            self.results = {}
 
         def get_property(self, prop: str, atoms: Atoms) -> np.ndarray:
             assert prop == "hessian"
+            self.atoms = atoms
             self.seen_constraints = list(atoms.constraints)
             return raw
 
@@ -496,14 +494,22 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(
     assert built_dtypes == ["float64", "float32"]
     assert shell._hessian_calc == ("float32", fake_hc)
 
-    # reset() clears cached Hessian calculator.
+    # reset() clears stale .atoms/.results on cached Hessian calc WITHOUT dropping it.
+    fake_hc.atoms = h2
+    fake_hc.results = {"stale": 1}
+    resets_before = fake_hc.reset_calls
     shell._inner = None
     shell.reset()
-    assert shell._hessian_calc is None
+    assert shell._hessian_calc == ("float32", fake_hc)
+    assert fake_hc.reset_calls == resets_before + 1
+    assert fake_hc.atoms is None
+    assert fake_hc.results == {}
+    # Subsequent call reuses the cached Hessian calculator without rebuilding.
+    shell.get_hessian(h2, dtype="float32")
+    assert built_dtypes == ["float64", "float32"]
 
     # Verify real build_uma_hessian_calculator InferenceSettings & missing-dep error.
     import sys
-    from types import ModuleType
 
     monkeypatch.undo()
     with pytest.MonkeyPatch.context() as mp_missing:
@@ -514,27 +520,21 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(
             uh.build_uma_hessian_calculator()
 
     with pytest.MonkeyPatch.context() as mp_stub:
-        fc_root = ModuleType("fairchem")
-        fc_core = ModuleType("fairchem.core")
-        fc_units = ModuleType("fairchem.core.units")
-        fc_mlip = ModuleType("fairchem.core.units.mlip_unit")
-        fc_api = ModuleType("fairchem.core.units.mlip_unit.api")
-        fc_inf = ModuleType("fairchem.core.units.mlip_unit.api.inference")
-        fc_inf.InferenceSettings = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
-        fc_core.FAIRChemCalculator = SimpleNamespace(  # type: ignore[attr-defined]
-            from_model_checkpoint=lambda model_name, **kw: SimpleNamespace(
-                model_name=model_name, **kw
-            )
+        patch_module_tree(
+            mp_stub,
+            {
+                "fairchem.core": {
+                    "FAIRChemCalculator": SimpleNamespace(
+                        from_model_checkpoint=lambda model_name, **kw: SimpleNamespace(
+                            model_name=model_name, **kw
+                        )
+                    )
+                },
+                "fairchem.core.units.mlip_unit.api.inference": {
+                    "InferenceSettings": lambda **kw: SimpleNamespace(**kw)
+                },
+            },
         )
-        for name, mod in (
-            ("fairchem", fc_root),
-            ("fairchem.core", fc_core),
-            ("fairchem.core.units", fc_units),
-            ("fairchem.core.units.mlip_unit", fc_mlip),
-            ("fairchem.core.units.mlip_unit.api", fc_api),
-            ("fairchem.core.units.mlip_unit.api.inference", fc_inf),
-        ):
-            mp_stub.setitem(sys.modules, name, mod)
         built_hc = uh.build_uma_hessian_calculator(
             "uma-s-1p2p1", task_name="oc25", device="cpu", dtype="float64"
         )

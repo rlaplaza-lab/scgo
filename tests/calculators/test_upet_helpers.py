@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import sys
-from types import ModuleType
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+
+from tests.calculators.conftest import patch_module_tree
 
 
 def _patch_fake_metatomic(
@@ -19,24 +20,19 @@ def _patch_fake_metatomic(
 ) -> tuple[MagicMock, Any, Any]:
     """Install fake ``metatomic_torchsim`` (and optional ``metatomic_ase``) modules."""
     fake_metatomic = MagicMock(return_value=return_value)
-    neighbors_mod: Any = ModuleType("metatomic_torchsim._neighbors")
-    if include_flag:
-        neighbors_mod.HAS_NVALCHEMIOPS = True
-    root_mod: Any = ModuleType("metatomic_torchsim")
-    root_mod.MetatomicModel = fake_metatomic
-    root_mod._neighbors = neighbors_mod
-    monkeypatch.setitem(sys.modules, "metatomic_torchsim", root_mod)
-    monkeypatch.setitem(sys.modules, "metatomic_torchsim._neighbors", neighbors_mod)
-    ase_neighbors: Any = None
+    flag_attrs = {"HAS_NVALCHEMIOPS": True} if include_flag else {}
+    specs: dict[str, dict[str, Any]] = {
+        "metatomic_torchsim": {"MetatomicModel": fake_metatomic},
+        "metatomic_torchsim._neighbors": dict(flag_attrs),
+    }
     if include_ase:
-        ase_neighbors = ModuleType("metatomic_ase._neighbors")
-        if include_flag:
-            ase_neighbors.HAS_NVALCHEMIOPS = True
-        ase_root: Any = ModuleType("metatomic_ase")
-        ase_root._neighbors = ase_neighbors
-        monkeypatch.setitem(sys.modules, "metatomic_ase", ase_root)
-        monkeypatch.setitem(sys.modules, "metatomic_ase._neighbors", ase_neighbors)
-    return fake_metatomic, neighbors_mod, ase_neighbors
+        specs["metatomic_ase._neighbors"] = dict(flag_attrs)
+    mods = patch_module_tree(monkeypatch, specs)
+    return (
+        fake_metatomic,
+        mods["metatomic_torchsim._neighbors"],
+        mods.get("metatomic_ase._neighbors"),
+    )
 
 
 def test_upet_class_and_registry() -> None:
@@ -96,11 +92,9 @@ def test_upet_calculator_stores_resolved_device(
         def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
 
-    fake_upet = ModuleType("upet")
-    fake_upet_ase = ModuleType("upet.ase")
-    fake_upet_ase.UPETCalculator = _FakeUPETCalculator  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "upet", fake_upet)
-    monkeypatch.setitem(sys.modules, "upet.ase", fake_upet_ase)
+    patch_module_tree(
+        monkeypatch, {"upet.ase": {"UPETCalculator": _FakeUPETCalculator}}
+    )
     monkeypatch.setattr(uh, "ensure_mace_uma_not_both_installed", lambda: None)
 
     calc = uh.UPET(model_name="pet-mad-s", device="cpu")
@@ -263,6 +257,12 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(
     calc.compute([sys_2d])
     assert calls == ["vesin:full", "vesin:half"]
 
+    # Non-CUDA systems short-circuit on host device.type check without touching pbc.
+    calls.clear()
+    sys_cpu = SimpleNamespace(device=SimpleNamespace(type="cpu"), pbc=None)
+    calc.compute([sys_0d, sys_cpu])
+    assert calls == ["vesin:full", "vesin:half"]
+
     # Version-gated self-disable: when metatomic-ase >= 0.1.5 is reported, patch skips.
     class _UpstreamUpdatedCalc:
         def compute(self, systems: Any) -> list[Any]:
@@ -306,22 +306,37 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(
         )
         return SimpleNamespace(positions=positions, cell=cell, pbc=pbc)
 
-    model_mod: Any = ModuleType("metatomic_torchsim._model")
-    model_mod.System = _fake_system
-
     class _FakeMetatomicModel:
         def forward(self, state: Any) -> dict[str, Any]:
-            for idx in range(len(state.row_vector_cell)):
+            n_sys = (
+                state.n_systems
+                if getattr(state, "n_systems", None) is not None
+                else len(state.row_vector_cell)
+            )
+            for idx in range(n_sys):
+                cell_i = (
+                    state.row_vector_cell[idx]
+                    if state.cell is not None
+                    else torch.zeros((3, 3), dtype=state.positions.dtype)
+                )
                 model_mod.System(
                     positions=state.positions[state.system_idx == idx],
                     types=state.atomic_numbers[state.system_idx == idx],
-                    cell=state.row_vector_cell[idx],
+                    cell=cell_i,
                     pbc=state.pbc,
                 )
-            return {"energy": torch.zeros(len(state.row_vector_cell))}
+            return {"energy": torch.zeros(n_sys)}
 
-    model_mod.MetatomicModel = _FakeMetatomicModel
-    monkeypatch.setitem(sys.modules, "metatomic_torchsim._model", model_mod)
+    mods = patch_module_tree(
+        monkeypatch,
+        {
+            "metatomic_torchsim._model": {
+                "System": _fake_system,
+                "MetatomicModel": _FakeMetatomicModel,
+            }
+        },
+    )
+    model_mod: Any = mods["metatomic_torchsim._model"]
 
     ensure_metatomic_torchsim_compat()
 
@@ -372,6 +387,23 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(
         )
         _FakeMetatomicModel().forward(st_alt)
 
+    # cell=None with n_systems present must not access row_vector_cell.
+    class _NoCellState:
+        positions = torch.zeros((2, 3), dtype=torch.float64)
+        atomic_numbers = torch.tensor([78, 78])
+        system_idx = torch.tensor([0, 1])
+        n_systems = 2
+        cell = None
+        pbc = torch.tensor([[False, False, False], [False, False, False]])
+
+        @property
+        def row_vector_cell(self) -> Any:
+            raise AssertionError("row_vector_cell must not be accessed when cell=None")
+
+    built_systems.clear()
+    _FakeMetatomicModel().forward(_NoCellState())
+    assert len(built_systems) == 2
+
     # Version-gated self-disable: when metatomic-torchsim >= 0.1.9 is reported, patch skips.
     class _UpstreamUpdatedModel:
         def forward(self, state: Any) -> bool:
@@ -402,18 +434,21 @@ def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(
     from scgo.calculators import upet_helpers as uh
     from scgo.exceptions import SCGOConfigurationError
 
-    fake_meta = ModuleType("metatomic")
-    fake_meta_torch = ModuleType("metatomic.torch")
-    fake_meta_torch.System = lambda *, positions, types, cell, pbc: SimpleNamespace(  # type: ignore[attr-defined]
-        positions=positions, types=types, cell=cell, pbc=pbc
+    patch_module_tree(
+        monkeypatch,
+        {
+            "metatomic.torch": {
+                "System": lambda *, positions, types, cell, pbc: SimpleNamespace(
+                    positions=positions, types=types, cell=cell, pbc=pbc
+                )
+            }
+        },
     )
-    monkeypatch.setitem(sys.modules, "metatomic", fake_meta)
-    monkeypatch.setitem(sys.modules, "metatomic.torch", fake_meta_torch)
 
     class _ToyAtomistic(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.dummy = torch.nn.Parameter(torch.tensor(1.0))
+            self.register_parameter("_dummy", torch.nn.Parameter(torch.tensor(1.0)))
 
         def forward(
             self, *, systems: Any, options: Any, check_consistency: Any

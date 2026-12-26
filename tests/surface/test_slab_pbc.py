@@ -75,8 +75,9 @@ def test_surface_system_config_validates_attempts_vacuum_and_layers() -> None:
     slab = Atoms(
         "Pt", positions=[[0, 0, 0]], cell=[10, 10, 15], pbc=[True, True, False]
     )
-    with pytest.raises(SCGOValidationError, match="max_placement_attempts"):
-        SurfaceSystemConfig(slab=slab, max_placement_attempts=0)
+    for bad in (0, True, 1.5):
+        with pytest.raises(SCGOValidationError, match="max_placement_attempts"):
+            SurfaceSystemConfig(slab=slab, max_placement_attempts=bad)  # type: ignore[arg-type]
     with pytest.raises(SCGOValidationError, match="cluster_init_vacuum"):
         SurfaceSystemConfig(slab=slab, cluster_init_vacuum=0.0)
     with pytest.raises(SCGOValidationError, match="incompatible"):
@@ -259,10 +260,19 @@ def test_defected_graphite_allows_adjacent_multivacancies() -> None:
 
 
 def test_graphite_builder_validates_arguments() -> None:
-    with pytest.raises(SCGOValidationError, match="layers"):
-        build_graphite_slab(layers=0)
-    with pytest.raises(SCGOValidationError, match="repeat_xy"):
-        build_graphite_slab(repeat_xy=0)
+    from scgo.surface.presets import build_graphene_slab, build_n_doped_graphite_slab
+
+    for bad in (0, True, 1.5):
+        with pytest.raises(SCGOValidationError, match="layers"):
+            build_graphite_slab(layers=bad)  # type: ignore[arg-type]
+        with pytest.raises(SCGOValidationError, match="repeat_xy"):
+            build_graphite_slab(repeat_xy=bad)  # type: ignore[arg-type]
+        with pytest.raises(SCGOValidationError, match="nx"):
+            build_graphene_slab(nx=bad)  # type: ignore[arg-type]
+        with pytest.raises(SCGOValidationError, match="n_vacancies"):
+            build_defected_graphite_slab(n_vacancies=bad)  # type: ignore[arg-type]
+        with pytest.raises(SCGOValidationError, match="n_dopants"):
+            build_n_doped_graphite_slab(n_dopants=bad)  # type: ignore[arg-type]
     with pytest.raises(SCGOValidationError, match="vacuum"):
         build_graphite_slab(vacuum=0.0)
 

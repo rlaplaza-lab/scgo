@@ -28,6 +28,7 @@ from scgo.surface.layers import resolve_layer_cluster_threshold
 from scgo.system_types import (
     ClusterAdsorbateTargetMode,
     ConnectivityFactorInput,
+    StructureValidationPolicy,
     SystemType,
     get_system_policy,
     validate_cluster_adsorbate_targeting,
@@ -172,24 +173,24 @@ class NebRunConfig:
     neb_tangent_method: str
     neb_surface_cell_remap: bool
     neb_surface_max_lattice_shift: int
-    n_slab: int
-    n_core_mobile: int | None
-    n_adsorbate_mobile: int | None
-    adsorbate_fragment_lengths: list[int] | None
-    max_endpoint_mismatch: float | str | None
-    neb_prescreen_clash_distance: float
-    min_saddle_prominence: float | None
-    neb_max_spurious_barrier: float | None
-    layer_cluster_threshold_ang: float | str | None
-    neb_interpolation_bond_tolerance_a: float | None
-    adsorbate_definition: Any | None
-    connectivity_factor: ConnectivityFactorInput | None
-    allow_cluster_fragmentation: bool
-    allow_adsorbate_surface_detachment: bool
-    enforce_adsorbate_subgraph_integrity: bool
-    system_type: SystemType
-    surface_config: SurfaceSystemConfig | None
-    torchsim_params: dict[str, Any] | None
+    n_slab: int = 0
+    n_core_mobile: int | None = None
+    n_adsorbate_mobile: int | None = None
+    adsorbate_fragment_lengths: list[int] | None = None
+    max_endpoint_mismatch: float | str | None = None
+    neb_prescreen_clash_distance: float = 0.4
+    min_saddle_prominence: float | None = None
+    neb_max_spurious_barrier: float | None = None
+    layer_cluster_threshold_ang: float | str | None = None
+    neb_interpolation_bond_tolerance_a: float | None = None
+    adsorbate_definition: Any | None = None
+    connectivity_factor: ConnectivityFactorInput | None = None
+    allow_cluster_fragmentation: bool = False
+    allow_adsorbate_surface_detachment: bool = False
+    enforce_adsorbate_subgraph_integrity: bool = True
+    system_type: SystemType = "gas_cluster"
+    surface_config: SurfaceSystemConfig | None = None
+    torchsim_params: dict[str, Any] | None = None
     cluster_adsorbate_config: Any | None = None
     parallel_neb_max_batch_atoms: int | None = None
     ts_target_mode: ClusterAdsorbateTargetMode = "any"
@@ -201,6 +202,20 @@ class NebRunConfig:
     require_first_order_saddle: bool = True
     hessian_max_mobile: int | None = HESSIAN_MAX_MOBILE
     binding_penetration_tolerance_a: float = DEFAULT_BINDING_PENETRATION_TOLERANCE_A
+
+    def to_validation_policy(
+        self, *, n_slab_deposit: int | None = None
+    ) -> StructureValidationPolicy:
+        """Build a ``StructureValidationPolicy`` from this config's validation flags."""
+        return StructureValidationPolicy(
+            connectivity_factor=self.connectivity_factor,
+            cluster_adsorbate_config=self.cluster_adsorbate_config,
+            allow_cluster_fragmentation=self.allow_cluster_fragmentation,
+            allow_adsorbate_surface_detachment=self.allow_adsorbate_surface_detachment,
+            enforce_adsorbate_subgraph_integrity=self.enforce_adsorbate_subgraph_integrity,
+            binding_penetration_tolerance_a=self.binding_penetration_tolerance_a,
+            n_slab_deposit=n_slab_deposit,
+        )
 
     @classmethod
     def from_resolved_knobs(

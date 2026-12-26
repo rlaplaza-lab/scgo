@@ -30,6 +30,7 @@ from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.validation import (
     validate_in_range,
+    validate_int_bounds,
     validate_positive,
     validate_surface_normal_axis,
 )
@@ -66,6 +67,7 @@ def normalize_slab_pbc(
 
 _SURFACE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 DEFAULT_SURFACE_NAME = "slab"
+_MIN_RECOMMENDED_VACUUM_GAP_A = 6.0
 _VALID_INIT_MODES: frozenset[str] = frozenset(
     {"smart", "template", "seed+growth", "random_spherical"}
 )
@@ -193,10 +195,9 @@ class SurfaceSystemConfig:
                 f"init_mode must be one of {sorted(_VALID_INIT_MODES)}, "
                 f"got {self.init_mode!r}"
             )
-        if self.max_placement_attempts < 1:
-            raise SCGOValidationError(
-                f"max_placement_attempts must be >= 1, got {self.max_placement_attempts}"
-            )
+        validate_int_bounds(
+            "max_placement_attempts", self.max_placement_attempts, min_val=1
+        )
 
         cell_arr = np.asarray(slab.cell.array, dtype=float)
         in_plane = [i for i in range(3) if i != self.surface_normal_axis]
@@ -217,7 +218,7 @@ class SurfaceSystemConfig:
             else 0.0
         )
         vacuum_gap = cell_height - slab_thickness
-        if vacuum_gap < 6.0:
+        if vacuum_gap < _MIN_RECOMMENDED_VACUUM_GAP_A:
             logger.warning(
                 "Slab vacuum gap along axis %d (%.2f Å; cell=%.2f Å, slab=%.2f Å) "
                 "might be too small to prevent periodic interaction across the gap",
@@ -260,13 +261,7 @@ def make_surface_config(
     layer_cluster_threshold_ang: float | str | None = "auto",
     **kwargs: Any,
 ) -> SurfaceSystemConfig:
-    """Build a :class:`~scgo.surface.config.SurfaceSystemConfig` from an arbitrary ASE slab.
-
-    Leaving ``adsorption_height_min`` / ``adsorption_height_max`` as ``None``
-    derives non-clashing contact heights analytically from covalent radii;
-    explicit Ångström overrides are intersected with the physical contact window.
-    Additional keyword arguments are forwarded to :class:`~scgo.surface.config.SurfaceSystemConfig`.
-    """
+    """Build a :class:`~scgo.surface.config.SurfaceSystemConfig` from an ASE slab."""
     return SurfaceSystemConfig(
         slab=slab,
         name=name,

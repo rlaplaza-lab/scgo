@@ -227,6 +227,7 @@ def test_cached_reynolds_projector_zero_molsymm_calls_under_large_steps(
     class _DummyState:
         n_systems = 1
         device = torch.device("cpu")
+        system_idx = torch.zeros(4, dtype=torch.long)
         n_atoms_per_system = torch.tensor([4], dtype=torch.long)
         positions = torch.tensor(pt4_td_atoms().get_positions(), dtype=torch.float64)
 
@@ -313,3 +314,25 @@ def test_point_group_reindex_and_to_preserve_inferred_local_offsets() -> None:
     # Permuting system_idx must still resolve start = sys_atom_starts[0] + 4 = 4.
     moved.system_idx = torch.tensor([0], dtype=torch.long)
     assert moved._entry_start(0, [0, 8]) == 4
+
+
+def test_point_group_multi_system_without_local_offsets_validates_packed_offsets() -> (
+    None
+):
+    """Multi-system PG init without local_offsets rejects non-packed or permuted layouts."""
+    from scgo.exceptions import SCGOValidationError
+
+    zs = [78, 78, 78, 78]
+    # Packed cumulative offsets [0, 4] with default system_idx=[0, 1] are accepted.
+    ok = TorchSimPointGroupProjection([zs, zs], "Td", system_offsets=[0, 4])
+    assert ok._local_offsets == [0, 0]
+
+    # Non-packed offsets (e.g. leading slab atoms) require explicit local_offsets.
+    with pytest.raises(SCGOValidationError, match="explicit local_offsets"):
+        TorchSimPointGroupProjection([zs, zs], "Td", system_offsets=[4, 12])
+
+    # Permuted system_idx without explicit local_offsets must also raise.
+    with pytest.raises(SCGOValidationError, match="explicit local_offsets"):
+        TorchSimPointGroupProjection(
+            [zs, zs], "Td", system_offsets=[0, 4], system_idx=[1, 0]
+        )

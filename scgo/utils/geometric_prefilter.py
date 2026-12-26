@@ -75,14 +75,12 @@ def fails_fast_geometric_prefilter(
     use the minimum-image convention.
     """
     n_atoms = len(atoms)
-    if n_atoms < 2:
+    if n_atoms < 2 or not blmin:
         return False
-    n_slab_i = max(0, min(int(n_slab), n_atoms))
+    n_slab_i = max(0, int(n_slab))
+    if n_slab_i >= n_atoms:
+        n_slab_i = 0
     n_mobile = n_atoms - n_slab_i
-    if n_mobile < 1:
-        return False
-    if not blmin:
-        return False
 
     numbers = atoms.get_atomic_numbers()
     positions = atoms.get_positions()
@@ -140,8 +138,10 @@ def min_close_contact_distance(
     """
     positions = atoms.get_positions()
     n_atoms = len(positions)
-    if n_atoms < 2 or not np.all(np.isfinite(positions)):
+    if n_atoms < 2:
         return None
+    if not np.all(np.isfinite(positions)):
+        return 0.0
     use_mic = atoms_has_periodic_cell(atoms)
     cell = atoms.get_cell() if use_mic else None
     pbc = atoms.get_pbc() if use_mic else None

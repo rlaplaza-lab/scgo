@@ -475,3 +475,92 @@ def test_fragment_reposition_placement_config_propagates_connectivity_factor() -
     cfg = op._placement_config()
     cf = normalize_connectivity_factor(cfg.structure_connectivity_factor)
     assert cf.global_factor == pytest.approx(1.55)
+
+
+def test_pythagorean_bounds_mic_z_and_wide_hollow_window() -> None:
+    """MIC preserves z_j across PBC boundaries and wide hollows (0.95*d_max <= r_perp < d_max) are kept."""
+    cell = np.diag([10.0, 10.0, 20.0])
+    pbc = np.array([True, True, False])
+    # Anchor at x=0.2, z=5.5; coordinating atom wrapped at x=9.2, z=5.0 -> MIC delta=(+1.0, 0, +0.5).
+    cand_pbc = SurfaceSiteCandidate(
+        anchor=np.array([0.2, 0.0, 5.5]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="edge",
+    )
+    site_pos_pbc = np.array([[9.2, 0.0, 5.0], [1.2, 0.0, 5.0]])
+    dists_mic = np.array([np.hypot(1.0, 0.5), np.hypot(1.0, 0.5)])
+    w_mic = _pythagorean_site_height_bounds(
+        cand_pbc,
+        site_pos_pbc,
+        [(1.4, 2.5), (1.4, 2.5)],
+        0,
+        None,
+        None,
+        site_dists=dists_mic,
+        cell=cell,
+        pbc=pbc,
+        use_mic=True,
+    )
+    # Without PBC wrapping (same local geometry at x=1.2 with atoms at 0.2 and 2.2), bounds must match.
+    cand_local = SurfaceSiteCandidate(
+        anchor=np.array([1.2, 0.0, 5.5]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="edge",
+    )
+    w_local = _pythagorean_site_height_bounds(
+        cand_local,
+        np.array([[0.2, 0.0, 5.0], [2.2, 0.0, 5.0]]),
+        [(1.4, 2.5), (1.4, 2.5)],
+        0,
+        None,
+        None,
+    )
+    assert w_mic is not None and w_local is not None
+    assert w_mic == pytest.approx(w_local, abs=1e-12)
+
+    # Wide hollow: r_perp = 1.94 lies in [0.95*2.0=1.90, 2.0) -> must NOT be rejected.
+    cand_wide = SurfaceSiteCandidate(
+        anchor=np.array([0.0, 0.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="facet",
+    )
+    w_wide = _pythagorean_site_height_bounds(
+        cand_wide,
+        np.array([[1.94, 0.0, 0.0], [-1.94, 0.0, 0.0]]),
+        [(1.1, 2.0), (1.1, 2.0)],
+        0,
+        None,
+        None,
+    )
+    assert w_wide is not None and w_wide[0] <= w_wide[1]
+
+
+def test_place_fragment_uses_surface_periodic_planar_and_no_3d_fallback() -> None:
+    """uses_surface=True with site_candidates=None uses planar sites on PBC slabs and never falls back to 3D sphere."""
+    from ase.build import graphene
+
+    sheet = graphene(size=(2, 2, 1), vacuum=10.0)
+    z_sheet = float(sheet.positions[0, 2])
+    placed = place_fragment_on_cluster(
+        sheet,
+        oh_template(),
+        default_rng(5),
+        ClusterAdsorbateConfig(max_placement_attempts=30),
+        uses_surface=True,
+    )
+    assert placed is not None
+    assert float(placed.positions[0, 2]) > z_sheet
+
+    # Impossible height window must return None instead of isotropic 3D sphere fallback.
+    impossible = place_fragment_on_cluster(
+        sheet,
+        oh_template(),
+        default_rng(5),
+        ClusterAdsorbateConfig(height_min=10.0, height_max=12.0),
+        uses_surface=True,
+    )
+    assert impossible is None
+
+    for bad in (0, True, 1.5):
+        with pytest.raises(SCGOValidationError, match="max_placement_attempts"):
+            ClusterAdsorbateConfig(max_placement_attempts=bad)  # type: ignore[arg-type]

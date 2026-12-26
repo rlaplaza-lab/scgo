@@ -87,10 +87,10 @@ def parse_composition_arg(comp_str: str) -> list[str]:
         raise _compact_formula_error(comp_str, "Empty composition string.")
 
     if "," in comp_str:
-        parts = [p.strip() for p in comp_str.split(",") if p.strip()]
-        if not parts:
-            raise _compact_formula_error(comp_str, "Empty composition string.")
-        normalized = [p[0].upper() + p[1:].lower() for p in parts]
+        raw_parts = [p.strip() for p in comp_str.split(",")]
+        if any(not p for p in raw_parts):
+            raise _compact_formula_error(comp_str, "Empty comma-separated symbol.")
+        normalized = [p[0].upper() + p[1:].lower() for p in raw_parts]
         unknown = [p for p in normalized if atomic_numbers.get(p, 0) <= 0]
         if unknown:
             raise _compact_formula_error(
@@ -98,8 +98,12 @@ def parse_composition_arg(comp_str: str) -> list[str]:
             )
         return normalized
 
-    if re.search(r"(?:[A-Za-z]{1,2}|\))0+(?![0-9])", comp_str):
+    if re.search(r"(?:[A-Za-z]|\))0+(?![0-9])", comp_str):
         raise _compact_formula_error(comp_str, "Zero atom count is not allowed.")
+    if re.search(r"(?:[A-Za-z]|\))0[0-9]", comp_str):
+        raise _compact_formula_error(
+            comp_str, "Leading-zero atom count is not allowed."
+        )
 
     if comp_str == comp_str.lower():
         single = _parse_lowercase_single_element(comp_str)

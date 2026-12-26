@@ -20,11 +20,16 @@ import logging
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from scgo.calculators.torchsim_constraints import (
+        build_torchsim_fixatoms_from_ase_batch,
+        collect_ase_fixatoms_indices,
+    )
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.constraints import FixBondLengths as ASEFixBondLengths
 
 from scgo.calculators.ase_batch_relaxer import (
@@ -111,60 +116,6 @@ __all__ = [
 ]
 
 
-def collect_ase_fixatoms_indices(atoms: Atoms) -> list[int]:
-    """Return sorted unique indices fixed by ASE :class:`ase.constraints.FixAtoms`.
-
-    Negative indices (ASE allows ``FixAtoms(indices=[-1])``) are normalized to
-    their positive equivalents so that batching them into global TorchSim
-    indices cannot freeze the wrong atom.
-
-    Raises:
-        SCGOValidationError: If an unsupported ASE constraint is attached (instead
-            of silently dropping it during GPU relaxation).
-    """
-    from scgo.symmetry.constraints import PointGroupProjection
-
-    unsupported = [
-        type(c).__name__
-        for c in atoms.constraints
-        if not isinstance(c, (ASEFixAtoms, ASEFixBondLengths, PointGroupProjection))
-    ]
-    if unsupported:
-        names = ", ".join(sorted(set(unsupported)))
-        raise SCGOValidationError(
-            f"Unsupported ASE constraint(s) for TorchSim batched execution: {names}. "
-            "Only FixAtoms, FixBondLengths, and PointGroupProjection are supported."
-        )
-
-    n_atoms = len(atoms)
-    if n_atoms == 0:
-        if any(isinstance(c, ASEFixAtoms) for c in atoms.constraints):
-            logger.warning("Ignoring FixAtoms on an empty Atoms object")
-        return []
-
-    return sorted(extract_fixatoms_indices(atoms))
-
-
-def build_torchsim_fixatoms_from_ase_batch(
-    atoms_list: Sequence[Atoms],
-    device: object,
-) -> Any:
-    """Map per-structure ASE ``FixAtoms`` to one TorchSim ``FixAtoms`` (global indices)."""
-    from torch_sim.constraints import FixAtoms as TSFixAtoms  # type: ignore
-
-    register_torchsim_warning_filters()
-
-    merged: list[int] = []
-    offset = 0
-    for atoms in atoms_list:
-        merged.extend(offset + idx for idx in collect_ase_fixatoms_indices(atoms))
-        offset += len(atoms)
-    if not merged:
-        return None
-    idx_t = torch.tensor(merged, device=device, dtype=torch.long)
-    return TSFixAtoms(atom_idx=idx_t)
-
-
 def _finalize_torchsim_atoms(
     out: Atoms,
     reference: Atoms,
@@ -237,7 +188,6 @@ def _per_system_steps_from_optimize_state(
     candidates = (
         extras.get("scgo_relax_steps") if isinstance(extras, dict) else None,
         getattr(state, "n_iter", None),
-        getattr(state, "n_steps", None),
     )
     for val in candidates:
         if val is None:
@@ -441,62 +391,22 @@ class TorchSimBatchRelaxer:
     n_slab: int = 0
     adsorbate_definition: Any = None
 
-    # Private / post-init runtime state (class-level defaults support bare test stubs).
-    _ts: Any = dataclasses.field(init=False, repr=False, default=None)
-    _real_ts_optimize: Any = dataclasses.field(init=False, repr=False, default=None)
-    _optim_registry: Any = dataclasses.field(init=False, repr=False, default=None)
-    _workload_probe_cap: int | None = dataclasses.field(
-        init=False, repr=False, default=None
-    )
-    _explicit_device: bool = dataclasses.field(init=False, repr=False, default=False)
-    _explicit_dtype: bool = dataclasses.field(init=False, repr=False, default=False)
-    _supplied_model: bool = dataclasses.field(init=False, repr=False, default=False)
-    _explicit_mace_model_name: bool = dataclasses.field(
-        init=False, repr=False, default=False
-    )
-    _hessian_calc: Any | None = dataclasses.field(init=False, repr=False, default=None)
-    _d3_hessian_model: Any | None = dataclasses.field(
-        init=False, repr=False, default=None
-    )
-    _optimize_batcher: Any = dataclasses.field(init=False, repr=False, default=None)
-    _static_batcher: Any = dataclasses.field(init=False, repr=False, default=None)
-    _neb_vram_state: VramBatcherState | None = dataclasses.field(
-        init=False, repr=False, default=None
-    )
-    _custom_convergence_fn: bool = dataclasses.field(
-        init=False, repr=False, default=False
-    )
-    _cached_force_tol: float | None = dataclasses.field(
-        init=False, repr=False, default=None
-    )
-    _runner_kwargs: dict[str, Any] = dataclasses.field(
-        init=False, repr=False, default_factory=dict
-    )
-    _announced_autobatcher_kinds: set[str] = dataclasses.field(
-        init=False, repr=False, default_factory=set
-    )
-    last_batch_relax_steps: list[int] = dataclasses.field(
-        init=False, repr=False, default_factory=list
-    )
-    last_batch_converged: list[bool] = dataclasses.field(
-        init=False, repr=False, default_factory=list
-    )
-
-    def _get_neb_vram_state(self) -> VramBatcherState:
-        state = self._neb_vram_state
-        if state is None:
-            state = VramBatcherState()
-            self._neb_vram_state = state
-        return state
-
     def __post_init__(self) -> None:
         import torch_sim as ts  # type: ignore
         from torch_sim.optimizers import OPTIM_REGISTRY  # type: ignore
 
-        self._ts = ts
-        self._real_ts_optimize = ts.optimize
-        self._optim_registry = OPTIM_REGISTRY
-        self._neb_vram_state = VramBatcherState()
+        self._ts: Any = ts
+        self._real_ts_optimize: Any = ts.optimize
+        self._optim_registry: Any = OPTIM_REGISTRY
+        self._workload_probe_cap: int | None = None
+        self._hessian_calc: Any | None = None
+        self._d3_hessian_model: Any | None = None
+        self._optimize_batcher: Any = None
+        self._static_batcher: Any = None
+        self._neb_vram_state: VramBatcherState = VramBatcherState()
+        self._announced_autobatcher_kinds: set[str] = set()
+        self.last_batch_relax_steps: list[int] = []
+        self.last_batch_converged: list[bool] = []
         vram_frac = float(self.target_vram_fraction)
         if not (
             math.isfinite(vram_frac) and MIN_TARGET_VRAM_FRACTION <= vram_frac <= 1.0
@@ -549,6 +459,7 @@ class TorchSimBatchRelaxer:
         if supplied_model:
             detected_kind = classify_torchsim_model(self.model)
             if detected_kind is not None:
+                self.model_kind = detected_kind
                 effective_model_kind = detected_kind
             else:
                 base = unwrap_torchsim_base_model(self.model)
@@ -774,11 +685,13 @@ class TorchSimBatchRelaxer:
 
         dev: Any = self.device
         dt: Any = self.dtype
-        ts_fix = (
-            build_torchsim_fixatoms_from_ase_batch(atoms_seq, dev)
-            if include_constraints
-            else None
-        )
+        ts_fix = None
+        if include_constraints:
+            from scgo.calculators.torchsim_constraints import (
+                build_torchsim_fixatoms_from_ase_batch,
+            )
+
+            ts_fix = build_torchsim_fixatoms_from_ase_batch(atoms_seq, dev)
         has_bond_constraints = include_constraints and any(
             isinstance(c, ASEFixBondLengths) for a in atoms_seq for c in a.constraints
         )
@@ -1005,7 +918,7 @@ class TorchSimBatchRelaxer:
                 factor, OOM_SCALER_BACKOFF_MIN_FACTOR, OOM_SCALER_BACKOFF_MAX_FACTOR
             )
         )
-        if kind in (None, "neb") and self._get_neb_vram_state().step_down(f_val):
+        if kind in (None, "neb") and self._neb_vram_state.step_down(f_val):
             backed_off = True
 
         batchers_to_backoff: list[Any] = []
@@ -1132,7 +1045,7 @@ class TorchSimBatchRelaxer:
     def _reset_and_reprobe(self, extra_batcher: Any = None) -> None:
         """Drop sticky native-batcher scalers, evict cached GPU states, and re-probe."""
         self.max_memory_scaler = None
-        self._get_neb_vram_state().reset()
+        self._neb_vram_state.reset()
         runner_b = self._runner_kwargs.get("autobatcher")
         batchers_to_reset = (
             self._optimize_batcher,
@@ -1420,10 +1333,10 @@ class TorchSimBatchRelaxer:
         )
 
     def _is_model_kind(self, kind: str) -> bool:
-        return (
-            canonical_model_kind(self.model_kind or "mace") == kind
-            or classify_torchsim_model(self.model) == kind
-        )
+        detected = classify_torchsim_model(self.model)
+        if detected is not None:
+            return detected == kind
+        return canonical_model_kind(self.model_kind or "mace") == kind
 
     def _build_fairchem_charge_spin_extras(
         self, atoms_seq: Sequence[Atoms]
@@ -1499,3 +1412,19 @@ class TorchSimBatchRelaxer:
     def __deepcopy__(self, memo):  # pragma: no cover - deepcopy helper
         memo[id(self)] = self
         return self
+
+
+_LAZY_CONSTRAINT_EXPORTS = frozenset(
+    {
+        "collect_ase_fixatoms_indices",
+        "build_torchsim_fixatoms_from_ase_batch",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_CONSTRAINT_EXPORTS:
+        from scgo.calculators import torchsim_constraints
+
+        return getattr(torchsim_constraints, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

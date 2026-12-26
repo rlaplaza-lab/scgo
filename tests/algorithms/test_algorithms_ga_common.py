@@ -283,48 +283,28 @@ def test_surface_adsorbate_mobile_top_layer_vdw_contact_and_penetration() -> Non
         comb.set_tags(tags)
         return comb
 
-    # Physisorbed OH at C-O = 2.60 A on vdW graphite passes at default cf=1.2.
-    physisorbed = _build_with_oh(2.60)
-    err = validate_structure_for_ga_storage(
-        physisorbed,
-        surface_mode=True,
-        n_slab=n_full,
-        validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
-        system_type="surface_adsorbate",
-        surface_config=cfg,
-        adsorbate_definition=ads,
-    )
-    assert err is None, err
-
-    # Desorbed OH past Alvarez vdW ceiling (> 4.5 A) is rejected.
-    desorbed_oh = _build_with_oh(5.0)
-    assert (
-        validate_structure_for_ga_storage(
-            desorbed_oh,
+    def _validate(
+        comb: Atoms,
+        *,
+        s_cfg: SurfaceSystemConfig = cfg,
+        n_s: int = n_full,
+        n_dep: int = n_fixed,
+        ads_def: AdsorbateDefinition = ads,
+    ) -> str | None:
+        return validate_structure_for_ga_storage(
+            comb,
             surface_mode=True,
-            n_slab=n_full,
-            validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
+            n_slab=n_s,
+            validation=StructureValidationPolicy(n_slab_deposit=n_dep),
             system_type="surface_adsorbate",
-            surface_config=cfg,
-            adsorbate_definition=ads,
+            surface_config=s_cfg,
+            adsorbate_definition=ads_def,
         )
-        is not None
-    )
 
-    # OH buried below the top graphene sheet (between layer 1 and layer 2) is rejected.
-    buried_oh = _build_with_oh(-2.0)
-    assert (
-        validate_structure_for_ga_storage(
-            buried_oh,
-            surface_mode=True,
-            n_slab=n_full,
-            validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
-            system_type="surface_adsorbate",
-            surface_config=cfg,
-            adsorbate_definition=ads,
-        )
-        is not None
-    )
+    # Physisorbed OH at C-O = 2.60 A passes; desorbed (5.0 A) & buried (-2.0 A) fail.
+    assert _validate(_build_with_oh(2.60)) is None
+    assert _validate(_build_with_oh(5.0)) is not None
+    assert _validate(_build_with_oh(-2.0)) is not None
 
     # Metallic Pt(111) with mobile top layer stays strictly covalent at cf=1.2.
     pt_cfg, pt_part = prepare_slab_search_surface_config(
@@ -351,22 +331,17 @@ def test_surface_adsorbate_mobile_top_layer_vdw_contact_and_penetration() -> Non
     pt_tags[len(pt_cfg.slab) :] = 1
     pt_comb.set_tags(pt_tags)
     assert (
-        validate_structure_for_ga_storage(
-            pt_comb,
-            surface_mode=True,
-            n_slab=len(pt_cfg.slab),
-            validation=StructureValidationPolicy(n_slab_deposit=int(pt_part.n_fixed)),
-            system_type="surface_adsorbate",
-            surface_config=pt_cfg,
-            adsorbate_definition=ads,
+        _validate(
+            pt_comb, s_cfg=pt_cfg, n_s=len(pt_cfg.slab), n_dep=int(pt_part.n_fixed)
         )
         is not None
     )
 
-    # Multi-adsorbate (2 OH) on N-doped graphite with mobile top layer passes when
-    # both fragments are intact and contact the top layer, and fails if one desorbs.
-    top_a = cfg.slab.positions[n_full - 1].copy()
-    top_b = cfg.slab.positions[n_fixed].copy()
+    # Multi-adsorbate (2 OH) on N-doped graphite passes when both contact, fails if one desorbs.
+    top_a, top_b = (
+        cfg.slab.positions[n_full - 1].copy(),
+        cfg.slab.positions[n_fixed].copy(),
+    )
     two_oh = Atoms(
         "OHOH",
         positions=[
@@ -388,32 +363,10 @@ def test_surface_adsorbate_mobile_top_layer_vdw_contact_and_penetration() -> Non
         adsorbate_symbols=["O", "H", "O", "H"],
         adsorbate_fragment_lengths=[2, 2],
     )
-    assert (
-        validate_structure_for_ga_storage(
-            comb_two,
-            surface_mode=True,
-            n_slab=n_full,
-            validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
-            system_type="surface_adsorbate",
-            surface_config=cfg,
-            adsorbate_definition=ads_two,
-        )
-        is None
-    )
+    assert _validate(comb_two, ads_def=ads_two) is None
     comb_two_desorbed = comb_two.copy()
     comb_two_desorbed.positions[n_full + 2 :, 2] += 5.0
-    assert (
-        validate_structure_for_ga_storage(
-            comb_two_desorbed,
-            surface_mode=True,
-            n_slab=n_full,
-            validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
-            system_type="surface_adsorbate",
-            surface_config=cfg,
-            adsorbate_definition=ads_two,
-        )
-        is not None
-    )
+    assert _validate(comb_two_desorbed, ads_def=ads_two) is not None
 
 
 def test_layer_stacking_cutoff_follows_template_physics() -> None:

@@ -15,11 +15,7 @@ from scgo.system_types.connectivity_factor import (
     format_connectivity_factor,
     normalize_connectivity_factor,
 )
-from scgo.utils.geometry_math import (
-    random_rotation_matrix,
-    random_unit_vector,
-    rotate_positions_about_point,
-)
+from scgo.utils.geometry_math import random_unit_vector
 from scgo.utils.logging import get_logger
 
 from .atomic_radii import (
@@ -30,9 +26,9 @@ from .geometry_helpers import (
     _check_composition_feasibility,
     _clean_seed_atoms,
     _set_cubic_cell_and_center,
-    find_connected_components,
     get_largest_facets,
     ray_sphere_contact_max,
+    rotate_atoms_randomly,
     validate_cluster,
 )
 from .initialization_config import (
@@ -44,26 +40,6 @@ from .initialization_config import (
 from .random_spherical import grow_from_seed
 
 logger = get_logger(__name__)
-
-
-def _apply_random_rotation(atoms: Atoms, rng: np.random.Generator) -> Atoms:
-    """Apply a random rotation to atoms around their center of mass.
-
-    Args:
-        atoms: The Atoms object to rotate
-        rng: Random number generator for reproducible randomness
-
-    Returns:
-        New Atoms object with rotated positions
-    """
-    rotated_atoms = atoms.copy()
-    rotated_atoms.center()
-    center = rotated_atoms.get_center_of_mass()
-    R = random_rotation_matrix(rng)
-    rotated_atoms.set_positions(
-        rotate_positions_about_point(rotated_atoms.get_positions(), center, R)
-    )
-    return rotated_atoms
 
 
 def _ray_cast_dock_seed(
@@ -134,21 +110,6 @@ def _ray_cast_dock_seed(
     ):
         return None
     cand.translate(t_star * n_hat)
-    if len(pos_a) > 1 or len(pos_b0) > 1:
-        temp_combined = combined_atoms.copy()
-        temp_combined.extend(cand)
-        if (
-            len(
-                find_connected_components(
-                    temp_combined,
-                    cf,
-                    use_mic=False,
-                    radii=np.concatenate([radii_a, radii_b]),
-                )
-            )
-            > 1
-        ):
-            return None
     return cand
 
 
@@ -193,10 +154,10 @@ def combine_seeds(
 
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     cf = normalize_connectivity_factor(connectivity_factor)
-    combined_atoms = _apply_random_rotation(non_empty_seeds[0], rng)
+    combined_atoms = rotate_atoms_randomly(non_empty_seeds[0], rng, center=True)
 
     for i in range(1, len(non_empty_seeds)):
-        base_seed_to_add = _apply_random_rotation(non_empty_seeds[i], rng)
+        base_seed_to_add = rotate_atoms_randomly(non_empty_seeds[i], rng, center=True)
         com = combined_atoms.get_center_of_mass()
 
         rays: list[tuple[np.ndarray, np.ndarray]] = []

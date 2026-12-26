@@ -33,6 +33,7 @@ from scgo.initialization.atomic_radii import (
     get_covalent_radius_by_z,
     mean_covalent_bond_length_from_zs,
     resolve_steric_floor,
+    symbols_to_atomic_numbers,
 )
 from scgo.initialization.candidate_discovery import (
     get_structure_signature,
@@ -43,6 +44,8 @@ from scgo.initialization.geometry_helpers import (
     _clean_seed_atoms,
     _compute_composition_delta,
     _get_positions_hash,
+    _remap_rep_indices,
+    composition_reorder_indices,
     validate_cluster,
 )
 from scgo.initialization.initialization_config import (
@@ -64,7 +67,6 @@ from scgo.symmetry.analyze import (
     _prepare_molsymm_positions,
     _select_point_group_on_analysis,
     analyze_cluster_symmetry,
-    analyze_positions,
 )
 from scgo.symmetry.assembly import (
     _cached_site_chamber_info,
@@ -73,9 +75,7 @@ from scgo.symmetry.assembly import (
     _get_or_sample_wyckoff_plans,
     _orbit_radius_hint,
     _sample_wyckoff_au_position,
-    _symbols_to_z,
     _wyckoff_pack_sort_key,
-    _z_reorder_indices,
     pack_affine_symmetric_basis,
 )
 from scgo.symmetry.metadata import TAG_POINT_GROUP, apply_symmetry_tags
@@ -107,6 +107,10 @@ from scgo.utils.helpers import get_composition_counts
 _SITE_WALL_MARGIN_RAD = 0.05
 _MAX_SEED_ASSEMBLY_LBFGS_SOLVES = 16
 _MAX_SEED_PRODUCT_VISITS = 2000
+_ORIGIN_OCCUPANCY_RADIUS_FRAC = 0.30
+_COSET_MIN_RADIUS_FRAC = 0.15
+_ORBIT_MIN_RADIUS_FRAC = 0.18
+_INVARIANCE_TOL_FLOOR = 1e-2
 
 __all__ = [
     "ScreenedSeedCandidate",
@@ -160,12 +164,10 @@ def _origin_occupied(positions: np.ndarray, zs: Sequence[int]) -> bool:
     if len(positions) == 0:
         return False
     min_r = min(get_covalent_radius_by_z(int(z)) for z in zs)
-    return bool(np.min(np.linalg.norm(positions, axis=1)) < 0.30 * min_r)
-
-
-def _has_inversion(ops: np.ndarray, *, tol: float = DEFAULT_SYMMETRY_TOL) -> bool:
-    neg_eye = -np.eye(3, dtype=np.float64)
-    return bool(any(np.allclose(op, neg_eye, atol=tol) for op in ops))
+    return bool(
+        np.min(np.linalg.norm(positions, axis=1))
+        < _ORIGIN_OCCUPANCY_RADIUS_FRAC * min_r
+    )
 
 
 def _centered_pair_allowed(
@@ -235,7 +237,10 @@ def _cotton_group_data(point_group: str) -> _CottonGroupData:
     inv_basis = (
         inv_cols.T.copy() if inv_cols.size else np.zeros((0, 3), dtype=np.float64)
     )
-    has_inv = _has_inversion(ops)
+    neg_eye = -np.eye(3, dtype=np.float64)
+    has_inv = bool(
+        any(np.allclose(op, neg_eye, atol=DEFAULT_SYMMETRY_TOL) for op in ops)
+    )
     ops.setflags(write=False)
     inv_basis.setflags(write=False)
     return _CottonGroupData(
@@ -411,6 +416,54 @@ def _orient_linear_seed_for_stabilizer(
     return None
 
 
+def _analyze_seed_for_group(
+    seed: Atoms,
+    target_pg: str,
+    *,
+    tol: float,
+    rmsd_max: float,
+    allow_snap: bool,
+) -> tuple[list[int], Any | None, str | None] | None:
+    """Analyze ``seed`` once for ``target_pg`` -> ``(zs, selected_analysis, linear_pg)``."""
+    try:
+        zs = _atomic_numbers_from_atoms(seed)
+        f_pos = _prepare_molsymm_positions(seed.get_positions(), len(zs))
+        analysis = molsymm.analyze(zs, f_pos, primary=float(tol))
+    except (RuntimeError, SCGOValidationError):
+        return None
+    det_pg = normalize_point_group(str(analysis.point_group)) or "C1"
+    if allow_snap and det_pg in ("Dinfh", "Cinfv"):
+        return zs, None, det_pg
+    if allow_snap:
+        det_subs = [normalize_point_group(s) or s for s in list(analysis.subgroups)]
+        if not contains_required_point_group(
+            det_pg,
+            target_pg,
+            detected_subgroups=det_subs,
+            use_known_higher_groups=False,
+        ):
+            try:
+                work, _rms, _ = symmetrize_cluster_core(
+                    seed,
+                    point_group=target_pg,
+                    tol=tol,
+                    rmsd_max=rmsd_max,
+                    update_tags=False,
+                )
+                analysis = molsymm.analyze(
+                    zs,
+                    _prepare_molsymm_positions(work.get_positions(), len(zs)),
+                    primary=float(tol),
+                )
+            except (RuntimeError, SCGOValidationError):
+                return None
+    try:
+        _select_point_group_on_analysis(analysis, target_pg)
+    except (RuntimeError, SCGOValidationError):
+        return None
+    return zs, analysis, None
+
+
 def _orient_seed_for_stabilizer(
     seed: Atoms,
     site_symmetry: str,
@@ -419,40 +472,44 @@ def _orient_seed_for_stabilizer(
     tol: float,
     rmsd_max: float,
     rng: Generator,
+    prepared: _PreparedSeedSpec | None = None,
 ) -> np.ndarray | None:
     """Center and orient ``seed`` so its coordinates are invariant under ``stabilizer_ops``."""
     stab = normalize_point_group(site_symmetry) or "C1"
-    pos = np.asarray(seed.get_positions(), dtype=np.float64)
-    if stab == "C1":
-        return (pos - np.mean(pos, axis=0)) @ random_rotation_matrix(rng).T
-
-    zs = _atomic_numbers_from_atoms(seed)
-    try:
-        sym = analyze_positions(zs, pos, tol=tol, compute_representatives=False)
-    except SCGOValidationError:
-        return None
-    if sym.point_group in ("Dinfh", "Cinfv"):
-        return _orient_linear_seed_for_stabilizer(
-            seed, sym.point_group, stab, stabilizer_ops, tol=tol, rng=rng
-        )
-
-    work = seed
-    if not contains_required_point_group(
-        sym.point_group,
-        stab,
-        detected_subgroups=sym.subgroups,
-        use_known_higher_groups=False,
-    ):
-        try:
-            work, _rms, _ = symmetrize_cluster_core(
-                seed, point_group=stab, tol=tol, rmsd_max=rmsd_max, update_tags=False
+    if prepared is not None:
+        if prepared.centered_pos is not None:
+            return prepared.centered_pos @ random_rotation_matrix(rng).T
+        if prepared.linear_pg is not None:
+            return _orient_linear_seed_for_stabilizer(
+                seed, prepared.linear_pg, stab, stabilizer_ops, tol=tol, rng=rng
             )
-        except SCGOValidationError:
+        if prepared.ops is None or prepared.frame_xyz is None:
             return None
+        rot = align_operations_to_target(
+            prepared.ops, stabilizer_ops, tol=DEFAULT_SYMMETRY_TOL, rng=rng
+        )
+        orient_xyz = None if rot is None else prepared.frame_xyz @ rot.T
+        zs = prepared.zs
+    else:
+        pos = np.asarray(seed.get_positions(), dtype=np.float64)
+        if stab == "C1":
+            return (pos - np.mean(pos, axis=0)) @ random_rotation_matrix(rng).T
+        parsed = _analyze_seed_for_group(
+            seed, stab, tol=tol, rmsd_max=rmsd_max, allow_snap=True
+        )
+        if parsed is None:
+            return None
+        zs, analysis, linear_pg = parsed
+        if linear_pg is not None:
+            return _orient_linear_seed_for_stabilizer(
+                seed, linear_pg, stab, stabilizer_ops, tol=tol, rng=rng
+            )
+        if analysis is None:
+            return None
+        orient_xyz = _align_analysis_to_ops(analysis, stab, stabilizer_ops, rng=rng)
 
-    orient_xyz = _align_atoms_to_ops(work, stab, stabilizer_ops, tol=tol, rng=rng)
     if orient_xyz is None or not verify_positions_invariant_under_ops(
-        zs, orient_xyz, stabilizer_ops, tol=max(tol * 5.0, 1e-2)
+        zs, orient_xyz, stabilizer_ops, tol=max(tol * 5.0, _INVARIANCE_TOL_FLOOR)
     ):
         return None
     return orient_xyz
@@ -511,20 +568,23 @@ def _finalize_validated_symmetric_seed(
     """Reorder, validate clashes/connectivity, center, verify PG at ``tol``, and stamp tags."""
     symbols = list(composition)
     raw_zs = _atomic_numbers_from_atoms(atoms)
-    target_zs = _symbols_to_z(symbols)
+    target_zs = symbols_to_atomic_numbers(symbols)
     try:
-        perm = _z_reorder_indices(raw_zs, target_zs)
+        perm = composition_reorder_indices(
+            raw_zs,
+            target_zs,
+            mismatch_msg=f"Cannot map assembled Z={raw_zs} onto target {target_zs}",
+        )
     except SCGOValidationError:
         return None
     xyz = np.asarray(atoms.get_positions(), dtype=np.float64)[perm]
     sym_in = verified_sym
     if sym_in is not None and not np.array_equal(perm, np.arange(len(perm))):
-        inv = {int(old): new for new, old in enumerate(perm)}
         sym_in = replace(
             sym_in,
-            representative_indices=[
-                inv[r] for r in sym_in.representative_indices if r in inv
-            ],
+            representative_indices=_remap_rep_indices(
+                sym_in.representative_indices, perm
+            ),
             atomic_numbers=target_zs,
         )
     try:
@@ -842,7 +902,7 @@ def _has_feasible_wyckoff_completion(
 ) -> bool:
     if not delta_symbols:
         return True
-    delta_zs = _symbols_to_z(list(delta_symbols))
+    delta_zs = symbols_to_atomic_numbers(delta_symbols)
     sites = (
         [s for s in gdata.ordered_sites if int(s.degrees_of_freedom) != 0]
         if origin_blocked
@@ -1034,13 +1094,88 @@ def _append_coset_radial_and_polar_params(
     return True
 
 
-def _build_seed_blocks(
+@dataclass(frozen=True)
+class _PreparedSeedSpec:
+    """Pre-analyzed immutable seed block reused across assembly trials."""
+
+    seed: Atoms
+    role: SymmetricSeedRole
+    symbols: list[str]
+    zs: list[int]
+    ops: np.ndarray | None = None
+    frame_xyz: np.ndarray | None = None
+    linear_pg: str | None = None
+    centered_pos: np.ndarray | None = None
+
+
+def _prepare_seed_specs(
     seed_specs: Sequence[tuple[Atoms, SymmetricSeedRole]],
+    pg: str,
+    *,
+    tol: float,
+    rmsd_max: float,
+) -> list[_PreparedSeedSpec] | None:
+    """Analyze/snap each immutable seed once before the multi-trial assembly loop."""
+    prepared: list[_PreparedSeedSpec] = []
+    for seed, role in seed_specs:
+        syms = seed.get_chemical_symbols()
+        stab = normalize_point_group(role.site_symmetry) or "C1"
+        if role.kind == "coset" and stab == "C1":
+            try:
+                zs = _atomic_numbers_from_atoms(seed)
+            except SCGOValidationError:
+                return None
+            pos = np.asarray(seed.get_positions(), dtype=np.float64)
+            prepared.append(
+                _PreparedSeedSpec(
+                    seed=seed,
+                    role=role,
+                    symbols=syms,
+                    zs=zs,
+                    centered_pos=pos - np.mean(pos, axis=0),
+                )
+            )
+            continue
+
+        is_centered = role.kind == "centered"
+        parsed = _analyze_seed_for_group(
+            seed,
+            pg if is_centered else stab,
+            tol=tol,
+            rmsd_max=rmsd_max,
+            allow_snap=not is_centered,
+        )
+        if parsed is None:
+            return None
+        zs, analysis, linear_pg = parsed
+        prepared.append(
+            _PreparedSeedSpec(
+                seed=seed,
+                role=role,
+                symbols=syms,
+                zs=zs,
+                ops=(
+                    np.asarray(analysis.operations, dtype=np.float64)
+                    if analysis is not None
+                    else None
+                ),
+                frame_xyz=(
+                    np.asarray(analysis.frame_xyz, dtype=np.float64)
+                    if analysis is not None
+                    else None
+                ),
+                linear_pg=linear_pg,
+            )
+        )
+    return prepared
+
+
+def _build_seed_blocks(
+    prepared_specs: Sequence[_PreparedSeedSpec],
     gdata: _CottonGroupData,
     rng: Generator,
     *,
     tol: float,
-    rmsd_max: float,
     target_nn: float,
     max_span: float,
     has_delta: bool,
@@ -1057,8 +1192,7 @@ def _build_seed_blocks(
     ]
     | None
 ):
-    """Align/orient rigid seed blocks and construct their affine DOF basis."""
-    pg = gdata.point_group
+    """Orient pre-analyzed rigid seed blocks and construct their affine DOF basis."""
     inv_basis = gdata.inv_basis
     n_inv = len(inv_basis)
 
@@ -1069,14 +1203,20 @@ def _build_seed_blocks(
     cursor = rigid_id = centered_count = 0
     any_origin = False
 
-    for seed, role in seed_specs:
-        syms_s = seed.get_chemical_symbols()
+    for prep in prepared_specs:
+        role = prep.role
+        syms_s = prep.symbols
         n_s = len(syms_s)
         if role.kind == "centered":
-            aligned = align_seed_to_cotton_frame(seed, pg, tol=tol, rng=rng)
-            if aligned is None:
+            if prep.ops is None or prep.frame_xyz is None:
                 return None
-            xyz_c, occ_origin = aligned
+            rot = align_operations_to_target(
+                prep.ops, gdata.ops, tol=DEFAULT_SYMMETRY_TOL, rng=rng
+            )
+            if rot is None:
+                return None
+            xyz_c = prep.frame_xyz @ rot.T
+            occ_origin = _origin_occupied(xyz_c, prep.zs)
             if (
                 centered_count > 0
                 and n_inv == 0
@@ -1111,12 +1251,13 @@ def _build_seed_blocks(
                 return None
             unit_dir, stab_ops, cosets = sampled
             oriented = _orient_seed_for_stabilizer(
-                seed,
+                prep.seed,
                 role.site_symmetry,
                 stab_ops,
                 tol=tol,
-                rmsd_max=rmsd_max,
+                rmsd_max=0.0,
                 rng=rng,
+                prepared=prep,
             )
             if oriented is None:
                 return None
@@ -1135,10 +1276,10 @@ def _build_seed_blocks(
                 inv_basis,
                 rng,
                 atoms_per_copy=n_s,
-                min_radius=0.15 * target_nn,
+                min_radius=_COSET_MIN_RADIUS_FRAC * target_nn,
                 max_span=max_span,
                 r_init=r_hint,
-                add_polar=len(seed_specs) > 1 or has_delta,
+                add_polar=len(prepared_specs) > 1 or has_delta,
                 polar_scale=target_nn,
             ):
                 return None
@@ -1214,7 +1355,7 @@ def _append_delta_orbit_blocks(
                     inv_basis,
                     rng,
                     atoms_per_copy=1,
-                    min_radius=0.18 * target_nn,
+                    min_radius=_ORBIT_MIN_RADIUS_FRAC * target_nn,
                     max_span=max_span,
                     r_init=r_init,
                     add_polar=True,
@@ -1341,9 +1482,9 @@ def assemble_symmetric_seeds(
         return None
 
     delta_syms = _compute_composition_delta(used_counts, target_counts)[0]
-    delta_zs = _symbols_to_z(delta_syms) if delta_syms else []
+    delta_zs = symbols_to_atomic_numbers(delta_syms) if delta_syms else []
     target_nn = BOND_REPAIR_INSET * mean_covalent_bond_length_from_zs(
-        _symbols_to_z(target_composition)
+        symbols_to_atomic_numbers(target_composition)
     )
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     cf_norm = normalize_connectivity_factor(connectivity_factor)
@@ -1371,16 +1512,18 @@ def assemble_symmetric_seeds(
     z_to_sym = {int(_symbol_to_z[s]): s for s in set(target_composition)}
     n_inv = len(gdata.inv_basis)
     solve_budget = [_MAX_SEED_ASSEMBLY_LBFGS_SOLVES]
+    prepared_specs = _prepare_seed_specs(seed_specs, pg, tol=tol, rmsd_max=rmsd_max)
+    if prepared_specs is None:
+        return None
 
     for trial in range(max_trials):
         if solve_budget[0] <= 0:
             break
         seed_built = _build_seed_blocks(
-            seed_specs,
+            prepared_specs,
             gdata,
             rng,
             tol=tol,
-            rmsd_max=rmsd_max,
             target_nn=target_nn,
             max_span=max_span,
             has_delta=bool(delta_zs),

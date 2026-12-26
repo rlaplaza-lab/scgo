@@ -24,7 +24,6 @@ from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.constants import DEFAULT_FMAX_THRESHOLD
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
-from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.provenance import output_json_provenance
 from scgo.utils.combine_atoms import (
     concatenate_inherit_cell_pbc as combine_core_adsorbate,
@@ -37,12 +36,9 @@ from scgo.utils.rng_helpers import ensure_rng_or_create
 def _validate_combined(
     combined: Atoms, config: ClusterAdsorbateConfig
 ) -> tuple[bool, str]:
-    min_dist_factor = max(
-        float(config.structure_min_distance_factor), BLMIN_RATIO_DEFAULT
-    )
     return validate_combined_cluster_structure(
         combined,
-        min_distance_factor=min_dist_factor,
+        min_distance_factor=config.effective_min_distance_factor,
         connectivity_factor=config.structure_connectivity_factor,
         check_clashes=config.structure_check_clashes,
         check_connectivity=config.structure_check_connectivity,

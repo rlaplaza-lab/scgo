@@ -39,11 +39,14 @@ from scgo.system_types.connectivity_factor import (
     pair_bond_threshold,
 )
 from scgo.utils.cache import get_global_cache
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
     ROTATION_AXIS_TOLERANCE,
     dense_mst_from_condensed,
     normalize_or,
     perpendicular_unit,
+    random_rotation_matrix,
+    rotate_positions_about_point,
 )
 from scgo.utils.geometry_math import (
     pairwise_distances as _pairwise_distances,
@@ -1222,6 +1225,7 @@ def _identify_safe_removal_candidates(
     *,
     dist: np.ndarray | None = None,
     radii: np.ndarray | None = None,
+    max_safe: int | None = None,
 ) -> list[int]:
     """Identify which candidates can be safely removed without disconnecting.
 
@@ -1236,19 +1240,17 @@ def _identify_safe_removal_candidates(
         max_to_check: Maximum number of candidates to check (for performance)
         dist: Optional precomputed pairwise distance matrix
         radii: Optional precomputed covalent-radii array
+        max_safe: Optional cap on safe candidates to return (enables early exit)
 
     Returns:
         List of atom indices that can be safely removed without disconnecting
         the cluster. Empty list if none are safe or if cluster is too small.
     """
-    if len(cluster) <= 2:
-        # Removing from 1-2 atom clusters would leave disconnected or empty
+    if len(cluster) <= 2 or not candidate_indices:
+        return []
+    if max_safe is not None and max_safe <= 0:
         return []
 
-    if not candidate_indices:
-        return []
-
-    # Limit checks for performance
     candidates_to_check = candidate_indices[:max_to_check]
     n = len(cluster)
     adj = _build_connectivity_adjacency(
@@ -1265,6 +1267,8 @@ def _identify_safe_removal_candidates(
             continue
         if _connected_without_node(adj, n, idx):
             safe_candidates.append(idx)
+            if max_safe is not None and len(safe_candidates) >= max_safe:
+                break
 
     return safe_candidates
 
@@ -1538,6 +1542,33 @@ def _validate_cluster_defaults(
     )
 
 
+def rotate_atoms_randomly(
+    atoms: Atoms,
+    rng: np.random.Generator,
+    *,
+    center: bool = False,
+) -> Atoms:
+    """Return a defensive SO(3)-rotated copy of ``atoms`` about its COM."""
+    rotated = copy_atoms(atoms)
+    if center:
+        rotated.center()
+    if len(rotated) == 0:
+        return rotated
+    rot = random_rotation_matrix(rng)
+    rotated.set_positions(
+        rotate_positions_about_point(
+            rotated.get_positions(), rotated.get_center_of_mass(), rot
+        )
+    )
+    return rotated
+
+
+def _remap_rep_indices(reps: Sequence[int], perm: np.ndarray) -> list[int]:
+    """Remap symmetry representative indices after applying index permutation ``perm``."""
+    inv = {int(old_idx): new_idx for new_idx, old_idx in enumerate(perm)}
+    return [inv[r] for r in reps if r in inv]
+
+
 def composition_reorder_indices[T](
     source: Sequence[T],
     target: Sequence[T],
@@ -1587,10 +1618,9 @@ def reorder_cluster_to_composition(cluster: Atoms, composition: Sequence[str]) -
     out = sub if type(sub) is Atoms else Atoms(sub)
     kvp = out.info.get("key_value_pairs")
     if isinstance(kvp, dict) and isinstance(reps := kvp.get(TAG_REPRESENTATIVES), list):
-        inv = {int(old_idx): new_idx for new_idx, old_idx in enumerate(selection)}
         out.info["key_value_pairs"] = {
             **kvp,
-            TAG_REPRESENTATIVES: [inv[r] for r in reps if r in inv],
+            TAG_REPRESENTATIVES: _remap_rep_indices(reps, selection),
         }
     return out
 

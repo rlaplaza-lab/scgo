@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from scgo.database.constants import (
     DEFAULT_DB_STAMP_CACHE_MAX_SIZE,
@@ -16,6 +17,9 @@ from scgo.database.constants import (
 )
 from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from scgo.database.connection import SqliteFileFingerprint
 
 logger = get_logger(__name__)
 
@@ -77,11 +81,9 @@ def get_db_stamp(db_path: str | Path) -> dict[str, str]:
     return meta
 
 
-_SidecarStat = tuple[int, int] | None
-_StatSignature = tuple[int, int, _SidecarStat, _SidecarStat]
-_StampCacheEntry = tuple[_StatSignature, bool]
+_StampCacheEntry = tuple["SqliteFileFingerprint", bool]
 
-# Bounded LRU cache mapping resolved path -> ((mtime_ns, size, wal_stat, journal_stat), is_scgo).
+# Bounded LRU cache mapping resolved path -> (SqliteFileFingerprint, is_scgo).
 _scgo_database_cache: BoundedLRUCache[str, _StampCacheEntry] = BoundedLRUCache(
     DEFAULT_DB_STAMP_CACHE_MAX_SIZE
 )
@@ -140,16 +142,15 @@ def is_scgo_db(db_path: str | Path) -> bool:
         return False
 
     key = fp[0]
-    stat_sig: _StatSignature = (fp[1], fp[2], fp[3], fp[4])
     cached = _scgo_database_cache.get(key)
-    if cached is not None and cached[0] == stat_sig:
+    if cached is not None and cached[0] == fp:
         return cached[1]
 
     resolved = Path(key)
     meta, cacheable = _read_db_stamp(resolved)
     result = _is_valid_db_stamp(meta, resolved)
     if cacheable:
-        _scgo_database_cache.put(key, (stat_sig, result))
+        _scgo_database_cache.put(key, (fp, result))
     return result
 
 

@@ -14,10 +14,9 @@ REPRODUCIBILITY_RTOL = 1e-10
 REPRODUCIBILITY_ATOL = 1e-12
 
 # Cluster size configurations
-_FULL_INIT_MATRIX = os.environ.get("SCGO_FULL_INIT_MATRIX", "0") == "1"
-SMALL_SIZES = [4, 6, 8, 10] if _FULL_INIT_MATRIX else [4]
-MEDIUM_SIZES = [15, 20, 25, 30] if _FULL_INIT_MATRIX else [15]
-LARGE_SIZES = [40, 50, 60] if _FULL_INIT_MATRIX else [40]
+SMALL_SIZES = [4]
+MEDIUM_SIZES = [15]
+LARGE_SIZES = [40]
 
 # Composition configurations
 MIXED_COMPOSITIONS = {

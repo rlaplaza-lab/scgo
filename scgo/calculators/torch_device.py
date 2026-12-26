@@ -130,10 +130,12 @@ def as_torch_device(device: Any) -> Any:
 
 
 def canonical_cuda_device_key(device: Any) -> str:
-    """Return a canonical device key string (normalizing bare ``cuda`` to ``cuda:<cur>``)."""
+    """Return a canonical device key string matching :func:`devices_equivalent`."""
     resolved = as_torch_device(device)
     if resolved.type == "cuda" and resolved.index is None and torch.cuda.is_available():
         return f"cuda:{torch.cuda.current_device()}"
+    if resolved.type in ("cpu", "mps") and resolved.index in (None, 0):
+        return resolved.type
     return str(resolved)
 
 

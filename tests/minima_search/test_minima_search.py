@@ -29,6 +29,33 @@ from tests.helpers import (
 )
 
 
+def _call_run_trials(
+    output_dir: str | Path,
+    rng: Generator,
+    *,
+    composition: list[str] | None = None,
+    global_optimizer: Any = "bh",
+    gok: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> list[tuple[float, Atoms]]:
+    """Compact test wrapper around ``run_trials`` with EMT + gas_cluster defaults."""
+    eff_gok = {"niter": 1, "system_type": "gas_cluster"} if gok is None else dict(gok)
+    defaults: dict[str, Any] = {
+        "calculator_for_global_optimization": EMT(),
+        "validate_with_hessian": False,
+        "verbosity": 0,
+    }
+    defaults.update(kwargs)
+    return run_trials(
+        composition=["Pt", "Pt"] if composition is None else composition,
+        global_optimizer=global_optimizer,
+        global_optimizer_kwargs=eff_gok,
+        output_dir=str(output_dir),
+        rng=rng,
+        **defaults,
+    )
+
+
 class TestRequireCalculator:
     """Tests for _require_calculator function."""
 
@@ -44,6 +71,32 @@ class TestRequireCalculator:
         provided_calc = EMT()
         calc = main_mod._require_calculator(provided_calc)
         assert calc is provided_calc
+
+
+def _call_scgo(
+    output_dir: str | Path,
+    rng: Generator,
+    *,
+    composition: list[str] | None = None,
+    global_optimizer: Any = "simple",
+    gok: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> list[tuple[float, Atoms]]:
+    defaults: dict[str, Any] = {
+        "calculator_for_global_optimization": EMT(),
+        "verbosity": 0,
+    }
+    defaults.update(kwargs)
+    return scgo(
+        composition=["Pt", "Pt"] if composition is None else composition,
+        global_optimizer=global_optimizer,
+        global_optimizer_kwargs=(
+            {"niter": 1, "system_type": "gas_cluster"} if gok is None else dict(gok)
+        ),
+        output_dir=str(output_dir),
+        rng=rng,
+        **defaults,
+    )
 
 
 class TestScgoFunction:
@@ -70,32 +123,21 @@ class TestScgoFunction:
         extra_kwargs: dict[str, Any],
     ) -> None:
         """Test scgo() across bh, ga, and simple optimizers."""
-        output_dir = str(tmp_path / f"test_{optimizer}")
-        results = scgo(
+        output_dir = tmp_path / f"test_{optimizer}"
+        results = _call_scgo(
+            output_dir,
+            rng,
             composition=composition,
             global_optimizer=optimizer,
-            global_optimizer_kwargs={"system_type": "gas_cluster", **extra_kwargs},
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
+            gok={"system_type": "gas_cluster", **extra_kwargs},
         )
-
         assert len(results) >= 1
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
-        assert os.path.exists(output_dir)
+        assert output_dir.exists()
 
     def test_scgo_requires_system_type(self, tmp_path: Path, rng: Generator) -> None:
         with pytest.raises(SCGOValidationError, match="system_type must be set"):
-            scgo(
-                composition=["Pt", "Pt"],
-                global_optimizer="simple",
-                global_optimizer_kwargs={"niter": 1},
-                output_dir=str(tmp_path / "missing_system_type"),
-                rng=rng,
-                calculator_for_global_optimization=EMT(),
-                verbosity=0,
-            )
+            _call_scgo(tmp_path / "missing_system_type", rng, gok={"niter": 1})
 
     def test_scgo_surface_bh_is_supported(
         self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
@@ -106,8 +148,6 @@ class TestScgoFunction:
             adsorption_height_min=1.0,
             adsorption_height_max=2.5,
         )
-        slab = surface_config.slab
-
         captured: dict[str, Any] = {}
 
         def _fake_bh_go(*, atoms: Atoms, **kwargs: Any) -> list[tuple[float, Atoms]]:
@@ -118,29 +158,25 @@ class TestScgoFunction:
         monkeypatch.setattr(main_mod, "bh_go", _fake_bh_go)
         monkeypatch.setitem(main_mod._ALGORITHM_REGISTRY, "bh", _fake_bh_go)
 
-        results = scgo(
+        results = _call_scgo(
+            tmp_path / "surface_bh",
+            rng,
             composition=["Pt", "O", "H"],
             global_optimizer="bh",
-            global_optimizer_kwargs={
+            gok={
                 "niter": 1,
                 "niter_local_relaxation": 1,
                 "system_type": "surface_cluster_adsorbate",
                 "surface_config": surface_config,
                 "adsorbate_definition": AdsorbateDefinition(
-                    core_symbols=["Pt"],
-                    adsorbate_symbols=["O", "H"],
+                    core_symbols=["Pt"], adsorbate_symbols=["O", "H"]
                 ),
                 "adsorbate_fragment_template": Atoms(
                     symbols=["O", "H"], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]]
                 ),
             },
-            output_dir=str(tmp_path / "surface_bh"),
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
         )
-        assert results == []
-        assert len(captured["atoms"]) > len(slab)
+        assert results == [] and len(captured["atoms"]) > len(surface_config.slab)
 
     def test_scgo_gas_adsorbate_bh_strips_init_only_kwargs(
         self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
@@ -160,44 +196,46 @@ class TestScgoFunction:
             adsorbate_symbols=["O"],
             adsorbate_fragment_lengths=[1],
         )
-        frag = Atoms(symbols=["O"], positions=[[0.0, 0.0, 0.0]])
-
-        results = scgo(
+        results = _call_scgo(
+            tmp_path / "gas_bh",
+            rng,
             composition=["Pt", "Pt", "O"],
             global_optimizer="bh",
-            global_optimizer_kwargs={
+            gok={
                 "niter": 1,
                 "niter_local_relaxation": 1,
                 "system_type": "gas_cluster_adsorbate",
                 "adsorbate_definition": ads_def,
-                "adsorbate_fragment_template": frag,
+                "adsorbate_fragment_template": Atoms(
+                    symbols=["O"], positions=[[0.0, 0.0, 0.0]]
+                ),
                 "vacuum": 12.0,
                 "init_mode": "smart",
                 "max_hierarchical_attempts": 5,
                 "previous_search_glob": "**/*.db",
             },
-            output_dir=str(tmp_path / "gas_bh"),
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
         )
-        assert results == []
-        assert len(captured["atoms"]) == 3
+        assert results == [] and len(captured["atoms"]) == 3
         bh_kwargs = captured["kwargs"]
         assert bh_kwargs["adsorbate_definition"] == ads_def
         assert "adsorbate_fragment_template" in bh_kwargs
-        assert "vacuum" not in bh_kwargs
-        assert "init_mode" not in bh_kwargs
-        assert "max_hierarchical_attempts" not in bh_kwargs
-        assert "previous_search_glob" not in bh_kwargs
+        for stripped in (
+            "vacuum",
+            "init_mode",
+            "max_hierarchical_attempts",
+            "previous_search_glob",
+        ):
+            assert stripped not in bh_kwargs
 
     def test_scgo_gas_adsorbate_empty_core_is_noop(
         self, tmp_path: Path, rng: Generator
     ) -> None:
-        results = scgo(
+        results = _call_scgo(
+            tmp_path / "gas_empty_core_noop",
+            rng,
             composition=["O", "H"],
             global_optimizer="ga",
-            global_optimizer_kwargs={
+            gok={
                 "niter": 1,
                 "population_size": 2,
                 "system_type": "gas_cluster_adsorbate",
@@ -210,85 +248,36 @@ class TestScgoFunction:
                     symbols=["O", "H"], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]]
                 ),
             },
-            output_dir=str(tmp_path / "gas_empty_core_noop"),
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
         )
         assert results == []
 
-    def test_scgo_unknown_optimizer(self, tmp_path: Path, rng: Generator) -> None:
-        """Test scgo() raises error for unknown optimizer."""
-        composition = ["Pt", "Pt"]
-        output_dir = str(tmp_path / "test_unknown")
-
+    @pytest.mark.parametrize("bad_opt", ["unknown", None])
+    def test_scgo_invalid_optimizer_raises(
+        self, tmp_path: Path, rng: Generator, bad_opt: Any
+    ) -> None:
         with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
-            scgo(
-                composition=composition,
-                global_optimizer="unknown",  # type: ignore[arg-type]
-                global_optimizer_kwargs={"system_type": "gas_cluster"},
-                output_dir=output_dir,
-                rng=rng,
-                calculator_for_global_optimization=EMT(),
-                verbosity=0,
-            )
+            _call_scgo(tmp_path / "test_bad_opt", rng, global_optimizer=bad_opt)
 
-    def test_scgo_creates_output_directory(
+    def test_scgo_creates_output_directory_and_adds_provenance(
         self, tmp_path: Path, rng: Generator
     ) -> None:
-        """Test scgo() creates output directory if it doesn't exist."""
-        composition = ["Pt", "Pt"]
-        output_dir = str(tmp_path / "new_dir" / "subdir")
-
-        scgo(
-            composition=composition,
-            global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
-        )
-
-        assert os.path.exists(output_dir)
-
-    def test_scgo_adds_provenance(self, tmp_path: Path, rng: Generator) -> None:
-        """Test scgo() adds provenance metadata to results."""
-        composition = ["Pt", "Pt"]
-        output_dir = str(tmp_path / "test_provenance")
-        run_id = "test_run_123"
-
-        results = scgo(
-            composition=composition,
-            global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=output_dir,
-            rng=rng,
-            run_id=run_id,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
-        )
-
         from scgo.metadata.atoms import get_tag
 
-        assert len(results) >= 1
-        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
-        for _, atoms in results:
-            assert get_tag(atoms, "run_id") == run_id
+        output_dir = tmp_path / "new_dir" / "subdir"
+        run_id = "test_run_123"
+        results = _call_scgo(output_dir, rng, run_id=run_id)
+        assert output_dir.exists() and len(results) >= 1
+        assert_minima_structurally_valid(results, expected_n_atoms=2)
+        assert all(get_tag(atoms, "run_id") == run_id for _, atoms in results)
 
     def test_scgo_empty_composition(self, tmp_path: Path, rng: Generator) -> None:
-        """Test scgo() raises error for empty composition."""
-        composition: list[str] = []
-        output_dir = str(tmp_path / "test_empty")
-
         with pytest.raises(SCGOValidationError, match="Composition cannot be empty"):
-            scgo(
-                composition=composition,
-                global_optimizer="simple",
-                global_optimizer_kwargs={"niter": 1},
-                output_dir=output_dir,
-                rng=rng,
-                verbosity=0,
+            _call_scgo(
+                tmp_path / "test_empty",
+                rng,
+                composition=[],
+                gok={"niter": 1},
+                calculator_for_global_optimization=None,
             )
 
 
@@ -299,22 +288,12 @@ class TestRunTrials:
         """run_trials() runs once, creates run_*/, and places the DB at the run root."""
         composition = ["Pt", "Pt", "Pt"]
         output_dir = str(tmp_path / "trials_test")
-
-        results = run_trials(
+        results = _call_run_trials(
+            output_dir,
+            rng,
             composition=composition,
-            global_optimizer="bh",
-            global_optimizer_kwargs={
-                "niter": 2,
-                "niter_local_relaxation": 3,
-                "system_type": "gas_cluster",
-            },
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            verbosity=0,
+            gok={"niter": 2, "niter_local_relaxation": 3, "system_type": "gas_cluster"},
         )
-
         assert len(results) >= 1
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
         run_dirs = [d for d in os.listdir(output_dir) if d.startswith("run_")]
@@ -327,63 +306,39 @@ class TestRunTrials:
         self, tmp_path: Path, rng: Generator
     ) -> None:
         """Test run_trials() requires system_type in global_optimizer_kwargs."""
-        composition = ["Pt", "Pt"]
-        output_dir = str(tmp_path / "trials_missing_st")
-
         with pytest.raises(SCGOValidationError, match="system_type must be set"):
-            run_trials(
-                composition=composition,
-                global_optimizer="bh",
-                global_optimizer_kwargs={"niter": 1},
-                output_dir=output_dir,
-                rng=rng,
-                verbosity=0,
+            _call_run_trials(
+                tmp_path / "trials_missing_st",
+                rng,
+                gok={"niter": 1},
+                calculator_for_global_optimization=None,
             )
 
     def test_run_trials_with_run_id(self, tmp_path: Path, rng: Generator) -> None:
         """Test run_trials() uses provided run_id."""
-        composition = ["Pt", "Pt"]
-        output_dir = str(tmp_path / "trials_custom_id")
+        output_dir = tmp_path / "trials_custom_id"
         custom_run_id = "custom_run_123"
-
-        run_trials(
-            composition=composition,
-            global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=output_dir,
-            rng=rng,
-            run_id=custom_run_id,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            verbosity=0,
+        _call_run_trials(
+            output_dir, rng, global_optimizer="simple", run_id=custom_run_id
         )
-
-        # Should create directory with custom run_id
-        run_dir = os.path.join(output_dir, custom_run_id)
-        assert os.path.exists(run_dir)
+        assert (output_dir / custom_run_id).exists()
 
     def test_run_trials_with_ga(self, tmp_path: Path, rng: Generator) -> None:
         """Test run_trials() with genetic algorithm."""
         composition = ["Pt", "Pt", "Pt"]
-        output_dir = str(tmp_path / "trials_ga")
-
-        results = run_trials(
+        results = _call_run_trials(
+            tmp_path / "trials_ga",
+            rng,
             composition=composition,
             global_optimizer="ga",
-            global_optimizer_kwargs={
+            gok={
                 "niter": 2,
                 "population_size": 3,
                 "niter_local_relaxation": 3,
                 "n_jobs_population_init": 1,
                 "system_type": "gas_cluster",
             },
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            verbosity=0,
         )
-
         assert len(results) >= 1
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
 
@@ -554,21 +509,13 @@ class TestRunTrialsSurfaceAlignment:
 
         cfg = make_pt111_surface_config(size=(2, 2, 1), fix_all_slab_atoms=True)
         output_dir = str(tmp_path / "slab_align")
-
-        run_trials(
+        _call_run_trials(
+            output_dir,
+            rng,
             composition=["Pt"],
             global_optimizer="simple",
-            global_optimizer_kwargs={
-                "niter": 1,
-                "system_type": "surface_cluster",
-                "surface_config": cfg,
-            },
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
+            gok={"niter": 1, "system_type": "surface_cluster", "surface_config": cfg},
             tag_final_minima=False,
-            verbosity=0,
         )
 
         assert align_calls == 1
@@ -600,16 +547,11 @@ class TestRunTrialsSurfaceAlignment:
 
         monkeypatch.setattr(main_mod, "_align_slab_minimum_to_reference", _spy_align)
 
-        run_trials(
-            composition=["Pt", "Pt"],
+        _call_run_trials(
+            tmp_path / "gas_no_align",
+            rng,
             global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=str(tmp_path / "gas_no_align"),
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
             tag_final_minima=False,
-            verbosity=0,
         )
 
         assert align_calls == 0
@@ -727,18 +669,8 @@ def test_run_trials_backfills_run_id_before_xyz_filename(
 
     output_dir = tmp_path / "Pt2_searches"
     run_id = "run_20260101_120000_000001"
-    minima = run_trials(
-        composition=["Pt", "Pt"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-        output_dir=str(output_dir),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        tag_final_minima=False,
-        rng=rng,
-        verbosity=0,
-        run_id=run_id,
-        clean=True,
+    minima = _call_run_trials(
+        output_dir, rng, tag_final_minima=False, run_id=run_id, clean=True
     )
     assert len(minima) == 1
     xyz_files = list((output_dir / "final_unique_minima").glob("*.xyz"))
@@ -800,21 +732,13 @@ def test_run_trials_passes_hessian_params_to_is_true_minimum(
         main_mod, "filter_unique_minima", lambda candidates, *_args, **_kw: candidates
     )
 
-    outdir = str(tmp_path / "searches")
-    run_trials(
-        composition=["Pt", "Pt"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "system_type": "gas_cluster",
-        },
-        output_dir=outdir,
-        calculator_for_global_optimization=EMT(),
+    _call_run_trials(
+        tmp_path / "searches",
+        rng,
         validate_with_hessian=True,
         check_hessian=False,
         fmax_threshold=0.02,
         imag_freq_threshold=25.0,
-        rng=rng,
         clean=True,
     )
 
@@ -853,10 +777,11 @@ def test_run_trials_dedupe(
 
     monkeypatch.setattr(main_mod, "filter_unique_minima", _spy_filter)
 
-    run_trials(
-        composition=["Pt", "Pt"],
+    _call_run_trials(
+        tmp_path / "searches",
+        rng,
         global_optimizer="ga",
-        global_optimizer_kwargs={
+        gok={
             "niter": 1,
             "system_type": "gas_cluster",
             "energy_tolerance": 0.05,
@@ -864,10 +789,6 @@ def test_run_trials_dedupe(
             "comparator_pair_cor_max": 0.4,
             "comparator_n_top": 1,
         },
-        output_dir=str(tmp_path / "searches"),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
         clean=True,
         search_mobile_count=2,
     )
@@ -915,19 +836,49 @@ def test_run_trials_dedupe_n_top_override_and_fallback(
     if search_mobile_count is not None:
         extra_kw["search_mobile_count"] = search_mobile_count
 
-    run_trials(
+    _call_run_trials(
+        tmp_path / "searches",
+        rng,
         composition=["Pt", "Pt", "Pt"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-        output_dir=str(tmp_path / "searches"),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
         clean=True,
         **extra_kw,
     )
 
     assert captured["n_top"] == expected_n_top
+
+
+class _FakeExecutor:
+    """Shared fake ProcessPoolExecutor for parallel validation unit tests."""
+
+    def __init__(
+        self,
+        *,
+        init_exc: Exception | None = None,
+        future_exc: Exception | None = None,
+        on_init: Any = None,
+    ) -> None:
+        self._future_exc = future_exc
+        if on_init is not None:
+            on_init()
+        if init_exc is not None:
+            raise init_exc
+
+    def __enter__(self) -> "_FakeExecutor":
+        return self
+
+    def __exit__(self, *_a: Any) -> Literal[False]:
+        return False
+
+    def submit(self, fn: Any, payload: Any) -> Any:
+        exc = self._future_exc
+
+        class _Future:
+            def result(self) -> Any:
+                if exc is not None:
+                    raise exc
+                return fn(payload)
+
+        return _Future()
 
 
 class TestValidateCandidatesParallel:
@@ -941,148 +892,68 @@ class TestValidateCandidatesParallel:
     def test_single_worker_skips_parallel(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """With <=1 worker the helper defers to the sequential caller path."""
-        called = {"submit": False}
-
-        class _Tracked:
-            def __init__(self, *a: Any, **k: Any) -> None:
-                _ = (a, k)
-                called["submit"] = True
-
-            def __enter__(self) -> "_Tracked":
-                return self
-
-            def __exit__(self, *a: Any) -> None:
-                _ = a
-
-        monkeypatch.setattr(main_mod, "ProcessPoolExecutor", _Tracked)
+        called = {"init": False}
+        monkeypatch.setattr(
+            main_mod,
+            "ProcessPoolExecutor",
+            lambda *_a, **_k: _FakeExecutor(
+                on_init=lambda: called.__setitem__("init", True)
+            ),
+        )
         ok, minima = main_mod._validate_candidates_parallel(EMT(), self._payloads(), 1)
-        assert ok is False
-        assert minima == []
-        assert called["submit"] is False
+        assert ok is False and minima == [] and called["init"] is False
 
-    def test_fallback_on_pickling_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A non-picklable calculator must fall back, not crash."""
-        import pickle
-
-        class _Boom:
-            def __init__(self, *a: Any, **k: Any) -> None:
-                _ = (a, k)
-                raise pickle.PicklingError("calculator is not picklable")
-
-            def __enter__(self) -> "_Boom":
-                return self
-
-            def __exit__(self, *a: Any) -> None:
-                _ = a
-
-        monkeypatch.setattr(main_mod, "ProcessPoolExecutor", _Boom)
-        ok, minima = main_mod._validate_candidates_parallel(EMT(), self._payloads(), 2)
-        assert ok is False
-        assert minima == []
-
-    def test_fallback_on_broken_process_pool(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "exc_factory",
+        [
+            lambda: __import__("pickle").PicklingError("not picklable"),
+            lambda: __import__(
+                "concurrent.futures.process", fromlist=["BrokenProcessPool"]
+            ).BrokenProcessPool("worker died"),
+        ],
+        ids=["pickling_error", "broken_pool"],
+    )
+    def test_fallback_on_pool_startup_error(
+        self, monkeypatch: pytest.MonkeyPatch, exc_factory: Any
     ) -> None:
-        """A broken worker pool at startup must fall back, not crash."""
-
-        class _Boom:
-            def __init__(self, *a: Any, **k: Any) -> None:
-                _ = (a, k)
-                from concurrent.futures.process import BrokenProcessPool
-
-                raise BrokenProcessPool("worker died")
-
-            def __enter__(self) -> "_Boom":
-                return self
-
-            def __exit__(self, *a: Any) -> None:
-                _ = a
-
-        monkeypatch.setattr(main_mod, "ProcessPoolExecutor", _Boom)
+        monkeypatch.setattr(
+            main_mod,
+            "ProcessPoolExecutor",
+            lambda *_a, **_k: _FakeExecutor(init_exc=exc_factory()),
+        )
         ok, minima = main_mod._validate_candidates_parallel(EMT(), self._payloads(), 2)
-        assert ok is False
-        assert minima == []
+        assert ok is False and minima == []
 
     def test_parallel_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A working executor returns validated minima with parallel_ok=True."""
-
-        class _FakeFuture:
-            def __init__(self, value: Any) -> None:
-                self._value = value
-
-            def result(self) -> Any:
-                return self._value
-
-        class _SyncExecutor:
-            def __init__(self, *a: Any, **k: Any) -> None:
-                _ = (a, k)
-
-            def __enter__(self) -> "_SyncExecutor":
-                return self
-
-            def __exit__(self, *a: Any) -> None:
-                _ = a
-
-            def submit(self, fn: Any, payload: Any) -> _FakeFuture:
-                return _FakeFuture(fn(payload))
-
-        monkeypatch.setattr(main_mod, "ProcessPoolExecutor", _SyncExecutor)
+        monkeypatch.setattr(
+            main_mod, "ProcessPoolExecutor", lambda *_a, **_k: _FakeExecutor()
+        )
         monkeypatch.setattr(
             main_mod, "_validate_minimum_worker", lambda p: (p[0], p[1])
         )
-
         ok, minima = main_mod._validate_candidates_parallel(EMT(), self._payloads(), 2)
-        assert ok is True
-        assert len(minima) == 4
-        assert {e for e, _ in minima} == {0.0, 1.0, 2.0, 3.0}
+        assert ok is True and {e for e, _ in minima} == {0.0, 1.0, 2.0, 3.0}
 
-    def test_parallel_validation_falls_back_on_scgo_runtime_error(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "worker_exc",
+        [
+            SCGORuntimeError("worker calc uninitialized"),
+            RuntimeError("CUDA in fork"),
+        ],
+    )
+    def test_parallel_validation_falls_back_on_worker_errors(
+        self, monkeypatch: pytest.MonkeyPatch, worker_exc: Exception
     ) -> None:
-        """SCGORuntimeError or 100% worker failures must trigger sequential fallback."""
-        a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-        payloads: list[tuple[float, Atoms, float, bool, float | str]] = [
-            (-1.0, a.copy(), 0.05, True, "auto") for _ in range(3)
-        ]
-
-        class _BoomFuture:
-            def __init__(self, exc: Exception) -> None:
-                self._exc = exc
-
-            def result(self) -> Any:
-                raise self._exc
-
-        class _FakePool:
-            def __init__(self, exc: Exception) -> None:
-                self._exc = exc
-
-            def __enter__(self) -> "_FakePool":
-                return self
-
-            def __exit__(self, *_a: Any) -> Literal[False]:
-                return False
-
-            def submit(self, *_a: Any, **_kw: Any) -> _BoomFuture:
-                return _BoomFuture(self._exc)
-
+        """SCGORuntimeError or 100% worker failures trigger sequential fallback."""
         monkeypatch.setattr(
             main_mod,
             "ProcessPoolExecutor",
-            lambda **_kw: _FakePool(SCGORuntimeError("worker calc uninitialized")),
+            lambda *_a, **_k: _FakeExecutor(future_exc=worker_exc),
         )
-        ok, res = main_mod._validate_candidates_parallel(EMT(), payloads, n_workers=2)
-        assert ok is False
-        assert res == []
-
-        monkeypatch.setattr(
-            main_mod,
-            "ProcessPoolExecutor",
-            lambda **_kw: _FakePool(RuntimeError("CUDA in fork")),
+        ok, res = main_mod._validate_candidates_parallel(
+            EMT(), self._payloads(3), n_workers=2
         )
-        ok2, res2 = main_mod._validate_candidates_parallel(EMT(), payloads, n_workers=2)
-        assert ok2 is False
-        assert res2 == []
+        assert ok is False and res == []
 
 
 def test_is_true_minimum_propagates_scgo_runtime_error() -> None:
@@ -1267,17 +1138,8 @@ def test_run_trials_rejects_traversal_run_id_without_creating_dirs(
     """run_trials rejects unsafe run_id values before creating any directory."""
     output_dir = tmp_path / "Pt2_searches"
     with pytest.raises(SCGOValidationError, match="Invalid run_id"):
-        run_trials(
-            composition=["Pt", "Pt"],
-            global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=str(output_dir),
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            rng=rng,
-            verbosity=0,
-            run_id=bad_run_id,
-            clean=True,
+        _call_run_trials(
+            output_dir, rng, global_optimizer="simple", run_id=bad_run_id, clean=True
         )
     assert not output_dir.exists()
 
@@ -1294,16 +1156,11 @@ def test_run_trials_sanitizes_db_sourced_atoms_run_id(
     monkeypatch.setattr(main_mod, "scgo", lambda **kw: [(-1.0, atoms.copy())])
 
     output_dir = tmp_path / "Pt2_searches"
-    run_trials(
-        composition=["Pt", "Pt"],
+    _call_run_trials(
+        output_dir,
+        rng,
         global_optimizer="simple",
-        global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-        output_dir=str(output_dir),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
         tag_final_minima=False,
-        rng=rng,
-        verbosity=0,
         run_id="run_safe",
         clean=True,
     )
@@ -1322,15 +1179,10 @@ def test_run_trials_invalid_global_optimizer_leaves_no_orphan_dir(
     """Unknown global_optimizer fails before creating run_output_dir or metadata.json."""
     output_dir = tmp_path / "Pt2_searches"
     with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
-        run_trials(
-            composition=["Pt", "Pt"],
-            global_optimizer="not_an_optimizer",  # type: ignore[arg-type]
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=str(output_dir),
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            rng=rng,
-            verbosity=0,
+        _call_run_trials(
+            output_dir,
+            rng,
+            global_optimizer="not_an_optimizer",
             run_id="run_orphan_check",
             clean=True,
         )
@@ -1356,21 +1208,18 @@ def test_run_trials_zero_minima_prunes_stale_xyz_and_uses_metadata_formula(
 
     monkeypatch.setattr(main_mod, "scgo", lambda **kw: [])
 
-    result = run_trials(
+    result = _call_run_trials(
+        output_dir,
+        rng,
         composition=[],
         global_optimizer="ga",
-        global_optimizer_kwargs={
+        gok={
             "niter": 1,
             "niter_local_relaxation": 1,
             "population_size": 2,
             "system_type": "surface",
             "surface_config": surface_config,
         },
-        output_dir=str(output_dir),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
         run_id="run_empty_slab",
         clean=True,
     )
@@ -1435,19 +1284,11 @@ def test_run_trials_final_gate_drops_fragmented_candidate(
 
     monkeypatch.setattr("scgo.minima_search.core.filter_unique_minima", _fake_filter)
 
-    results = run_trials(
+    results = _call_run_trials(
+        tmp_path / "trials_gate",
+        rng,
         composition=["Cu", "Cu", "Cu"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "niter_local_relaxation": 3,
-            "system_type": "gas_cluster",
-        },
-        output_dir=str(tmp_path / "trials_gate"),
-        rng=rng,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        verbosity=0,
+        gok={"niter": 1, "niter_local_relaxation": 3, "system_type": "gas_cluster"},
     )
 
     assert len(results) == 1
@@ -1531,21 +1372,60 @@ def test_parallel_hessian_sequential_retry_preserves_ascending_energy_order(
     monkeypatch.setattr(main_mod, "_validate_candidates_parallel", _fake_parallel)
     monkeypatch.setattr(main_mod, "is_true_minimum", lambda **_kw: True)
 
-    results = run_trials(
-        composition=["Pt", "Pt"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-        output_dir=str(tmp_path / "retry_order"),
-        calculator_for_global_optimization=EMT(),
+    results = _call_run_trials(
+        tmp_path / "retry_order",
+        rng,
         validate_with_hessian=True,
         check_hessian=True,
         validation_n_jobs=2,
         tag_final_minima=False,
-        rng=rng,
-        verbosity=0,
         clean=True,
     )
     assert [e for e, _ in results] == [-4.0, -3.0, -2.0, -1.0]
+    assert not (tmp_path / "retry_order" / "validation").exists()
+
+
+def test_run_trials_zero_fmax_and_high_energy_log_label(
+    tmp_path: Path,
+    rng: Generator,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """fmax=0.0 is preserved (not overwritten by fmax_threshold) and high_energy log is accurate."""
+    import logging
+
+    a1 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    a2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.9, 0.0, 0.0]])
+    set_tags(a1, raw_score=1.0)
+    set_tags(a2, raw_score=3.0)
+    monkeypatch.setattr(main_mod, "scgo", lambda **_kw: [(-3.0, a2), (-1.0, a1)])
+    seen_fmax: list[float] = []
+    orig_etol = main_mod.resolve_energy_tolerance
+
+    def _spy_etol(raw: Any, *, fmax: float = 0.05, n_mobile: int = 1) -> float:
+        seen_fmax.append(fmax)
+        return orig_etol(raw, fmax=fmax, n_mobile=n_mobile)
+
+    monkeypatch.setattr(main_mod, "resolve_energy_tolerance", _spy_etol)
+
+    with caplog.at_level(logging.INFO, logger="scgo.minima_search.core"):
+        _call_run_trials(
+            tmp_path / "high_e",
+            rng,
+            gok={
+                "niter": 1,
+                "system_type": "gas_cluster",
+                "fmax": 0.0,
+                "fitness_strategy": "high_energy",
+            },
+            tag_final_minima=False,
+            verbosity=1,
+            clean=True,
+        )
+    assert seen_fmax == [0.0]
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("Top-ranked structure potential energy (high_energy)" in m for m in msgs)
+    assert not any("Best potential energy:" in m for m in msgs)
 
 
 @pytest.mark.parametrize(
@@ -1581,34 +1461,14 @@ def test_run_trials_preflight_validation_leaves_no_orphan_dir(
     """Pre-flight validation fails before creating run directories or metadata."""
     output_dir = tmp_path / "orphan_check"
     with pytest.raises(SCGOValidationError, match=match):
-        run_trials(
-            composition=["Pt", "Pt"],
+        _call_run_trials(
+            output_dir,
+            rng,
             global_optimizer=global_optimizer,
-            global_optimizer_kwargs=gok,
-            output_dir=str(output_dir),
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            rng=rng,
-            verbosity=0,
+            gok=gok,
             clean=True,
         )
     assert not output_dir.exists()
-
-
-def test_scgo_rejects_non_string_global_optimizer(
-    tmp_path: Path, rng: Generator
-) -> None:
-    """Non-string global_optimizer raises SCGOValidationError, not AttributeError."""
-    with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
-        scgo(
-            composition=["Pt", "Pt"],
-            global_optimizer=None,  # type: ignore[arg-type]
-            global_optimizer_kwargs={"system_type": "gas_cluster"},
-            output_dir=str(tmp_path / "non_str_opt"),
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
-        )
 
 
 def test_run_trials_input_validation_errors(rng: Generator) -> None:

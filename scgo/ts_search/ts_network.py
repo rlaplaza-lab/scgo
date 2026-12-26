@@ -186,29 +186,7 @@ def add_ts_to_database(
     n_imaginary_modes: int | None = None,
     connection: Any | None = None,
 ) -> bool:
-    """Add a transition state structure to the minima database.
-
-    Args:
-        ts_structure: Transition state Atoms object.
-        ts_energy: Computed energy of the TS (eV).
-        minima_idx_1: Index of first minimum this TS connects.
-        minima_idx_2: Index of second minimum this TS connects.
-        db_file: Path to minima database file (``*.db``).
-        pair_id: Identifier for this pair (e.g., "0_1").
-        barrier_height: Barrier height from minimum to TS (eV).
-        endpoint_provenance: Optional list of two dicts (one per endpoint minimum)
-            with DB/run identifiers, e.g. from ``minima_provenance_dict``, so TS
-            rows can be traced back to the exact GO minima used for the NEB pair.
-        canonical_ts: If True, tag the row as ``final_unique_ts`` (deduplicated
-            converged TS from the standard pipeline). Integrator-only writes
-            should leave this False.
-        neb_converged: Whether the NEB reached convergence; stored for queries.
-        n_imaginary_modes: Optional verified imaginary-mode count from Hessian.
-        connection: Optional already-open ASE ``DataConnection`` to reuse.
-
-    Returns:
-        True if successfully added, False otherwise.
-    """
+    """Add a transition-state structure and metadata tags to ``db_file``."""
     if connection is None and not os.path.exists(db_file):
         logger.error("Database file not found: %s", db_file)
         return False
@@ -443,40 +421,27 @@ def _persist_canonical_ts_entry(
     row_ids_to_demote: list[int],
 ) -> bool:
     """Insert a canonical TS (atomically demoting superseded rows when ``da`` is open)."""
+    add_kwargs: dict[str, Any] = {
+        "ts_structure": atoms_for_db,
+        "ts_energy": float(entry["ts_energy"]),
+        "minima_idx_1": entry["i"],
+        "minima_idx_2": entry["j"],
+        "db_file": db_candidate,
+        "pair_id": entry["pair_id"],
+        "barrier_height": entry["barrier"],
+        "endpoint_provenance": entry["endpoint_prov"],
+        "canonical_ts": True,
+        "neb_converged": entry["neb_conv"],
+        "n_imaginary_modes": entry["n_imaginary_modes"],
+    }
     if da is None:
-        return add_ts_to_database(
-            ts_structure=atoms_for_db,
-            ts_energy=float(entry["ts_energy"]),
-            minima_idx_1=entry["i"],
-            minima_idx_2=entry["j"],
-            db_file=db_candidate,
-            pair_id=entry["pair_id"],
-            barrier_height=entry["barrier"],
-            endpoint_provenance=entry["endpoint_prov"],
-            canonical_ts=True,
-            neb_converged=entry["neb_conv"],
-            n_imaginary_modes=entry["n_imaginary_modes"],
-        )
+        return add_ts_to_database(**add_kwargs)
 
     def _atomic_write() -> bool:
         with database_transaction(da):
             for row_id in row_ids_to_demote:
                 da.c.update(int(row_id), final_unique_ts=False)
-            ok = add_ts_to_database(
-                ts_structure=atoms_for_db,
-                ts_energy=float(entry["ts_energy"]),
-                minima_idx_1=entry["i"],
-                minima_idx_2=entry["j"],
-                db_file=db_candidate,
-                pair_id=entry["pair_id"],
-                barrier_height=entry["barrier"],
-                endpoint_provenance=entry["endpoint_prov"],
-                canonical_ts=True,
-                neb_converged=entry["neb_conv"],
-                n_imaginary_modes=entry["n_imaginary_modes"],
-                connection=da,
-            )
-            if not ok:
+            if not add_ts_to_database(**add_kwargs, connection=da):
                 raise _TSWriteAborted()
         return True
 
@@ -855,6 +820,9 @@ def save_ts_network_metadata(
             "barrier_reverse": _finite_float_or_none(result.get("barrier_reverse")),
             "neb_converged": bool(result.get("neb_converged")),
             "n_images": n_images_i,
+            "n_imaginary_modes": result.get("n_imaginary_modes"),
+            "saddle_verified": bool(result.get("saddle_verified", False)),
+            "ts_mechanism": result.get("ts_mechanism"),
         }
         if minima is not None:
             connection["minima_provenance"] = [

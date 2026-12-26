@@ -212,6 +212,17 @@ def _clear_cached_energy_tags(atoms: Atoms) -> None:
     atoms.calc = None
 
 
+def _extract_relaxed_forces(relaxed_atoms: Atoms) -> np.ndarray | None:
+    """Return forces array from a relaxed ``Atoms`` object (arrays or calculator), or ``None``."""
+    forces = relaxed_atoms.arrays.get("forces")
+    if forces is None and relaxed_atoms.calc is not None:
+        with contextlib.suppress(AttributeError, NotImplementedError):
+            forces = relaxed_atoms.get_forces()
+    if forces is None or getattr(forces, "size", 0) == 0:
+        return None
+    return np.asarray(forces, dtype=float)
+
+
 def attach_singlepoint_from_relax_output(
     atoms: Atoms,
     energy: float,
@@ -225,11 +236,8 @@ def attach_singlepoint_from_relax_output(
     still read energies if ASE invalidates the SinglePoint after a FIRE step.
     """
     energy_f = float(energy)
-    forces = relaxed_atoms.arrays.get("forces")
-    if forces is None and relaxed_atoms.calc is not None:
-        with contextlib.suppress(AttributeError, NotImplementedError):
-            forces = relaxed_atoms.get_forces()
-    if forces is not None and getattr(forces, "size", 0) > 0:
+    forces = _extract_relaxed_forces(relaxed_atoms)
+    if forces is not None:
         atoms.calc = SinglePointCalculator(atoms, energy=energy_f, forces=forces)
         set_tags(atoms, potential_energy=energy_f, raw_score=-energy_f)
         return
@@ -396,6 +404,28 @@ _TS_CONSTRAINT_ROLES: tuple[tuple[str, str], ...] = (
     ("transition_state", "transition_state"),
 )
 
+# Shared scalar schema driving both serialize_neb_result_fields and load_completed_neb_result:
+# (field_name, is_finite_float).
+_RESULT_SCALAR_SCHEMA: tuple[tuple[str, bool], ...] = (
+    ("ts_energy", True),
+    ("barrier_height", True),
+    ("barrier_forward", True),
+    ("barrier_reverse", True),
+    ("fidelity_single_step", False),
+    ("fidelity_energy_at_bond_change", False),
+    ("n_imaginary_modes", False),
+    ("ts_imaginary_freq_cm", True),
+    ("ts_mode_tangent_overlap", True),
+    ("ts_mechanism", False),
+    *((key, True) for key in TS_MECHANISM_FLOAT_KEYS),
+)
+_LOAD_EXTRA_FIELDS: tuple[str, ...] = (
+    "ts_image_index",
+    "final_fmax",
+    "steps_taken",
+    "force_calls",
+)
+
 
 def load_completed_neb_result(
     output_dir: str | os.PathLike[str],
@@ -464,24 +494,11 @@ def load_completed_neb_result(
 
     result["status"] = "success"
     result["neb_converged"] = True
-    result["ts_energy"] = metadata.get("ts_energy")
-    result["ts_image_index"] = metadata.get("ts_image_index")
-    result["barrier_height"] = metadata.get("barrier_height")
-    result["barrier_forward"] = metadata.get("barrier_forward")
-    result["barrier_reverse"] = metadata.get("barrier_reverse")
-    result["fidelity_single_step"] = metadata.get("fidelity_single_step")
-    result["fidelity_energy_at_bond_change"] = metadata.get(
-        "fidelity_energy_at_bond_change"
-    )
-    result["n_imaginary_modes"] = metadata.get("n_imaginary_modes")
-    result["saddle_verified"] = is_verified_first_order_saddle(result)
-    result["ts_imaginary_freq_cm"] = metadata.get("ts_imaginary_freq_cm")
-    result["ts_mode_tangent_overlap"] = metadata.get("ts_mode_tangent_overlap")
-    for key in TS_MECHANISM_KEYS:
+    for key, _is_float in _RESULT_SCALAR_SCHEMA:
         result[key] = metadata.get(key)
-    result["final_fmax"] = metadata.get("final_fmax")
-    result["steps_taken"] = metadata.get("steps_taken")
-    result["force_calls"] = metadata.get("force_calls")
+    for key in _LOAD_EXTRA_FIELDS:
+        result[key] = metadata.get(key)
+    result["saddle_verified"] = is_verified_first_order_saddle(result)
     result["resumed"] = True
     result["transition_state"] = transition_state
 
@@ -550,24 +567,12 @@ def serialize_neb_result_fields(result: dict[str, Any]) -> dict[str, Any]:
         "spring_constant": spring_k_json,
         "reactant_energy": _finite_float_or_none(result.get("reactant_energy")),
         "product_energy": _finite_float_or_none(result.get("product_energy")),
-        "ts_energy": _finite_float_or_none(result.get("ts_energy")),
-        "barrier_height": _finite_float_or_none(result.get("barrier_height")),
-        "barrier_forward": _finite_float_or_none(result.get("barrier_forward")),
-        "barrier_reverse": _finite_float_or_none(result.get("barrier_reverse")),
-        "fidelity_single_step": result.get("fidelity_single_step"),
-        "fidelity_energy_at_bond_change": result.get("fidelity_energy_at_bond_change"),
-        "n_imaginary_modes": result.get("n_imaginary_modes"),
         "saddle_verified": result.get("saddle_verified"),
-        "ts_imaginary_freq_cm": _finite_float_or_none(
-            result.get("ts_imaginary_freq_cm")
-        ),
-        "ts_mode_tangent_overlap": _finite_float_or_none(
-            result.get("ts_mode_tangent_overlap")
-        ),
-        "ts_mechanism": result.get("ts_mechanism"),
         **{
-            key: _finite_float_or_none(result.get(key))
-            for key in TS_MECHANISM_FLOAT_KEYS
+            key: (
+                _finite_float_or_none(result.get(key)) if is_float else result.get(key)
+            )
+            for key, is_float in _RESULT_SCALAR_SCHEMA
         },
         "error": result.get("error"),
     }
@@ -594,50 +599,35 @@ def save_neb_result(
     *,
     verbosity: int = 1,
 ) -> None:
-    """Save NEB result: TS and endpoint XYZ (when present) plus metadata JSON.
+    """Save NEB result: TS and endpoint XYZ (on success) plus metadata JSON.
 
-    Writes:
-
-    - ``ts_{pair_id}.xyz`` on success when a TS geometry is present
-    - ``reactant_{pair_id}.xyz`` / ``product_{pair_id}.xyz`` when
-      ``reactant_structure`` / ``product_structure`` are on the result dict
-    - ``neb_{pair_id}_metadata.json`` (includes schema/version/time and NEB params)
-
-    Metadata uses temp + ``os.replace``. Per-file paths log at verbosity >= 2.
+    Unlinks stale ``ts_{pair_id}.xyz``, ``reactant_{pair_id}.xyz``, and
+    ``product_{pair_id}.xyz`` on failed/skipped saves so prior success artifacts
+    cannot linger. Metadata uses temp + ``os.replace``.
     """
     pair_id = _validate_safe_id(pair_id, "pair_id")
     os.makedirs(output_dir, exist_ok=True)
 
-    ts_path = os.path.join(output_dir, f"ts_{pair_id}.xyz")
-    if result["status"] == "success" and result["transition_state"] is not None:
-        atomic_write_xyz(
-            ts_path, prepare_atoms_for_xyz_export(result["transition_state"])
-        )
-        log_debug_v(
-            logger,
-            "Saved TS structure to %s",
-            ts_path,
-            verbosity=verbosity,
-        )
-    elif os.path.exists(ts_path):
-        with contextlib.suppress(OSError):
-            os.unlink(ts_path)
-
-    for label, key in (
+    is_success = result["status"] == "success"
+    for prefix, key in (
+        ("ts", "transition_state"),
         ("reactant", "reactant_structure"),
         ("product", "product_structure"),
     ):
+        xyz_path = os.path.join(output_dir, f"{prefix}_{pair_id}.xyz")
         atoms = result.get(key)
-        if atoms is not None:
-            ep_path = os.path.join(output_dir, f"{label}_{pair_id}.xyz")
-            atomic_write_xyz(ep_path, prepare_atoms_for_xyz_export(atoms))
+        if is_success and atoms is not None:
+            atomic_write_xyz(xyz_path, prepare_atoms_for_xyz_export(atoms))
             log_debug_v(
                 logger,
-                "Saved %s endpoint structure to %s",
-                label,
-                ep_path,
+                "Saved %s structure to %s",
+                prefix,
+                xyz_path,
                 verbosity=verbosity,
             )
+        elif os.path.exists(xyz_path):
+            with contextlib.suppress(OSError):
+                os.unlink(xyz_path)
 
     extra = {key: result[key] for key in _PROVENANCE_KEYS if key in result}
     extra["neb_backend"] = (

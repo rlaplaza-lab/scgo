@@ -25,20 +25,31 @@ logger = get_logger(__name__)
 
 MODEL_MEMORY_ESTIMATION = "Model Memory Estimation:"
 
+# OOM recovery backoff: shrink auto-calibrated scaler by ~22% up to 2 times
+# before falling back to binary batch splitting, bounded to avoid collapsing to 0.
 OOM_SCALER_BACKOFF_FACTOR: float = 0.78
 OOM_SCALER_BACKOFF_STEPS: int = 2
 OOM_SCALER_BACKOFF_MIN_FACTOR: float = 0.25
 OOM_SCALER_BACKOFF_MAX_FACTOR: float = 0.95
+# Margin above single-group floor so backoff stops cleanly without oscillating.
 OOM_SCALER_FLOOR_STOP_RATIO: float = 1.001
 OOM_SCALER_FLOOR_CLAMP_RATIO: float = 1.0001
+# Upper bound for autobatcher probe when no workload atom cap is configured.
 DEFAULT_AUTOBATCHER_PROBE_CAP_ATOMS: int = 500_000
+# Target fraction of free VRAM (leaves 30% headroom for allocator fragmentation / cuBLAS).
 DEFAULT_TARGET_VRAM_FRACTION: float = 0.70
 MIN_TARGET_VRAM_FRACTION: float = 0.05
+# Live VRAM calibration guardrails: skip 2-group slope probe if 1 group already
+# uses >55% of free VRAM, floor marginal slope at 35% of 1-group cost to avoid
+# over-extrapolating, and step down by 15% up to 4 times if verification OOMs.
 CALIBRATION_METRIC_EPS: float = 1e-6
 CALIBRATION_SINGLE_GROUP_HEADROOM: float = 0.55
 CALIBRATION_MIN_MARGINAL_FRACTION: float = 0.35
 CALIBRATION_VERIFY_ATTEMPTS: int = 4
 CALIBRATION_OOM_STEPDOWN_FACTOR: float = 0.85
+# Non-periodic bounding-box padding (Å) and Å³ -> nm³ conversion matching TorchSim's density metric.
+_BBOX_NONPERIODIC_PAD_A: float = 2.0
+_ANG3_PER_NM3: float = 1000.0
 
 _TORCHSIM_WARNINGS_REGISTERED = False
 _TORCHSIM_LOG_FILTER_INSTALLED = False
@@ -232,14 +243,14 @@ def _atoms_n_atoms_x_density_scaler(atoms: Atoms) -> float:
         return 0.0
     pbc = tuple(bool(x) for x in atoms.pbc)
     if all(pbc):
-        volume = abs(float(np.linalg.det(atoms.cell.array))) / 1000.0
+        volume = abs(float(np.linalg.det(atoms.cell.array))) / _ANG3_PER_NM3
     else:
         pos = np.asarray(atoms.get_positions(), dtype=np.float64)
         bbox = pos.max(axis=0) - pos.min(axis=0)
         for axis_idx, periodic in enumerate(pbc):
             if not periodic:
-                bbox[axis_idx] += 2.0
-        volume = float(np.prod(bbox)) / 1000.0
+                bbox[axis_idx] += _BBOX_NONPERIODIC_PAD_A
+        volume = float(np.prod(bbox)) / _ANG3_PER_NM3
     return (
         float(n_atoms) * (float(n_atoms) / volume) if volume > 0.0 else float(n_atoms)
     )

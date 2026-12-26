@@ -112,25 +112,28 @@ def test_add_candidate_on_empty_population_does_not_raise(rng: Generator) -> Non
     assert [a.info["confid"] for a in pop.pop] == ["c1"]
 
 
-def test_strictly_better_duplicate_replaces_top_elite(rng: Generator) -> None:
-    """Elitism must not block a strictly better copy of the best candidate."""
+@pytest.mark.parametrize(
+    ("new_score", "expect_top"),
+    [(-1.0, "c4"), (-3.0, "c3")],
+    ids=["strictly_better_replaces_elite", "tie_keeps_incumbent"],
+)
+def test_duplicate_elite_replacement_and_tie_handling(
+    new_score: float, expect_top: str, rng: Generator
+) -> None:
+    """Strictly better duplicate replaces top elite; tied duplicate keeps incumbent."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid="c1", relax_id=1)
     c2 = _make_candidate(["Pt", "Pt", "Pt"], raw_score=-10.0, confid="c2", relax_id=2)
     c3 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid="c3", relax_id=3)
-
     pop = Population(
         FakeDC([c1, c2, c3]),
         population_size=3,
         comparator=SymbolsComparator(),
         rng=rng,
     )
-    assert pop.pop[0].info["confid"] == "c3"
-
-    better = _make_candidate(["Au", "Pt"], raw_score=-1.0, confid="c4", relax_id=4)
-    pop.__add_candidate__(better)
-
-    assert pop.pop[0].info["confid"] == "c4"
-    assert "c3" not in [a.info["confid"] for a in pop.pop]
+    pop.__add_candidate__(
+        _make_candidate(["Au", "Pt"], raw_score=new_score, confid="c4", relax_id=4)
+    )
+    assert pop.pop[0].info["confid"] == expect_top
     assert len(pop.pop) == 3
 
 
@@ -142,31 +145,15 @@ def test_add_candidate_evicts_worst_tie_by_relax_id(rng: Generator) -> None:
         comparator=SymbolsComparator(),
         rng=rng,
     )
-    worse = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid="worse", relax_id=9)
-    better = _make_candidate(["Au", "Au"], raw_score=-5.0, confid="better", relax_id=1)
-    newcomer = _make_candidate(["Pd", "Pd"], raw_score=-5.0, confid="new", relax_id=3)
-    pop.__add_candidate__(worse)
-    pop.__add_candidate__(better)
-    pop.__add_candidate__(newcomer)
-
+    for confid, rid, syms in (
+        ("worse", 9, ["Pt", "Pt"]),
+        ("better", 1, ["Au", "Au"]),
+        ("new", 3, ["Pd", "Pd"]),
+    ):
+        pop.__add_candidate__(
+            _make_candidate(syms, raw_score=-5.0, confid=confid, relax_id=rid)
+        )
     assert {a.info["confid"] for a in pop.pop} == {"better", "new"}
-
-
-def test_tied_duplicate_keeps_incumbent_elite(rng: Generator) -> None:
-    """A tie must not evict the incumbent."""
-    c1 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid="c1", relax_id=1)
-    c2 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid="c2", relax_id=2)
-
-    pop = Population(
-        FakeDC([c1, c2]),
-        population_size=2,
-        comparator=SymbolsComparator(),
-        rng=rng,
-    )
-    tie = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid="c3", relax_id=3)
-    pop.__add_candidate__(tie)
-
-    assert [a.info["confid"] for a in pop.pop] == ["c1", "c2"]
 
 
 def test_get_two_candidates_returns_distinct_confids_for_two_candidate_pool(
@@ -188,53 +175,32 @@ def test_get_two_candidates_returns_distinct_confids_for_two_candidate_pool(
 # ---------------------------------------------------------------------------
 
 
-def test_update_with_new_cand_does_not_call_get_all_relaxed_candidates(
-    rng: Generator,
+@pytest.mark.parametrize("with_candidate", [True, False])
+def test_update_with_new_cand_skips_db_read(
+    with_candidate: bool, rng: Generator
 ) -> None:
-    """Passing new_cand=... must not trigger a DB read."""
+    """Passing new_cand (populated or empty) must not trigger a DB read."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     dc = FakeDC([c1])
     pop = Population(dc, population_size=3, rng=rng)
-    assert len(pop.pop) == 1
-
     call_log: list[str] = []
-    original_fn = dc.get_all_relaxed_candidates
 
-    def _fail(*args: Any, **kwargs: Any) -> list[Atoms]:
+    def _fake_get_relaxed(*_a: Any, **_k: Any) -> list[Atoms]:
         call_log.append("called")
-        return original_fn(*args, **kwargs)
+        return []
 
-    dc.get_all_relaxed_candidates = _fail  # type: ignore[method-assign]
+    dc.get_all_relaxed_candidates = _fake_get_relaxed  # type: ignore[method-assign]
 
-    c2 = _make_candidate(["Pt", "Pt"], raw_score=-3.0, confid=2, relax_id=2)
-    pop.update(new_cand=[c2])
-
-    assert not call_log, (
-        "get_all_relaxed_candidates must not be called when new_cand is provided"
+    new_cand = (
+        [_make_candidate(["Pt", "Pt"], raw_score=-3.0, confid=2, relax_id=2)]
+        if with_candidate
+        else []
     )
-    assert any(a.info["confid"] == 2 for a in pop.pop)
-
-
-def test_update_with_empty_new_cand_skips_db_and_adds_nothing(
-    rng: Generator,
-) -> None:
-    """update(new_cand=[]) is valid: no DB call and population unchanged."""
-    c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
-    dc = FakeDC([c1])
-    pop = Population(dc, population_size=3, rng=rng)
-    initial_len = len(pop.pop)
-
-    call_log: list[str] = []
-
-    def _fail(*args: Any, **kwargs: Any) -> list[Atoms]:
-        call_log.append("called")
-        return list(dc._cands)
-
-    dc.get_all_relaxed_candidates = _fail  # type: ignore[method-assign]
-    pop.update(new_cand=[])
-
+    pop.update(new_cand=new_cand)
     assert not call_log
-    assert len(pop.pop) == initial_len
+    assert any(a.info["confid"] == 2 for a in pop.pop) is with_candidate
+    if not with_candidate:
+        assert len(pop.pop) == 1
 
 
 def test_update_with_new_cand_syncs_already_returned(rng: Generator) -> None:
@@ -807,3 +773,17 @@ def test_population_rejects_non_finite_raw_score(
     bad.info["key_value_pairs"]["raw_score"] = bad_score
     with pytest.raises(SCGOValidationError, match="non-finite raw_score"):
         Population(FakeDC([bad]), population_size=2, rng=rng)
+
+
+def test_single_member_get_two_candidates_does_not_spam_population_log(
+    tmp_path: Path, rng: Generator
+) -> None:
+    """Calling get_two_candidates() on a 1-member pop must not append to population.log."""
+    log_path = tmp_path / "population.log"
+    sole = _make_candidate(["Pt", "Pt"], raw_score=-1.0, confid=1, relax_id=1)
+    pop = Population(FakeDC([sole]), population_size=4, logfile=str(log_path), rng=rng)
+    pop._write_log()
+    lines_before = log_path.read_text().splitlines()
+    for _ in range(5):
+        assert pop.get_two_candidates() is None
+    assert log_path.read_text().splitlines() == lines_before

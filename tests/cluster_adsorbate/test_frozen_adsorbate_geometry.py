@@ -22,9 +22,9 @@ from scgo.cluster_adsorbate.rigid import (
     restore_rigid_adsorbate_fragments,
 )
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.system_types import AdsorbateDefinition
 from scgo.utils.geometry_math import mic_displacement
+from tests.helpers import blmin_for_atoms, oh_template, pt3_triangle
 
 
 def _oh_on_pt2() -> tuple[Atoms, Atoms]:
@@ -92,7 +92,7 @@ def test_prepare_atoms_for_local_relax_does_not_accumulate_fix_bond_lengths() ->
 
 def test_mirror_target_tags_only_mutates_core() -> None:
     combined, _ = _oh_on_pt2()
-    blmin = build_blmin_from_zs([78, 8, 1], ratio=0.7)
+    blmin = blmin_for_atoms(combined, ratio=0.7)
     ads_pos_before = combined.get_positions()[2:].copy()
     op = MirrorMutation(
         blmin,
@@ -121,7 +121,6 @@ def _slab_core_oh() -> tuple[Atoms, Atoms, int, AdsorbateDefinition]:
         pbc=[True, True, False],
     )
     core = Atoms("Pt2", positions=[[1.4, 1.4, 2.3], [3.8, 1.4, 2.3]])
-    oh_template = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
     oh = Atoms("OH", positions=[[2.6, 1.4, 4.0], [2.6, 1.4, 4.96]])
     combined = slab + core + oh
     combined.set_cell(slab.get_cell())
@@ -131,7 +130,7 @@ def _slab_core_oh() -> tuple[Atoms, Atoms, int, AdsorbateDefinition]:
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    return combined, oh_template, len(slab), ads_def
+    return combined, oh_template(), len(slab), ads_def
 
 
 def test_enforce_frozen_adsorbate_geometry_keeps_slab_fixatoms() -> None:
@@ -176,12 +175,7 @@ def test_enforce_frozen_adsorbate_geometry_does_not_duplicate_bond_constraints()
 
 def test_rigid_three_atom_fragment_keeps_all_internal_distances() -> None:
     """A single multi-pair constraint holds a 3-atom fragment rigid during relaxation."""
-    core = Atoms(
-        "Pt3",
-        positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
+    core = pt3_triangle(2.6, cell=20.0, height=2.25)
     water = Atoms(
         "OH2",
         positions=[
@@ -214,7 +208,7 @@ def test_freeze_omits_overlap_relief_operator() -> None:
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    blmin = build_blmin_from_zs([78, 8, 1], ratio=0.7)
+    blmin = blmin_for_atoms(Atoms(comp), ratio=0.7)
     _ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=4,

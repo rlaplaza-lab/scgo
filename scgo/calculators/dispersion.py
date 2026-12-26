@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -385,8 +385,6 @@ def add_r2scan_d3_hessian(
     hessian: np.ndarray,
     *,
     reuse_f64_model: bool = False,
-    make_model_fn: Callable[..., Any] = make_r2scan_d3_model,
-    hessian_fn: Callable[[Atoms, Any], np.ndarray] = r2scan_d3_hessian,
 ) -> np.ndarray:
     """Add ``float64`` r²SCAN-D3(BJ) Hessian to ``hessian`` when enabled on ``owner``."""
     if owner.dispersion_xc is None or len(atoms) == 0:
@@ -396,11 +394,11 @@ def add_r2scan_d3_hessian(
         if existing is not None:
             owner._d3_hessian_model = existing
         else:
-            owner._d3_hessian_model = make_model_fn(
+            owner._d3_hessian_model = make_r2scan_d3_model(
                 device=owner.device,
                 dtype="float64",
                 compute_stress=False,
             )
             if reuse_f64_model:
                 owner._d3_model = owner._d3_hessian_model
-    return hessian + hessian_fn(atoms, owner._d3_hessian_model)
+    return hessian + r2scan_d3_hessian(atoms, owner._d3_hessian_model)

@@ -13,6 +13,7 @@ from scgo.metadata.db_stamp import (
     get_db_stamp,
     is_scgo_db,
 )
+from tests.database.conftest import setup_test_db
 
 
 def _create_dummy_db(db_path: Path) -> None:
@@ -73,21 +74,16 @@ def test_extract_minima_and_iter_relaxed_structures_on_non_scgo_db(tmp_path: Pat
 def test_setup_database_marks_scgo_db(tmp_path: Path):
     from ase import Atoms
 
-    from scgo.database.connection import close_data_connection
-    from scgo.database.helpers import setup_database
-
     run_dir = tmp_path / "run_000"
     template = Atoms(["Pt", "Pt"], positions=[(0, 0, 0), (0, 0, 1)])
 
-    da = setup_database(run_dir, "ga_go.db", template, initial_candidate=template)
-    try:
-        db_path = run_dir / "ga_go.db"
+    with setup_test_db(run_dir, "ga_go.db", template, initial_candidate=template) as (
+        _da,
+        db_path,
+    ):
         meta = get_db_stamp(db_path)
         assert meta.get("created_by") == "scgo"
         assert int(meta["schema_version"]) == CURRENT_DB_SCHEMA_VERSION
-    finally:
-        # Ensure resources cleaned up
-        close_data_connection(da)
 
 
 def test_setup_database_raises_when_stamp_fails(tmp_path: Path, monkeypatch):
@@ -153,28 +149,3 @@ def test_load_previous_run_results_skips_corrupt_db(tmp_path: Path, monkeypatch)
     minima = load_previous_run_results(str(tmp_path), composition=["Pt", "Pt"])
     assert bad_calls["count"] == 1
     assert len(minima) == 1
-
-
-def test_find_databases_includes_scgo_db(tmp_path: Path):
-    from ase import Atoms
-
-    from scgo.database.helpers import setup_database
-
-    run_dir = tmp_path / "run_000"
-    template = Atoms(["Pt", "Pt"], positions=[(0, 0, 0), (0, 0, 1)])
-
-    # Create a proper SCGO DB
-    da = setup_database(run_dir, "ga_go.db", template, initial_candidate=template)
-    try:
-        found = discover_db_files(
-            tmp_path,
-            db_filename="*.db",
-            merge_registry=True,
-            require_scgo=True,
-            nested_under_run=True,
-        )
-        assert (run_dir / "ga_go.db") in found
-    finally:
-        from scgo.database.connection import close_data_connection
-
-        close_data_connection(da)

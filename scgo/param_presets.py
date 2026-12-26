@@ -379,17 +379,30 @@ Consumed by :func:`get_ts_search_params`,
 """
 
 
+def normalize_mace_dispersion_kwargs(
+    calc_kwargs: dict[str, Any],
+    *,
+    calculator: str = "MACE",
+    user_calculator_kwargs: Any = None,
+) -> None:
+    """Drop inherited MatPES ``dispersion_xc`` unless model is MatPES or explicit."""
+    if normalize_calculator_name(calculator) != "MACE":
+        return
+    explicit = isinstance(user_calculator_kwargs, Mapping) and (
+        "dispersion_xc" in user_calculator_kwargs
+    )
+    drop_mace_dispersion_unless_matpes(
+        calc_kwargs,
+        str(calc_kwargs.get("model_name", "")),
+        explicit=explicit,
+    )
+
+
 def get_default_params() -> GLOptimizerParams:
     """Return the default SCGO parameter dictionary for global optimization.
 
-    Suitable for ``run_go`` / ``run_go_ts`` as ``params`` / ``go_params``; pass
-    as-is or override keys (omitted keys are filled via
-    :func:`scgo.utils.run_helpers.initialize_params`).
-
-    CPU parallelism is a single top-level knob: ``params["n_jobs"]`` defaults to
-    ``DEFAULT_N_JOBS`` (sequential) and is inherited by GA population init, GA
-    offspring construction, and post-GO validation. Set it to ``-2`` (all but one
-    CPU) or ``-1`` (all CPUs) to parallelize every CPU stage at once.
+    Top-level ``n_jobs`` defaults to ``DEFAULT_N_JOBS`` and is inherited by GA
+    stages and post-GO validation (set ``-2`` or ``-1`` to parallelize).
     """
     return copy.deepcopy(_get_default_params_template())
 
@@ -404,53 +417,27 @@ def get_minimal_ga_params(
     seed: int | None = None,
     model_name: str | None = None,
 ) -> GLOptimizerParams:
-    """Return compact GA-focused parameters derived from defaults.
-
-    Top-level ``n_jobs`` inherits ``DEFAULT_N_JOBS`` (sequential) while
-    slot-level ``n_jobs_population_init`` and ``n_jobs_offspring`` remain
-    ``None`` so any top-level override propagates cleanly. Pass as-is to
-    ``run_*`` or override keys; omitted keys are filled via
-    :func:`scgo.utils.run_helpers.initialize_params`.
-    """
+    """Return compact GA-focused parameters derived from defaults."""
     params = get_default_params()
-
     if model_name is not None:
         params["calculator_kwargs"]["model_name"] = model_name
-        drop_mace_dispersion_unless_matpes(
-            cast(dict[str, Any], params["calculator_kwargs"]),
-            model_name,
-            explicit=False,
+        normalize_mace_dispersion_kwargs(
+            cast(dict[str, Any], params["calculator_kwargs"])
         )
-
-    # Set seed if provided
     if seed is not None:
         params["seed"] = as_int_like("seed", seed)
-
     return params
 
 
 def get_testing_params() -> GLOptimizerParams:
-    """Return fast, low-cost parameters for tests (EMT, fewer iterations).
-
-    Complete preset based on :func:`get_default_params`; pass as-is to ``run_*``
-    or override keys (omitted keys are filled via
-    :func:`scgo.utils.run_helpers.initialize_params`).
-    """
+    """Return fast, low-cost parameters for tests (EMT, fewer iterations)."""
     params = get_default_params()
     params["calculator"] = "EMT"
     params["calculator_kwargs"] = {}
     params["optimizer_params"]["simple"].update(
-        {
-            "niter": 1,
-            "niter_local_relaxation": 2,
-        }
+        {"niter": 1, "niter_local_relaxation": 2}
     )
-    params["optimizer_params"]["bh"].update(
-        {
-            "niter": 5,
-            "niter_local_relaxation": 2,
-        }
-    )
+    params["optimizer_params"]["bh"].update({"niter": 5, "niter_local_relaxation": 2})
     params["optimizer_params"]["ga"].update(
         {
             "population_size": 5,
@@ -468,10 +455,7 @@ def _get_base_ga_benchmark_params(seed: int | None = None) -> GLOptimizerParams:
     if seed is not None:
         params["seed"] = as_int_like("seed", seed)
     params["calculator_kwargs"]["default_dtype"] = "float32"
-    # HPC: one top-level knob for every CPU stage (slot n_jobs_* remain None).
     params["n_jobs"] = -2
-
-    # Customize GA parameters for benchmarking
     params["optimizer_params"]["ga"].update(
         {
             "fmax": DEFAULT_FMAX_THRESHOLD,
@@ -480,7 +464,6 @@ def _get_base_ga_benchmark_params(seed: int | None = None) -> GLOptimizerParams:
             "population_size": _BENCHMARK_GA_POPULATION_SIZE,
         },
     )
-
     return params
 
 
@@ -495,30 +478,23 @@ def _attach_torchsim_relaxer(
     expected_max_atoms: int | None = None,
     dtype: Any | None = None,
 ) -> None:
-    """Set ``ga["relaxer"]`` to a calculator-backed TorchSimBatchRelaxer.
-
-    One parameterized builder for the ``fairchem`` / ``upet`` / ``mace``
-    relaxer kinds. ``dtype=None`` lets ``TorchSimBatchRelaxer`` pick its
-    backend default (float64 for FairChem, float32 for MACE/UPET) and resolve
-    device (CUDA -> MPS -> CPU) consistently.
-    """
+    """Attach a ``TorchSimBatchRelaxer`` for ``fairchem`` / ``upet`` / ``mace``."""
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-    fmax_val = float(ga.get("fmax", DEFAULT_FMAX_THRESHOLD))
-    common_kwargs: dict[str, Any] = {
-        "force_tol": fmax_val,
-        "optimizer_name": "fire",
-        "max_steps": max_steps,
-        "dtype": dtype,
-        "autobatcher": autobatcher,
-        "expected_max_atoms": expected_max_atoms,
-    }
     if relaxer_kind not in {"fairchem", "upet", "mace"}:
         raise SCGOValidationError(f"Unknown relaxer_kind={relaxer_kind!r}")
     identity = build_torchsim_params(relaxer_kind, calculator_kwargs)
     if relaxer_kind == "mace":
         identity["seed"] = seed
-    ga["relaxer"] = TorchSimBatchRelaxer(**identity, **common_kwargs)
+    ga["relaxer"] = TorchSimBatchRelaxer(
+        **identity,
+        force_tol=float(ga.get("fmax", DEFAULT_FMAX_THRESHOLD)),
+        optimizer_name="fire",
+        max_steps=max_steps,
+        dtype=dtype,
+        autobatcher=autobatcher,
+        expected_max_atoms=expected_max_atoms,
+    )
 
 
 def _build_ga_calculator_params(
@@ -529,16 +505,7 @@ def _build_ga_calculator_params(
     model_name: str | None = None,
     calculator_kwargs: dict[str, Any] | None = None,
 ) -> GLOptimizerParams:
-    """Build GA GO params for a calculator variant with a TorchSim relaxer.
-
-    Shared by the UMA/UPET benchmark + default presets and the MACE TorchSim
-    preset. ``effort="benchmark"`` starts from ``_get_base_ga_benchmark_params``
-    (fixed 200-step local relaxation, ``n_jobs=-2``, float32 default dtype);
-    ``effort="default"`` starts from :func:`get_default_params` (``"auto"`` local
-    relaxation). The relaxer is attached via :func:`_attach_torchsim_relaxer`
-    with ``max_steps=None``; the GA assigns ``relaxer.max_steps`` from
-    ``niter_local_relaxation`` at run time.
-    """
+    """Build GA GO params for a TorchSim-backed calculator (``benchmark`` or ``default``)."""
     relaxer_kind = _RELAXER_KIND_BY_CALCULATOR.get(
         normalize_calculator_name(calculator)
     )
@@ -557,33 +524,25 @@ def _build_ga_calculator_params(
         merged_calc_kwargs["default_dtype"] = "float32"
     if calculator_kwargs is not None:
         merged_calc_kwargs.update(calculator_kwargs)
-    params["calculator_kwargs"] = cast(CalculatorKwargs, merged_calc_kwargs)
     if model_name is not None:
-        params["calculator_kwargs"]["model_name"] = model_name
-        if relaxer_kind == "mace":
-            drop_mace_dispersion_unless_matpes(
-                cast(dict[str, Any], params["calculator_kwargs"]),
-                model_name,
-                explicit=(
-                    calculator_kwargs is not None
-                    and "dispersion_xc" in calculator_kwargs
-                ),
-            )
-
-    ga = params["optimizer_params"]["ga"]
-    autobatcher: bool | None = True if effort == "benchmark" else None
+        merged_calc_kwargs["model_name"] = model_name
+        normalize_mace_dispersion_kwargs(
+            merged_calc_kwargs,
+            calculator=calculator,
+            user_calculator_kwargs=calculator_kwargs,
+        )
+    params["calculator_kwargs"] = cast(CalculatorKwargs, merged_calc_kwargs)
 
     _attach_torchsim_relaxer(
-        ga,
+        params["optimizer_params"]["ga"],
         params["calculator_kwargs"],
         relaxer_kind=relaxer_kind,
         seed=seed,
         max_steps=None,
-        autobatcher=autobatcher,
+        autobatcher=True if effort == "benchmark" else None,
         expected_max_atoms=None,
         dtype=None,
     )
-
     return params
 
 
@@ -593,16 +552,7 @@ def get_uma_ga_benchmark_params(
     model_name: str = DEFAULT_UMA_MODEL,
     uma_task: str = DEFAULT_UMA_TASK,
 ) -> GLOptimizerParams:
-    """GA benchmark parameters matching ``_get_base_ga_benchmark_params`` but with UMA.
-
-    Tuned for regression and profiling with fixed benchmark budgets from
-    ``_get_base_ga_benchmark_params`` (``niter=10``, ``population_size=50``,
-    ``niter_local_relaxation=200`` — unlike :func:`get_torchsim_ga_params`,
-    which overrides those budgets to ``"auto"``), with autobatching and runtime
-    VRAM auto-calibration (``expected_max_atoms=None``). Pass as-is to
-    ``run_*`` or override keys. For general UMA runs with default GA ``"auto"``
-    local steps, use :func:`get_default_uma_params` instead.
-    """
+    """GA benchmark parameters (fixed budgets, autobatching) with UMA."""
     return _build_ga_calculator_params(
         "UMA",
         effort="benchmark",
@@ -613,21 +563,8 @@ def get_uma_ga_benchmark_params(
 
 
 def get_default_uma_params() -> GLOptimizerParams:
-    """Default SCGO parameters using the UMA calculator (fairchem-core).
-
-    Pass as-is to ``run_*`` or override keys. For typical campaigns with default
-    GA settings: ``niter_local_relaxation`` is ``"auto"`` and the TorchSim relaxer
-    is attached with ``max_steps=None``, resolved at run time from
-    ``niter_local_relaxation``. Autobatcher and memory-probe defaults follow
-    :class:`~scgo.calculators.TorchSimBatchRelaxer` (``autobatcher`` None: CUDA on, CPU off). Use
-    :func:`get_uma_ga_benchmark_params` when you need the same structure as the MACE
-    benchmark preset (fixed benchmark budgets, autobatching, and runtime VRAM
-    auto-calibration).
-    """
-    return _build_ga_calculator_params(
-        "UMA",
-        effort="default",
-    )
+    """Default SCGO parameters using the UMA calculator (``fairchem-core``)."""
+    return _build_ga_calculator_params("UMA", effort="default")
 
 
 def get_upet_ga_benchmark_params(
@@ -636,15 +573,7 @@ def get_upet_ga_benchmark_params(
     model_name: str = DEFAULT_UPET_MODEL,
     version: str = DEFAULT_UPET_VERSION,
 ) -> GLOptimizerParams:
-    """GA benchmark parameters using UPET with TorchSim (mirrors UMA benchmark preset).
-
-    Tuned for regression and profiling with fixed benchmark budgets from
-    ``_get_base_ga_benchmark_params`` (``niter=10``, ``population_size=50``,
-    ``niter_local_relaxation=200``), autobatching, and runtime VRAM
-    auto-calibration (``expected_max_atoms=None``). Pass as-is to ``run_*`` or
-    override keys. For general UPET runs with default GA ``"auto"`` local
-    steps, use :func:`get_default_upet_params` instead.
-    """
+    """GA benchmark parameters (fixed budgets, autobatching) with UPET."""
     return _build_ga_calculator_params(
         "UPET",
         effort="benchmark",
@@ -655,16 +584,8 @@ def get_upet_ga_benchmark_params(
 
 
 def get_default_upet_params() -> GLOptimizerParams:
-    """Default SCGO parameters using the UPET calculator (metatomic-torchsim).
-
-    Pass as-is to ``run_*`` or override keys. Default model is
-    ``DEFAULT_UPET_MODEL`` at ``DEFAULT_UPET_VERSION``.
-    For benchmark-style fixed local steps, use :func:`get_upet_ga_benchmark_params`.
-    """
-    return _build_ga_calculator_params(
-        "UPET",
-        effort="default",
-    )
+    """Default SCGO parameters using the UPET calculator (``metatomic-torchsim``)."""
+    return _build_ga_calculator_params("UPET", effort="default")
 
 
 def _build_system_mlip_ga_params(
@@ -677,7 +598,7 @@ def _build_system_mlip_ga_params(
     calculator_kwargs: dict[str, Any] | None,
     low_effort: bool = False,
 ) -> GLOptimizerParams:
-    """Validate system settings, build benchmark MLIP GA params, and apply optional budget."""
+    """Validate system settings, build MLIP GA params, and apply auto or low-effort budget."""
     validate_system_type_settings(
         system_type=system_type,
         surface_config=surface_config,
@@ -693,8 +614,6 @@ def _build_system_mlip_ga_params(
         params["surface_config"] = surface_config
     if low_effort:
         return _apply_low_effort_ga_budget(params, system_type=system_type)
-    # Keep TorchSim as the explicit relaxer backend, but let campaign scale
-    # iteration budget, population size, and local relaxation steps with composition complexity.
     params["optimizer_params"]["ga"].update(
         {
             "niter": "auto",
@@ -712,15 +631,7 @@ def get_torchsim_ga_params(
     seed: int | None = None,
     model_name: str | None = None,
 ) -> GLOptimizerParams:
-    """Return GO params using TorchSim relaxer (requires ``scgo[mace]``).
-
-    Mirrors :func:`get_ts_search_params` call style by requiring ``system_type``
-    and accepting ``surface_config`` / ``seed`` explicitly. Pass as-is to ``run_*``
-    or override keys.
-    When ``model_name`` is set, it is written to ``calculator_kwargs`` and the
-    :class:`~scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer` uses the
-    same MACE model name as the ASE calculator.
-    """
+    """Return GO params with a MACE TorchSim relaxer and ``"auto"`` GA budgets."""
     return _build_system_mlip_ga_params(
         "MACE",
         system_type=system_type,
@@ -737,36 +648,20 @@ def get_diversity_params(
     max_references: int = DEFAULT_DIVERSITY_MAX_REFERENCES,
     update_interval: int = DEFAULT_DIVERSITY_UPDATE_INTERVAL,
 ) -> GLOptimizerParams:
-    """Return params for diversity-based optimization (reference DB, intervals).
-
-    Pass as-is to ``run_*`` or override keys. ``reference_db_glob`` must match at
-    least one database with reference structures when you run; there is no runtime
-    check that the glob is non-empty. Values are set at top-level while BH/GA
-    slot keys remain ``None`` so top-level overrides propagate cleanly.
-    """
+    """Return params for diversity-based optimization (reference DB, intervals)."""
     params = get_default_params()
     params["fitness_strategy"] = "diversity"
     params["diversity_reference_db"] = reference_db_glob
     params["diversity_max_references"] = max_references
     params["diversity_update_interval"] = update_interval
-
     return params
 
 
 def get_high_energy_params() -> GLOptimizerParams:
-    """Return params that bias exploration toward high-energy structures.
-
-    Pass as-is to ``run_*`` or override keys. Sets top-level ``fitness_strategy``
-    to ``high_energy`` (used by BH and GA). Basin hopping additionally uses a
-    higher temperature. GA hyperparameters are otherwise unchanged—override
-    ``optimizer_params["ga"]`` if you need stronger exploration there.
-    """
+    """Return params biasing exploration toward high-energy structures."""
     params = get_default_params()
     params["fitness_strategy"] = "high_energy"
-
-    # Elevated fixed Metropolis scale (vs default "auto") for broader uphill acceptance.
     params["optimizer_params"]["bh"]["temperature"] = _HIGH_ENERGY_BH_TEMPERATURE_EV
-
     return params
 
 
@@ -777,34 +672,14 @@ def get_ts_search_params(
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None = None,
     seed: int | None = None,
+    ts_target_mode: str = "any",
+    freeze_core_geometry: bool = False,
 ) -> dict[str, Any]:
-    """TS-only settings (NEB, calculator, pairing). Not merged with GO defaults.
-
-    Suitable for ``run_ts_search`` / :func:`~scgo.run_go_ts` as ``ts_params``; pass as-is or
-    override keys (omitted keys are filled via
-    :func:`scgo.utils.run_helpers.initialize_ts_params`).
+    """Return flat TS-only settings (NEB, calculator, pairing) for ``system_type``.
 
     ``use_torchsim`` and ``use_parallel_neb`` default to ``True`` for
-    TorchSim-capable calculators (MACE, UMA, UPET) and ``False`` otherwise
-    (e.g. EMT).
-    `system_type` is used to shape technical defaults.
-    For surface system types, `surface_config` is required and stored in the
-    returned dictionary so TS loading/validation always receives explicit slab
-    context (no guessing).
-    If ``seed`` is set, it is stored in the returned dict; :func:`~scgo.run_go_ts` / ``run_ts_*``
-    require it to be consistent with ``go_params["seed"]`` and the ``seed=`` run argument.
-    The ``connectivity_factor`` key sets the global connectivity threshold for cluster
-    validation (default 1.2). It accepts a float or a dict of per-element and/or
-    per-pair multipliers (see :mod:`scgo.system_types.connectivity_factor`); the
-    same spec is used by GO algorithm gates, the ``run_trials`` final gate, and TS.
-
-    NEB endpoint alignment is on by default (``neb_align_endpoints=True``). Surface
-    system types also enable ``neb_interpolation_mic``, ``neb_surface_cell_remap``,
-    and ``neb_surface_max_lattice_shift`` (default ``1``), with discrete proper
-    slab symmetries active during surface alignment. ``surface_cluster`` and bare
-    ``surface`` raise ``neb_max_spurious_barrier`` to ``12.0`` eV (others keep
-    ``8.0``). ``neb_prescreen_clash_distance`` is ``0.4`` (a covalent scale) for
-    every system type.
+    TorchSim-capable calculators (MACE, UMA, UPET) and ``False`` otherwise.
+    Surface system types require ``surface_config``.
     """
     policy = get_system_policy(system_type)
     validate_system_type_settings(
@@ -818,30 +693,23 @@ def get_ts_search_params(
         else {**default_calculator_kwargs(calculator), **calculator_kwargs}
     )
     normalized_calc = normalize_calculator_name(calculator)
-    if normalized_calc == "MACE":
-        drop_mace_dispersion_unless_matpes(
-            eff_calc_kwargs,
-            str(eff_calc_kwargs.get("model_name", "")),
-            explicit=(
-                calculator_kwargs is not None and "dispersion_xc" in calculator_kwargs
-            ),
-        )
+    normalize_mace_dispersion_kwargs(
+        eff_calc_kwargs,
+        calculator=normalized_calc,
+        user_calculator_kwargs=calculator_kwargs,
+    )
     supports_ts = _normalized_name_supports_torchsim_batched_neb(normalized_calc)
 
     params: dict[str, Any] = {
         "calculator": calculator,
         "calculator_kwargs": eff_calc_kwargs,
         "connectivity_factor": None,
-        # Bare-slab search and supported clusters often pass through temporarily
-        # fragmented mobile geometries on NEB paths; keep adsorbate metal-cores
-        # connected by default.
         "allow_cluster_fragmentation": bool(
             policy.slab_is_search_target or system_type == "surface_cluster"
         ),
         "allow_adsorbate_surface_detachment": False,
         "enforce_adsorbate_subgraph_integrity": True,
         "max_pairs": None,
-        # Adsorbate NEBs need closer pairs; bare clusters/surfaces keep wider windows.
         "energy_gap_threshold": default_energy_gap_threshold(
             policy.has_adsorbate,
             system_type=system_type,
@@ -849,24 +717,22 @@ def get_ts_search_params(
         "similarity_tolerance": DEFAULT_COMPARATOR_TOL,
         "similarity_pair_cor_max": "auto",
         "use_torchsim": supports_ts,
-        # Surface OOM safety: parallel NEB auto-calibrates fused atom batches
-        # against live VRAM (`parallel_neb_max_batch_atoms="auto"`).
         "use_parallel_neb": supports_ts,
     }
     params.update(TS_POSTPROCESS_DEFAULTS)
     params.update(
         pair_selection_param_defaults(
             adsorbate_aware=policy.has_adsorbate,
+            target_mode=ts_target_mode,
+            freeze_core_geometry=freeze_core_geometry,
         )
     )
     params.update(get_ts_defaults(system_type))
 
     if surface_config is not None:
         params["surface_config"] = surface_config
-
     if seed is not None:
         params["seed"] = as_int_like("seed", seed)
-
     return params
 
 
@@ -903,13 +769,7 @@ def get_low_effort_torchsim_ga_params(
     seed: int | None = None,
     model_name: str | None = None,
 ) -> GLOptimizerParams:
-    """Return reduced-budget GO params (~25% of production) for demos and CI.
-
-    Shares calculator, TorchSim relaxer, autobatcher, ``expected_max_atoms``,
-    and float32 dtype with :func:`get_torchsim_ga_params`, shrinking only the
-    search budget (``niter``, ``population_size``, ``niter_local_relaxation``,
-    ``n_jobs=1``, ``early_stopping_niter=0``, timing JSON off).
-    """
+    """Return reduced-budget MACE TorchSim GO params (~25%) for demos and CI."""
     return _build_system_mlip_ga_params(
         "MACE",
         system_type=system_type,
@@ -929,13 +789,7 @@ def get_low_effort_upet_ga_params(
     model_name: str = DEFAULT_UPET_MODEL,
     version: str = DEFAULT_UPET_VERSION,
 ) -> GLOptimizerParams:
-    """Return reduced-budget GO params (~25%) for UPET demos and CI.
-
-    Same budget as :func:`get_low_effort_torchsim_ga_params`, on the UPET
-    calculator. Used by the Kaggle GPU example matrix
-    (``tests/integration/test_gpu_examples_integration.py``) so UPET stays in
-    lockstep with the MACE low-effort path.
-    """
+    """Return reduced-budget UPET TorchSim GO params (~25%) for demos and CI."""
     return _build_system_mlip_ga_params(
         "UPET",
         system_type=system_type,
@@ -955,12 +809,7 @@ def get_low_effort_uma_ga_params(
     model_name: str = DEFAULT_UMA_MODEL,
     uma_task: str = DEFAULT_UMA_TASK,
 ) -> GLOptimizerParams:
-    """Return reduced-budget GO params (~25%) for UMA demos and CI.
-
-    Same budget as :func:`get_low_effort_upet_ga_params`, on the UMA calculator.
-    Used by the GitHub-Actions UMA smoke. UMA is omitted from the Kaggle GPU
-    matrix because HuggingFace auth for fairchem weights is unavailable there.
-    """
+    """Return reduced-budget UMA TorchSim GO params (~25%) for demos and CI."""
     return _build_system_mlip_ga_params(
         "UMA",
         system_type=system_type,
@@ -981,18 +830,7 @@ def get_low_effort_ts_search_params(
     seed: int | None = None,
     max_pairs: int | None = _LOW_EFFORT_TS_MAX_PAIRS,
 ) -> dict[str, Any]:
-    """Return reduced-budget TS params for demos and CI.
-
-    Thin wrapper over :func:`get_ts_search_params`. Every physics and
-    convergence knob is inherited unchanged — ``neb_n_images="auto"``,
-    ``neb_steps="auto"``, ``torchsim_max_steps="auto"``, ``neb_climb``,
-    ``neb_fmax``, ``neb_spring_constant="auto"``, MIC / cell remap,
-    ``max_endpoint_mismatch``, ``energy_gap_threshold``,
-    ``pair_core_rms_max`` / ``pair_score_*``, and ``parallel_neb_max_bands`` — so
-    every band converges to the same standard as a production run. Only the
-    pair budget (``max_pairs``, default ``6``) is capped and timing JSON export
-    is off.
-    """
+    """Return reduced-budget TS params (caps ``max_pairs``; preserves NEB physics)."""
     params = get_ts_search_params(
         calculator,
         calculator_kwargs,

@@ -127,6 +127,14 @@ class _BaseStartGenerator(StartGenerator):
             "facet": 0,
         }
 
+    def _sym_kwargs(self) -> dict[str, object]:
+        return {
+            "verbosity": self.verbosity,
+            "target_point_group": self.target_point_group,
+            "symmetry_tol": self.symmetry_tol,
+            "symmetry_rmsd_max": self.symmetry_rmsd_max,
+        }
+
     def _pop_batch_candidate(self) -> Atoms | None:
         if self._candidate_batch is not None and self._candidate_count < len(
             self._candidate_batch
@@ -242,6 +250,7 @@ class ClusterStartGenerator(_BaseStartGenerator):
 
         if population_size is not None:
             log_phase_header(logger, "Population initialization", verbosity=verbosity)
+            sym_kw = self._sym_kwargs()
             if self._hierarchical and adsorbate_definition is not None:
                 self._candidate_batch = build_hierarchical_core_fragment_cluster_batch(
                     adsorbate_definition,
@@ -255,12 +264,9 @@ class ClusterStartGenerator(_BaseStartGenerator):
                     max_placement_attempts=self.max_hierarchical_attempts,
                     batch_site_counts=self._batch_site_type_counts,
                     n_jobs=self.n_jobs,
-                    verbosity=verbosity,
-                    target_point_group=self.target_point_group,
-                    symmetry_tol=self.symmetry_tol,
-                    symmetry_rmsd_max=self.symmetry_rmsd_max,
                     fixed_core=self.fixed_core,
                     sites_per_core=self.sites_per_core,
+                    **sym_kw,  # type: ignore[arg-type]
                 )
             else:
                 self._candidate_batch = create_initial_cluster_batch(
@@ -271,10 +277,7 @@ class ClusterStartGenerator(_BaseStartGenerator):
                     previous_search_glob=previous_search_glob,
                     mode=mode,
                     n_jobs=self.n_jobs,
-                    verbosity=verbosity,
-                    target_point_group=self.target_point_group,
-                    symmetry_tol=self.symmetry_tol,
-                    symmetry_rmsd_max=self.symmetry_rmsd_max,
+                    **sym_kw,  # type: ignore[arg-type]
                 )
 
     def get_new_candidate(self) -> Atoms:
@@ -282,6 +285,7 @@ class ClusterStartGenerator(_BaseStartGenerator):
         atoms = self._pop_batch_candidate()
         if atoms is not None:
             return self._finalize_candidate(atoms)
+        sym_kw = self._sym_kwargs()
         if self._hierarchical and self.adsorbate_definition is not None:
             atoms = build_hierarchical_core_fragment_cluster(
                 self.adsorbate_definition,
@@ -293,11 +297,8 @@ class ClusterStartGenerator(_BaseStartGenerator):
                 init_mode=self.mode,
                 max_placement_attempts=self.max_hierarchical_attempts,
                 batch_site_counts=self._batch_site_type_counts,
-                verbosity=self.verbosity,
-                target_point_group=self.target_point_group,
-                symmetry_tol=self.symmetry_tol,
-                symmetry_rmsd_max=self.symmetry_rmsd_max,
                 fixed_core=self.fixed_core,
+                **sym_kw,  # type: ignore[arg-type]
             )
             return self._finalize_candidate(
                 atoms,
@@ -313,10 +314,7 @@ class ClusterStartGenerator(_BaseStartGenerator):
             rng=self.rng,
             previous_search_glob=self.previous_search_glob,
             mode=self.mode,
-            verbosity=self.verbosity,
-            target_point_group=self.target_point_group,
-            symmetry_tol=self.symmetry_tol,
-            symmetry_rmsd_max=self.symmetry_rmsd_max,
+            **sym_kw,  # type: ignore[arg-type]
         )
         return self._finalize_candidate(atoms)
 
@@ -381,19 +379,21 @@ class SurfaceClusterStartGenerator(_BaseStartGenerator):
                 n_structures=population_size,
                 rng=self.rng,
                 config=surface_config,
-                previous_search_glob=previous_search_glob,
                 n_jobs=self.n_jobs,
-                adsorbate_definition=adsorbate_definition,
-                adsorbate_fragment_template=self.adsorbate_fragment_template,
-                cluster_adsorbate_config=cluster_adsorbate_config,
-                batch_site_counts=self._batch_site_type_counts,
-                verbosity=verbosity,
-                target_point_group=self.target_point_group,
-                symmetry_tol=self.symmetry_tol,
-                symmetry_rmsd_max=self.symmetry_rmsd_max,
-                fixed_deposited_core=self.fixed_deposited_core,
                 sites_per_core=self.sites_per_core,
+                **self._deposit_kwargs(),  # type: ignore[arg-type]
             )
+
+    def _deposit_kwargs(self) -> dict[str, object]:
+        return {
+            "previous_search_glob": self.previous_search_glob,
+            "adsorbate_definition": self.adsorbate_definition,
+            "adsorbate_fragment_template": self.adsorbate_fragment_template,
+            "cluster_adsorbate_config": self.cluster_adsorbate_config,
+            "batch_site_counts": self._batch_site_type_counts,
+            "fixed_deposited_core": self.fixed_deposited_core,
+            **self._sym_kwargs(),
+        }
 
     def get_new_candidate(self) -> Atoms:
         atoms = self._pop_batch_candidate()
@@ -405,16 +405,7 @@ class SurfaceClusterStartGenerator(_BaseStartGenerator):
             self.blmin,
             self.rng,
             self.surface_config,
-            previous_search_glob=self.previous_search_glob,
-            adsorbate_definition=self.adsorbate_definition,
-            adsorbate_fragment_template=self.adsorbate_fragment_template,
-            cluster_adsorbate_config=self.cluster_adsorbate_config,
-            batch_site_counts=self._batch_site_type_counts,
-            verbosity=self.verbosity,
-            target_point_group=self.target_point_group,
-            symmetry_tol=self.symmetry_tol,
-            symmetry_rmsd_max=self.symmetry_rmsd_max,
-            fixed_deposited_core=self.fixed_deposited_core,
+            **self._deposit_kwargs(),  # type: ignore[arg-type]
         )
         return self._finalize_candidate(
             atoms,

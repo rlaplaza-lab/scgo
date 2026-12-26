@@ -38,6 +38,15 @@ def _oh_case() -> Any:
     return next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "Pt6_Oh")
 
 
+def _boxed_atoms(
+    symbols: str | list[str],
+    positions: Any,
+    *,
+    cell: float = 20.0,
+) -> Atoms:
+    return Atoms(symbols, positions=positions, cell=[cell, cell, cell], pbc=False)
+
+
 class _Pop:
     def __init__(
         self,
@@ -72,12 +81,10 @@ def test_au_self_pair_matches(rng: Generator) -> None:
         tol=SYMMETRY_TEST_TOL,
     )
     assert record is not None
-    assert record.shell_radii is not None
     assert record.multiplicities == (6,)
     assert isinstance(record.atomic_numbers, tuple)
     assert isinstance(record.representatives, tuple)
     assert not record.positions.flags.writeable
-    assert not record.shell_radii.flags.writeable
     assert (
         _matched_coords(
             record, record, point_group=case.point_group, tol=SYMMETRY_TEST_TOL
@@ -98,9 +105,18 @@ def test_one_rep_paired_rmsd_nonzero_on_scaled_cluster(rng: Generator) -> None:
     rec_scaled = au_record(scaled, point_group=case.point_group, tol=SYMMETRY_TEST_TOL)
     assert rec_base is not None and rec_scaled is not None
     assert rec_base.representatives is not None and len(rec_base.representatives) == 1
-    assert rec_base.shell_radii is not None and rec_scaled.shell_radii is not None
+    assert rec_base.com is not None and rec_scaled.com is not None
+    assert rec_scaled.representatives is not None
 
-    expected = abs(float(rec_base.shell_radii[0]) - float(rec_scaled.shell_radii[0]))
+    r_base = float(
+        np.linalg.norm(rec_base.positions[rec_base.representatives[0]] - rec_base.com)
+    )
+    r_scaled = float(
+        np.linalg.norm(
+            rec_scaled.positions[rec_scaled.representatives[0]] - rec_scaled.com
+        )
+    )
+    expected = abs(r_base - r_scaled)
     assert expected > 0.3
     got = paired_rmsd(
         rec_base,
@@ -277,18 +293,12 @@ def test_select_none_when_no_compatible(rng: Generator) -> None:
 
 def test_cinfv_perpendicular_and_antiparallel_blending_and_rmsd() -> None:
     """Linear heteronuclear Cinfv chains align across perpendicular and flipped axes."""
-    parent_a = Atoms(
-        "PtAuAg",
-        positions=[[-2.6, 0.0, 0.0], [0.0, 0.0, 0.0], [2.8, 0.0, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
+    parent_a = _boxed_atoms(
+        "PtAuAg", [[-2.6, 0.0, 0.0], [0.0, 0.0, 0.0], [2.8, 0.0, 0.0]]
     )
     # Rotated 90 deg to y-axis and flipped, with slightly stretched bonds.
-    parent_b = Atoms(
-        "PtAuAg",
-        positions=[[0.0, 2.9, 0.0], [0.0, 0.0, 0.0], [0.0, -3.1, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
+    parent_b = _boxed_atoms(
+        "PtAuAg", [[0.0, 2.9, 0.0], [0.0, 0.0, 0.0], [0.0, -3.1, 0.0]]
     )
     child, n_tried = blend_core_representatives(
         parent_a,
@@ -307,11 +317,8 @@ def test_cinfv_perpendicular_and_antiparallel_blending_and_rmsd() -> None:
     assert abs(xs[2] - xs[1]) > 2.6
 
     # Identical 90-deg rotated + flipped Cinfv has zero paired_rmsd.
-    parent_a_rot = Atoms(
-        "PtAuAg",
-        positions=[[0.0, 2.6, 0.0], [0.0, 0.0, 0.0], [0.0, -2.8, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
+    parent_a_rot = _boxed_atoms(
+        "PtAuAg", [[0.0, 2.6, 0.0], [0.0, 0.0, 0.0], [0.0, -2.8, 0.0]]
     )
     rec_a = au_record(parent_a, point_group="Cinfv", tol=1e-2)
     rec_a_rot = au_record(parent_a_rot, point_group="Cinfv", tol=1e-2)
@@ -323,17 +330,11 @@ def test_cinfv_perpendicular_and_antiparallel_blending_and_rmsd() -> None:
 
 def test_dinfh_perpendicular_blending_and_center_cutoff() -> None:
     """Linear Dinfh Pt3 parents blend across perpendicular axes with small center noise."""
-    parent_a = Atoms(
-        "Pt3",
-        positions=[[-2.6, 0.0, 0.0], [1e-5, 0.0, 0.0], [2.6, 0.0, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
+    parent_a = _boxed_atoms(
+        "Pt3", [[-2.6, 0.0, 0.0], [1e-5, 0.0, 0.0], [2.6, 0.0, 0.0]]
     )
-    parent_b = Atoms(
-        "Pt3",
-        positions=[[0.0, -3.0, 0.0], [0.0, -1e-5, 0.0], [0.0, 3.0, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
+    parent_b = _boxed_atoms(
+        "Pt3", [[0.0, -3.0, 0.0], [0.0, -1e-5, 0.0], [0.0, 3.0, 0.0]]
     )
     child, n_tried = blend_core_representatives(
         parent_a,
@@ -386,12 +387,7 @@ def test_infinite_groups_reject_nonfinite_planar_square_and_bent_triangles(
     tol = 1e-2
 
     # 1. NaN / Inf positions return clean None / (None, 0) without LinAlgError.
-    valid_linear = Atoms(
-        "Pt2",
-        positions=[[0.0, 0.0, -1.35], [0.0, 0.0, 1.35]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
+    valid_linear = _boxed_atoms("Pt2", [[0.0, 0.0, -1.35], [0.0, 0.0, 1.35]])
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         bad_pos = np.array([[0.0, 0.0, 0.0], [bad_val, 0.0, 2.7]])
         assert principal_axis(bad_pos) is None
@@ -401,7 +397,7 @@ def test_infinite_groups_reject_nonfinite_planar_square_and_bent_triangles(
             )
             is None
         )
-        bad_atoms = Atoms("Pt2", positions=bad_pos, cell=[20.0, 20.0, 20.0], pbc=False)
+        bad_atoms = _boxed_atoms("Pt2", bad_pos)
         assert au_record(bad_atoms, point_group=pg, tol=tol) is None
         assert blend_core_representatives(
             bad_atoms, valid_linear, rng, point_group=pg, tol=tol, rmsd_max=0.5
@@ -417,16 +413,14 @@ def test_infinite_groups_reject_nonfinite_planar_square_and_bent_triangles(
         )
 
     # 2. 2D D4h square never passes as Cinfv/Dinfh or collapses onto 1D.
-    square_a = Atoms(
+    square_a = _boxed_atoms(
         "Pt4",
-        positions=[
+        [
             [1.35, 1.35, 0.0],
             [1.35, -1.35, 0.0],
             [-1.35, 1.35, 0.0],
             [-1.35, -1.35, 0.0],
         ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
     )
     square_b = square_a.copy()
     square_b.set_positions(square_a.get_positions() * 1.15)
@@ -443,17 +437,11 @@ def test_infinite_groups_reject_nonfinite_planar_square_and_bent_triangles(
     )
 
     # 3. Bent Cs triangles (homonuclear scalene and heteronuclear) never collapse onto 1D.
-    bent_pt3 = Atoms(
-        "Pt3",
-        positions=[[0.0, 0.0, 0.0], [2.65, 0.0, 0.0], [0.75, 2.25, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
+    bent_pt3 = _boxed_atoms(
+        "Pt3", [[0.0, 0.0, 0.0], [2.65, 0.0, 0.0], [0.75, 2.25, 0.0]]
     )
-    bent_hetero = Atoms(
-        "PtAuAg",
-        positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [0.85, 2.2, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
+    bent_hetero = _boxed_atoms(
+        "PtAuAg", [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [0.85, 2.2, 0.0]]
     )
     for bent in (bent_pt3, bent_hetero):
         assert analyze_cluster_symmetry(bent, tol=tol).point_group == "Cs"
@@ -473,18 +461,8 @@ def test_infinite_groups_reject_nonfinite_planar_square_and_bent_triangles(
 
 def test_dinfh_rejects_heteronuclear_linear_chain() -> None:
     rng = np.random.default_rng(77)
-    co_a = Atoms(
-        "CO",
-        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.13]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-    co_b = Atoms(
-        "CO",
-        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.28]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
+    co_a = _boxed_atoms("CO", [[0.0, 0.0, 0.0], [0.0, 0.0, 1.13]])
+    co_b = _boxed_atoms("CO", [[0.0, 0.0, 0.0], [0.0, 0.0, 1.28]])
     assert au_record(co_a, point_group="Cinfv", tol=1e-2) is not None
     assert au_record(co_a, point_group="Dinfh", tol=1e-2) is None
     assert blend_core_representatives(
@@ -500,9 +478,9 @@ def test_dinfh_rejects_heteronuclear_linear_chain() -> None:
 
 def test_paired_rmsd_and_blend_core_representatives_permuted_c4v_pt8() -> None:
     r1, r2 = 1.8, 2.5
-    a = Atoms(
+    a = _boxed_atoms(
         "Pt8",
-        positions=[
+        [
             [r1, 0.0, 0.0],
             [0.0, r1, 0.0],
             [-r1, 0.0, 0.0],
@@ -512,8 +490,6 @@ def test_paired_rmsd_and_blend_core_representatives_permuted_c4v_pt8() -> None:
             [-r2, 0.0, 2.4],
             [0.0, -r2, 2.4],
         ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
     )
     b = a[[5, 2, 7, 0, 3, 6, 1, 4]]
     rec_a = au_record(a, point_group="C4v", tol=0.1)
@@ -551,14 +527,8 @@ def test_polar_c2v_projection_and_blend_preserve_signed_polar_axis() -> None:
         > 0.0
     )
 
-    parent_a = Atoms(
-        "AuPt2", positions=[[0, 0, 2.0], [1.35, 0, 0], [-1.35, 0, 0]], cell=[20, 20, 20]
-    )
-    parent_b = Atoms(
-        "AuPt2",
-        positions=[[0, 0, -2.0], [1.45, 0, 0], [-1.45, 0, 0]],
-        cell=[20, 20, 20],
-    )
+    parent_a = _boxed_atoms("AuPt2", [[0, 0, 2.0], [1.35, 0, 0], [-1.35, 0, 0]])
+    parent_b = _boxed_atoms("AuPt2", [[0, 0, -2.0], [1.45, 0, 0], [-1.45, 0, 0]])
     child, tried = blend_core_representatives(
         parent_a,
         parent_b,
@@ -668,17 +638,9 @@ def test_mutate_core_operators_scores_without_repeated_molsymm_analyze(
 
 def test_alloy_paired_rmsd_symmetric_across_different_atom_orders() -> None:
     """Alloy parents with different atom orders use each parent's own atomic_numbers."""
-    # D2h bimetallic Pt2Au2 rectangle (Pt on ±x, Au on ±y)
-    parent_a = Atoms(
+    parent_a = _boxed_atoms(
         ["Pt", "Pt", "Au", "Au"],
-        positions=[
-            [1.4, 0.0, 0.0],
-            [-1.4, 0.0, 0.0],
-            [0.0, 1.5, 0.0],
-            [0.0, -1.5, 0.0],
-        ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
+        [[1.4, 0.0, 0.0], [-1.4, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, -1.5, 0.0]],
     )
     # Same geometry with interleaved atom order ["Au", "Pt", "Au", "Pt"]
     perm = [2, 0, 3, 1]
@@ -737,7 +699,7 @@ def test_solve_reconstructed_rep_step_preserves_symmetry_on_noisy_d2h_core() -> 
     noisy_coords = base_coords + rng_noise.uniform(
         -0.002, 0.002, size=base_coords.shape
     )
-    noisy = Atoms("Pt8", positions=noisy_coords, cell=[20.0, 20.0, 20.0], pbc=False)
+    noisy = _boxed_atoms("Pt8", noisy_coords)
     ctx = try_molsymm_analysis_for_core(noisy, tol=0.05, point_group="D2h")
     assert ctx is not None
     analysis, start, end = ctx
@@ -756,17 +718,14 @@ def test_solve_reconstructed_rep_step_preserves_symmetry_on_noisy_d2h_core() -> 
 
 
 @pytest.mark.parametrize("pg", [None, "C1"])
-def test_symmetrize_or_tag_core_non_mutating_on_c1_or_none(pg: str | None) -> None:
+def test_symmetrize_or_tag_core_non_mutating_on_c1_or_none(
+    pg: str | None, pt3_atoms: Atoms
+) -> None:
     """symmetrize_or_tag_core returns a copy without mutating caller atoms/info."""
     from scgo.symmetry.metadata import TAG_POINT_GROUP
     from scgo.symmetry.representatives import symmetrize_or_tag_core
 
-    atoms = Atoms(
-        "Pt3",
-        positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
+    atoms = pt3_atoms.copy()
     atoms.info["key_value_pairs"] = {"existing": 1}
     out = symmetrize_or_tag_core(atoms, point_group=pg, tol=SYMMETRY_TEST_TOL)
     assert out is not None
@@ -774,3 +733,119 @@ def test_symmetrize_or_tag_core_non_mutating_on_c1_or_none(pg: str | None) -> No
     assert TAG_POINT_GROUP in out.info["key_value_pairs"]
     assert TAG_POINT_GROUP not in atoms.info["key_value_pairs"]
     assert atoms.info["key_value_pairs"] == {"existing": 1}
+
+
+def test_displace_along_free_axes_anchors_jacobian_at_reconstruct_base() -> None:
+    """Noisy full_core_pos must not leak into the internal Jacobian of _displace_along_free_axes."""
+    from scgo.symmetry.representatives import _displace_along_free_axes
+
+    # C2v AuPt2: rep 0 = Au on z-axis (mult 1), rep 1 = Pt on +x (mult 2).
+    rep_pos = np.array([[0.0, 0.0, 1.5], [1.4, 0.0, -0.75]], dtype=np.float64)
+    free_axes = [[[0.0, 0.0, 1.0]], [[0.0, 0.0, 1.0]]]
+
+    def _reconstruct(reps: np.ndarray) -> np.ndarray:
+        return np.array(
+            [reps[0], reps[1], [-reps[1, 0], reps[1, 1], reps[1, 2]]], dtype=np.float64
+        )
+
+    base_sym = _reconstruct(rep_pos)
+    noisy_full = base_sym + np.array(
+        [[0.05, -0.04, 0.03], [-0.02, 0.05, -0.04], [0.03, 0.02, 0.01]]
+    )
+    displaced_clean = _displace_along_free_axes(
+        rep_pos,
+        free_axes,
+        np.random.default_rng(11),
+        strength=0.2,
+        move_frac=1.0,
+        reconstruct_fn=_reconstruct,
+        full_core_pos=base_sym,
+    )
+    displaced_noisy = _displace_along_free_axes(
+        rep_pos,
+        free_axes,
+        np.random.default_rng(11),
+        strength=0.2,
+        move_frac=1.0,
+        reconstruct_fn=_reconstruct,
+        full_core_pos=noisy_full,
+    )
+    # Anchoring at reconstruct_fn(out) makes the internal step invariant to off-manifold noise.
+    assert np.allclose(displaced_noisy, displaced_clean, atol=1e-12)
+    # Parameter-space displacement must be orthogonal to pure rigid translation (1, 1).
+    delta_q = (displaced_noisy - rep_pos)[:, 2]
+    assert abs(float(delta_q[0] + delta_q[1])) < 1e-10
+    assert float(np.linalg.norm(delta_q)) > 1e-3
+
+
+def test_build_point_group_representation_logs_linear_supergroup_lock(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Requesting a finite axial subgroup on a linear core logs DEBUG and locks linear group."""
+    import logging
+
+    from scgo.symmetry.constraints import build_point_group_representation
+
+    pos = np.array(
+        [[-2.6, 0.0, 0.0], [0.0, 0.0, 0.0], [2.6, 0.0, 0.0]], dtype=np.float64
+    )
+    with caplog.at_level(logging.DEBUG, logger="scgo.symmetry.constraints"):
+        built = build_point_group_representation([78, 78, 78], pos, "D2h", tol=1e-2)
+    assert built is not None
+    rep, sym_pos = built
+    assert rep.point_group == "Dinfh"
+    assert sym_pos.shape == (3, 3)
+    assert any("linear supergroup lock" in rec.message for rec in caplog.records)
+
+
+def test_paired_rmsd_cache_is_canonical_under_argument_swap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """paired_rmsd(a, b) and paired_rmsd(b, a) share a single canonical cache entry."""
+    from scgo.symmetry import pair_selection as ps_mod
+
+    a = _boxed_atoms(
+        "Pt4", [[1.4, 1.4, 0], [1.4, -1.4, 0], [-1.4, 1.4, 0], [-1.4, -1.4, 0]]
+    )
+    b = a.copy()
+    b.set_positions(a.get_positions() * 1.18)
+    rec_a = au_record(a, point_group="D4h", tol=SYMMETRY_TEST_TOL)
+    rec_b = au_record(b, point_group="D4h", tol=SYMMETRY_TEST_TOL)
+    assert rec_a is not None and rec_b is not None
+
+    ps_mod._PAIRED_RMSD_CACHE.clear()
+    calls = 0
+    real_match = ps_mod._matched_coords
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_match(*args, **kwargs)
+
+    monkeypatch.setattr(ps_mod, "_matched_coords", _spy)
+    d_ab = paired_rmsd(rec_a, rec_b, point_group="D4h", tol=SYMMETRY_TEST_TOL)
+    d_ba = paired_rmsd(rec_b, rec_a, point_group="D4h", tol=SYMMETRY_TEST_TOL)
+    assert d_ab == pytest.approx(d_ba, abs=1e-12)
+    assert calls == 1
+
+
+def test_solve_clash_free_linear_step_clamps_clash_ratio_to_hard_cap() -> None:
+    """_solve_clash_free_linear_step applies effective_clash_factor matching positions_geometry_ok."""
+    from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
+    from scgo.symmetry.fragment_moves import _solve_clash_free_linear_step
+
+    # Two Pt atoms (2*r_cov=2.72). With hard cap 0.4, d_min = 1.088.
+    # Start at x=+-0.4 (d=0.8 < 1.088) and move apart along v -> must reject stationary clash
+    # or only accept t where d >= 1.088 even when clash_ratio=0.1 is requested.
+    x0 = np.array([[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float64)
+    v = np.array([[2.0, 0.0, 0.0], [-2.0, 0.0, 0.0]], dtype=np.float64)
+    # At t=1.0, atoms coincide (d=0). Hard cap forbids d < 2.72 * 0.4 = 1.088 -> t <= (4 - 1.088)/4 = 0.728.
+    t_star = _solve_clash_free_linear_step(
+        x0, v, [78, 78], clash_ratio=0.1, min_rms=0.05, max_t=1.0
+    )
+    assert t_star is not None
+    moved = x0 + t_star * v
+    assert (
+        float(np.linalg.norm(moved[0] - moved[1]))
+        >= 2.72 * CLASH_HARD_CAP_FACTOR - 1e-4
+    )

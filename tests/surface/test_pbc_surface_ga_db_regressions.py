@@ -11,7 +11,7 @@ from ase import Atoms
 from ase.build import fcc111
 from ase.calculators.emt import EMT
 from ase.db import connect as ase_db_connect
-from ase_ga.utilities import closest_distances_generator, get_all_atom_types
+from ase_ga.utilities import closest_distances_generator
 
 from scgo.algorithms.ga_operators import (
     create_ga_pairing,
@@ -506,4 +506,3 @@ def test_mark_final_minima_updates_ase_index_tables_and_db_retry_and_journal_fin
             operation_name="test_permanent_sql_error",
         )
     assert calls == 1
-    _ = get_all_atom_types

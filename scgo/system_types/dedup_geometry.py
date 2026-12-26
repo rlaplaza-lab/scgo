@@ -39,8 +39,8 @@ from scgo.constants import (
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import resolve_slab_mobile_or_fixed_indices
-from scgo.surface.partition import resolve_slab_search_partition
+from scgo.surface.layers import _cluster_slab_layers, _select_layer_indices
+from scgo.surface.partition import SlabSearchPartition, resolve_slab_search_partition
 from scgo.system_types.composition import as_adsorbate_definition
 from scgo.system_types.policy import SystemType, get_system_policy
 from scgo.utils.comparators import (
@@ -92,17 +92,41 @@ class ResolvedUniquenessGeometry:
         )
 
 
-def _mobile_support_indices(config: SurfaceSystemConfig) -> tuple[int, ...]:
-    """Indices of relaxable support atoms, mirroring ``attach_slab_constraints``."""
-    _fixed, mobile = resolve_slab_mobile_or_fixed_indices(
-        np.asarray(config.slab.get_positions()),
+def _support_registry_indices(config: SurfaceSystemConfig) -> tuple[int, ...]:
+    """Top 2 slab layers unioned with any deeper relaxed layers (single layer cluster)."""
+    n_slab = len(config.slab)
+    if n_slab == 0:
+        return ()
+    if (
+        not bool(config.fix_all_slab_atoms)
+        and config.n_relax_top_slab_layers is None
+        and config.n_fix_bottom_slab_layers is None
+    ):
+        return tuple(range(n_slab))
+    layers = _cluster_slab_layers(
+        np.asarray(config.slab.get_positions(), dtype=float),
         int(config.surface_normal_axis),
-        n_relax_top_slab_layers=config.n_relax_top_slab_layers,
-        n_fix_bottom_slab_layers=config.n_fix_bottom_slab_layers,
         threshold=config.layer_cluster_threshold_ang,
-        allow_all_mobile=True,
     )
-    return tuple(sorted(int(i) for i in mobile))
+    if bool(config.fix_all_slab_atoms):
+        selected = _select_layer_indices(layers, n_slab, n_layers=2, from_top=True)
+    elif config.n_relax_top_slab_layers is not None:
+        selected = _select_layer_indices(
+            layers,
+            n_slab,
+            n_layers=max(2, int(config.n_relax_top_slab_layers)),
+            from_top=True,
+        )
+    else:
+        registry = _select_layer_indices(layers, n_slab, n_layers=2, from_top=True)
+        fixed = _select_layer_indices(
+            layers,
+            n_slab,
+            n_layers=int(config.n_fix_bottom_slab_layers),  # type: ignore[arg-type]
+            from_top=False,
+        )
+        selected = registry | (set(range(n_slab)) - fixed)
+    return tuple(sorted(selected))
 
 
 def _merge_component_weights(
@@ -149,23 +173,6 @@ def _validate_counts(
     return dep_int, ads_int
 
 
-def _frozen_registry_support_indices(config: SurfaceSystemConfig) -> tuple[int, ...]:
-    """Top 2 crystallographic slab layers sufficient to distinguish adsorption registry."""
-    slab = config.slab
-    n_slab = len(slab)
-    if n_slab == 0:
-        return ()
-    positions = np.asarray(slab.get_positions(), dtype=float)
-    axis = int(config.surface_normal_axis)
-    _fixed, top_two = resolve_slab_mobile_or_fixed_indices(
-        positions,
-        axis,
-        n_relax_top_slab_layers=2,
-        threshold=config.layer_cluster_threshold_ang,
-    )
-    return tuple(sorted(int(i) for i in top_two))
-
-
 def _infer_active_symbols(
     *,
     system_type: SystemType,
@@ -174,6 +181,7 @@ def _infer_active_symbols(
     surface_config: SurfaceSystemConfig | None,
     adsorbate_definition: Any,
     ranges: list[tuple[str, tuple[int, ...]]],
+    slab_partition: SlabSearchPartition | None = None,
 ) -> list[str] | None:
     """Resolve element symbols of the actively compared mobile/deposit/adsorbate blocks."""
     if symbols is not None:
@@ -193,7 +201,11 @@ def _infer_active_symbols(
     ads_def = as_adsorbate_definition(adsorbate_definition)
     policy = get_system_policy(system_type)
     if policy.slab_is_search_target and surface_config is not None:
-        part = resolve_slab_search_partition(surface_config)
+        part = (
+            slab_partition
+            if slab_partition is not None
+            else resolve_slab_search_partition(surface_config)
+        )
         out = [str(s) for s in part.mobile_slab_symbols]
         if ads_def is not None:
             out.extend(str(s) for s in ads_def.adsorbate_symbols)
@@ -247,8 +259,9 @@ def resolve_uniqueness_geometry(
         _validate_counts(system_type, counts) if counts is not None else None
     )
 
+    slab_partition: SlabSearchPartition | None = None
     if policy.slab_is_search_target:
-        ranges = _slab_target_ranges(
+        ranges, slab_partition = _slab_target_ranges(
             system_type=system_type,
             surface_config=surface_config,
             adsorbate_definition=adsorbate_definition,
@@ -296,6 +309,7 @@ def resolve_uniqueness_geometry(
             surface_config=surface_config,
             adsorbate_definition=adsorbate_definition,
             ranges=ranges,
+            slab_partition=slab_partition,
         )
         if is_auto_pair_cor
         else None
@@ -341,7 +355,7 @@ def _slab_target_ranges(
     adsorbate_definition: Any,
     counts: tuple[int, int] | None,
     n_atoms: int,
-) -> list[tuple[str, tuple[int, ...]]]:
+) -> tuple[list[tuple[str, tuple[int, ...]]], SlabSearchPartition]:
     if surface_config is None:
         raise SCGOValidationError(
             f"system_type={system_type!r} requires surface_config."
@@ -365,7 +379,7 @@ def _slab_target_ranges(
     ]
     if n_ads > 0:
         ranges.append(("adsorbate", tuple(range(n_slab, n_atoms))))
-    return ranges
+    return ranges, partition
 
 
 def _supported_ranges(
@@ -405,13 +419,7 @@ def _supported_ranges(
     # Top 2 slab layers capture fcc/hcp and Bernal α/β adsorption registry
     # without O(N_bulk * N_deposit) deep-slab distance dilution; union with
     # any deeper relaxed layers when the slab is partially/fully mobile.
-    registry = _frozen_registry_support_indices(surface_config)
-    if not bool(surface_config.fix_all_slab_atoms):
-        support = tuple(
-            sorted(set(_mobile_support_indices(surface_config)) | set(registry))
-        )
-    else:
-        support = registry
+    support = _support_registry_indices(surface_config)
     if support:
         ranges.insert(0, ("mobile_slab", support))
         defaults["mobile_slab"] = DEFAULT_SUPPORTED_SLAB_WEIGHT

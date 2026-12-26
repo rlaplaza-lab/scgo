@@ -27,6 +27,7 @@ from scgo.initialization.strategy_allocation import (
 )
 from scgo.utils.helpers import get_composition_counts
 from tests.helpers import (
+    assert_batch_init_reproducible,
     assert_cluster_valid,
     create_paired_rngs,
     get_structure_signature,
@@ -98,7 +99,7 @@ def test_batch_multi_element_reproducible():
     ids=["magic_13", "non_magic_30"],
 )
 def test_batch_allocation_diversity(rng, n_atoms, n_structures, min_unique):
-    """Metropolis batch allocation produces diverse structures for magic and non-magic sizes."""
+    """Metropolis batch allocation produces valid, diverse structures for magic and non-magic sizes."""
     composition = ["Pt"] * n_atoms
     batch = create_initial_cluster_batch(
         composition=composition,
@@ -107,6 +108,9 @@ def test_batch_allocation_diversity(rng, n_atoms, n_structures, min_unique):
         mode="smart",
         n_jobs=-2,
     )
+    assert len(batch) == n_structures
+    for atoms in batch:
+        assert_cluster_valid(atoms, composition)
     unique_count = len({get_structure_signature(a) for a in batch})
     assert unique_count >= min_unique, (
         f"Expected at least {min_unique} unique structures for Pt{n_atoms}, "
@@ -193,38 +197,6 @@ def test_cluster_start_generator_allocation():
     assert unique_count >= 8, (
         f"Expected at least 8 unique structures with Metropolis allocation, "
         f"got {unique_count}"
-    )
-
-
-@pytest.mark.slow
-def test_batch_allocation_strategy_distribution(rng):
-    """Test that batch allocation distributes strategies as expected."""
-    # Test large cluster (30 atoms) but with fewer structures for speed
-    composition = ["Pt"] * 30  # Large cluster
-    n_structures = 30  # Reduced from 100 for faster execution
-
-    # Generate batch
-    batch = create_initial_cluster_batch(
-        composition=composition,
-        n_structures=n_structures,
-        rng=rng,
-        mode="smart",
-        n_jobs=-2,  # Use all CPUs except one for stress testing
-    )
-
-    # Verify we got the right number
-    assert len(batch) == n_structures
-
-    # All should have correct composition
-    for atoms in batch:
-        assert_cluster_valid(atoms, composition)
-
-    # Check diversity (should be high due to Metropolis allocation across strategies)
-    # (adjusted for smaller n_structures)
-    signatures = [get_structure_signature(a) for a in batch]
-    unique_count = len(set(signatures))
-    assert unique_count >= 15, (
-        f"Expected good diversity with Metropolis allocation, got {unique_count} unique"
     )
 
 
@@ -351,28 +323,13 @@ def test_large_batch_validity(rng):
 
 def test_create_initial_cluster_batch_parallel():
     """Test parallel batch generation with n_jobs > 1 matches serial output."""
-    composition = ["Pt"] * 10
-    n_structures = 10
-    rng_serial, rng_parallel = create_paired_rngs(42)
-    serial = create_initial_cluster_batch(
-        composition=composition,
-        n_structures=n_structures,
-        rng=rng_serial,
+    assert_batch_init_reproducible(
+        composition=["Pt"] * 10,
+        n_structures=10,
+        seed=42,
+        n_jobs_multi=2,
         mode="smart",
-        n_jobs=1,
     )
-    results = create_initial_cluster_batch(
-        composition=composition,
-        n_structures=n_structures,
-        rng=rng_parallel,
-        mode="smart",
-        n_jobs=2,
-    )
-    assert len(serial) == len(results) == n_structures
-    for s_atoms, p_atoms in zip(serial, results, strict=True):
-        assert_cluster_valid(p_atoms, composition)
-        assert positions_equal(s_atoms, p_atoms)
-        assert s_atoms.get_chemical_symbols() == p_atoms.get_chemical_symbols()
 
 
 @pytest.mark.parametrize(

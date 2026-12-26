@@ -28,7 +28,7 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.system_types.policy import normalize_cluster_adsorbate_target_mode
-from tests.helpers import build_pt111_slab
+from tests.helpers import build_pt111_slab, oh_template
 
 
 def _pt_slab_large() -> Atoms:
@@ -293,14 +293,12 @@ def test_resolve_adsorbate_fragments_validates_element_types() -> None:
     with pytest.raises(SCGOValidationError, match="must be ase.Atoms"):
         resolve_adsorbate_fragments(["not_atoms"], ads_def, context="frag")  # type: ignore[list-item]
 
-    oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
-    resolved = resolve_adsorbate_fragments(oh, ads_def, context="frag")
+    resolved = resolve_adsorbate_fragments(oh_template(), ads_def, context="frag")
     assert len(resolved) == 1
     assert resolved[0].get_chemical_symbols() == ["O", "H"]
 
 
 def test_resolve_adsorbate_run_composition_preserves_anchor_and_bond_axis() -> None:
-    oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
     preset = AdsorbateDefinition(
         core_symbols=["Pt", "Pt"],
         adsorbate_symbols=["O", "H"],
@@ -311,7 +309,7 @@ def test_resolve_adsorbate_run_composition_preserves_anchor_and_bond_axis() -> N
     ads_def, fragments, full_comp = resolve_adsorbate_run_composition(
         system_type="gas_cluster_adsorbate",
         composition=["Pt", "Pt"],
-        adsorbates=oh,
+        adsorbates=oh_template(),
         preset_adsorbate_definition=preset,
         context="run",
     )

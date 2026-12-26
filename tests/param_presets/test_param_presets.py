@@ -710,14 +710,92 @@ def test_initialize_ts_params_merges_partial_calculator_kwargs() -> None:
     assert "model_name" in ts["calculator_kwargs"]
 
 
-def test_targeted_ts_mode_preserves_explicit_none_pair_gate() -> None:
-    ts = get_ts_search_params(calculator="EMT", system_type="gas_cluster_adsorbate")
-    ts["use_torchsim"] = False
-    ts["use_parallel_neb"] = False
-    ts["ts_target_mode"] = "adsorbate_repositioning"
-    ts["pair_ads_hop_max"] = None
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster_adsorbate")
-    assert kwargs["pair_ads_hop_max"] is None
+@pytest.mark.parametrize(
+    ("ts_overrides", "go_params", "expected_hop_min", "expected_core_min"),
+    [
+        pytest.param(
+            {"ts_target_mode": "adsorbate_repositioning"},
+            None,
+            "auto",
+            None,
+            id="repositioning_activates_auto_hop_min",
+        ),
+        pytest.param(
+            {"ts_target_mode": "adsorbate_repositioning", "pair_ads_hop_min": None},
+            None,
+            None,
+            None,
+            id="repositioning_preserves_explicit_none_hop_min",
+        ),
+        pytest.param(
+            {"ts_target_mode": "nanoparticle_restructuring"},
+            None,
+            None,
+            "auto",
+            id="restructuring_activates_auto_core_min",
+        ),
+        pytest.param(
+            {"ts_target_mode": "nanoparticle_restructuring", "pair_core_rms_min": None},
+            None,
+            None,
+            None,
+            id="restructuring_preserves_explicit_none_core_min",
+        ),
+        pytest.param(
+            None,
+            {"calculator": "EMT", "freeze_core_geometry": True},
+            "auto",
+            None,
+            id="go_freeze_core_activates_auto_hop_min",
+        ),
+    ],
+)
+def test_targeted_ts_pair_gates_auto_and_explicit_none_opt_out(
+    ts_overrides: dict[str, Any] | None,
+    go_params: dict[str, Any] | None,
+    expected_hop_min: str | None,
+    expected_core_min: str | None,
+) -> None:
+    """Targeted TS modes activate 'auto' min-gates through initialize_ts_params and preserve explicit None."""
+    user_ts = (
+        {"calculator": "EMT", **ts_overrides} if ts_overrides is not None else None
+    )
+    initialized = initialize_ts_params(
+        user_ts, system_type="gas_cluster_adsorbate", go_params=go_params
+    )
+    assert initialized["pair_ads_hop_min"] == expected_hop_min
+    assert initialized["pair_core_rms_min"] == expected_core_min
+
+    coerced = coerce_ts_params_to_runner_kwargs(
+        initialized, system_type="gas_cluster_adsorbate"
+    )
+    assert coerced["pair_ads_hop_min"] == expected_hop_min
+    assert coerced["pair_core_rms_min"] == expected_core_min
+
+
+def test_get_ts_search_params_forwards_targeted_pair_gate_args() -> None:
+    rep = get_ts_search_params(
+        "EMT",
+        system_type="gas_cluster_adsorbate",
+        ts_target_mode="adsorbate_repositioning",
+    )
+    assert rep["pair_ads_hop_min"] == "auto"
+    assert rep["pair_core_rms_max"] == "auto"
+
+    res = get_ts_search_params(
+        "EMT",
+        system_type="gas_cluster_adsorbate",
+        ts_target_mode="nanoparticle_restructuring",
+    )
+    assert res["pair_core_rms_min"] == "auto"
+    assert res["pair_ads_hop_min"] is None
+
+    frozen = get_ts_search_params(
+        "EMT",
+        system_type="gas_cluster_adsorbate",
+        freeze_core_geometry=True,
+    )
+    assert frozen["pair_ads_hop_min"] == "auto"
 
 
 def test_resolve_max_endpoint_mismatch_none_system_type() -> None:
@@ -738,27 +816,20 @@ def test_coerce_ts_params_omits_absent_passthrough_keys() -> None:
     assert "n_images" not in kwargs
 
 
-def test_get_ts_search_params_drops_matpes_dispersion_on_non_matpes_mace() -> None:
-    """Non-MatPES MACE models must not inherit MatPES dispersion_xc='r2scan'."""
-    mp_ts = get_ts_search_params(
-        "MACE",
-        {"model_name": "mace_mp_small"},
-        system_type="gas_cluster",
-    )
-    assert mp_ts["calculator_kwargs"] == {"model_name": "mace_mp_small"}
-
-    explicit_ts = get_ts_search_params(
-        "MACE",
-        {"model_name": "mace_mp_small", "dispersion_xc": "pbe"},
-        system_type="gas_cluster",
-    )
-    assert explicit_ts["calculator_kwargs"] == {
-        "model_name": "mace_mp_small",
-        "dispersion_xc": "pbe",
-    }
-
-    matpes_ts = get_ts_search_params("MACE", None, system_type="gas_cluster")
-    assert matpes_ts["calculator_kwargs"] == {
-        "model_name": "mace_matpes_0",
-        "dispersion_xc": "r2scan",
-    }
+@pytest.mark.parametrize(
+    ("calc_kwargs", "expected"),
+    [
+        (None, {"model_name": "mace_matpes_0", "dispersion_xc": "r2scan"}),
+        ({"model_name": "mace_mp_small"}, {"model_name": "mace_mp_small"}),
+        (
+            {"model_name": "mace_mp_small", "dispersion_xc": "pbe"},
+            {"model_name": "mace_mp_small", "dispersion_xc": "pbe"},
+        ),
+    ],
+)
+def test_get_ts_search_params_mace_dispersion_normalization(
+    calc_kwargs: dict[str, Any] | None, expected: dict[str, Any]
+) -> None:
+    """Non-MatPES MACE models drop inherited MatPES dispersion_xc unless explicitly set."""
+    ts = get_ts_search_params("MACE", calc_kwargs, system_type="gas_cluster")
+    assert ts["calculator_kwargs"] == expected

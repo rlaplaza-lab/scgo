@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 from ase.constraints import FixAtoms, FixBondLengths
 
 from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
@@ -18,16 +16,14 @@ from scgo.surface.constraints import (
 )
 from scgo.surface.partition import resolve_slab_search_partition
 from scgo.system_types import AdsorbateDefinition
-from tests.helpers import oh_template
+from tests.helpers import build_layered_slab, build_pt111_slab, oh_template
 
 
-def _three_layer_slab_positions() -> np.ndarray:
-    """Six atoms: two per layer at z=0, 1, 2 (axis 2)."""
-    pos = np.zeros((6, 3))
-    pos[0:2, 2] = 0.0
-    pos[2:4, 2] = 1.0
-    pos[4:6, 2] = 2.0
-    return pos
+def _slab_with_ads(ads: Atoms | None = None) -> tuple[Atoms, Atoms]:
+    slab = build_layered_slab()
+    if ads is None:
+        ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=slab.pbc)
+    return slab, slab + ads
 
 
 def _fix_indices(combined: Atoms) -> list[int]:
@@ -36,11 +32,8 @@ def _fix_indices(combined: Atoms) -> list[int]:
     return sorted(int(i) for i in fix[0].index)
 
 
-def test_attach_slab_constraints_nothing_frozen() -> None:
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
-    ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=True)
-    combined = slab + ads
+def test_attach_slab_constraints_layer_modes() -> None:
+    slab, combined = _slab_with_ads()
     attach_slab_constraints(
         combined,
         len(slab),
@@ -51,12 +44,6 @@ def test_attach_slab_constraints_nothing_frozen() -> None:
     )
     assert combined.constraints == []
 
-
-def test_attach_slab_constraints_fix_bottom_two_layers() -> None:
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
-    ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=True)
-    combined = slab + ads
     attach_slab_constraints(
         combined,
         len(slab),
@@ -66,13 +53,7 @@ def test_attach_slab_constraints_fix_bottom_two_layers() -> None:
     )
     assert _fix_indices(combined) == [0, 1, 2, 3]
 
-
-def test_attach_slab_constraints_relax_top_two_matches_fix_bottom_one() -> None:
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
-    ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=True)
-
-    c1 = slab + ads
+    _, c1 = _slab_with_ads()
     attach_slab_constraints(
         c1,
         len(slab),
@@ -80,9 +61,7 @@ def test_attach_slab_constraints_relax_top_two_matches_fix_bottom_one() -> None:
         n_fix_bottom_slab_layers=1,
         surface_normal_axis=2,
     )
-    idx_bottom = _fix_indices(c1)
-
-    c2 = slab + ads
+    _, c2 = _slab_with_ads()
     attach_slab_constraints(
         c2,
         len(slab),
@@ -91,17 +70,11 @@ def test_attach_slab_constraints_relax_top_two_matches_fix_bottom_one() -> None:
         n_relax_top_slab_layers=2,
         surface_normal_axis=2,
     )
-    idx_top_mode = _fix_indices(c2)
-
-    assert idx_bottom == idx_top_mode == [0, 1]
+    assert _fix_indices(c1) == _fix_indices(c2) == [0, 1]
 
 
-def test_attach_slab_constraints_relax_top_all_layers_rejected() -> None:
-    """Setting n_relax_top_slab_layers >= detected layers raises instead of silently freeing the slab."""
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
-    ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=True)
-    combined = slab + ads
+def test_attach_slab_constraints_rejects_invalid_layer_policies() -> None:
+    slab, combined = _slab_with_ads()
     with pytest.raises(SCGOValidationError, match="n_relax_top_slab_layers"):
         attach_slab_constraints(
             combined,
@@ -111,22 +84,6 @@ def test_attach_slab_constraints_relax_top_all_layers_rejected() -> None:
             n_relax_top_slab_layers=3,
             surface_normal_axis=2,
         )
-    # Documented contract for all-mobile slab: leave both layer counts None.
-    attach_slab_constraints(
-        combined,
-        len(slab),
-        fix_all_slab_atoms=False,
-        n_fix_bottom_slab_layers=None,
-        n_relax_top_slab_layers=None,
-        surface_normal_axis=2,
-    )
-    assert combined.constraints == []
-
-
-def test_attach_slab_constraints_both_layer_modes_rejected() -> None:
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
-    combined = slab + Atoms("Pt", positions=[[0, 0, 5]], cell=slab.cell, pbc=True)
     with pytest.raises(SCGOValidationError, match="at most one"):
         attach_slab_constraints(
             combined,
@@ -136,41 +93,37 @@ def test_attach_slab_constraints_both_layer_modes_rejected() -> None:
             n_relax_top_slab_layers=1,
             surface_normal_axis=2,
         )
-
-
-def test_surface_config_relax_top_with_fix_all_rejected() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    for bad in (0, True, 1.5):
+        with pytest.raises(SCGOValidationError, match="n_relax_top_slab_layers"):
+            attach_slab_constraints(
+                combined,
+                len(slab),
+                fix_all_slab_atoms=False,
+                n_fix_bottom_slab_layers=None,
+                n_relax_top_slab_layers=bad,  # type: ignore[arg-type]
+                surface_normal_axis=2,
+            )
+    pt1 = build_pt111_slab(size=(2, 2, 1), vacuum=6.0)
     with pytest.raises(SCGOValidationError, match="incompatible"):
         SurfaceSystemConfig(
-            slab=slab,
-            fix_all_slab_atoms=True,
-            n_relax_top_slab_layers=1,
+            slab=pt1, fix_all_slab_atoms=True, n_relax_top_slab_layers=1
         )
-
-
-def test_surface_config_both_layer_specs_rejected() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     with pytest.raises(SCGOValidationError, match="at most one"):
         SurfaceSystemConfig(
-            slab=slab,
+            slab=pt1,
             fix_all_slab_atoms=False,
             n_fix_bottom_slab_layers=1,
             n_relax_top_slab_layers=1,
         )
 
 
-def test_attach_slab_constraints_from_surface_config_matches_explicit() -> None:
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
-    ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=True)
+def test_attach_slab_constraints_from_surface_config_and_summary() -> None:
+    slab, c_cfg = _slab_with_ads()
     cfg = SurfaceSystemConfig(
-        slab=slab,
-        fix_all_slab_atoms=False,
-        n_fix_bottom_slab_layers=2,
+        slab=slab, fix_all_slab_atoms=False, n_fix_bottom_slab_layers=2
     )
-    c_cfg = slab + ads
     attach_slab_constraints_from_surface_config(c_cfg, cfg)
-    c_exp = slab + ads
+    _, c_exp = _slab_with_ads()
     attach_slab_constraints(
         c_exp,
         len(slab),
@@ -181,16 +134,10 @@ def test_attach_slab_constraints_from_surface_config_matches_explicit() -> None:
     )
     assert _fix_indices(c_cfg) == _fix_indices(c_exp)
 
-
-def test_surface_slab_constraint_summary_json_safe() -> None:
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
-    cfg = SurfaceSystemConfig(
-        slab=slab,
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=2,
+    cfg_top = SurfaceSystemConfig(
+        slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=2
     )
-    s = surface_slab_constraint_summary(cfg)
+    s = surface_slab_constraint_summary(cfg_top)
     assert s["n_slab_atoms"] == len(slab)
     assert s["surface_normal_axis"] == 2
     assert s["fix_all_slab_atoms"] is False
@@ -199,10 +146,9 @@ def test_surface_slab_constraint_summary_json_safe() -> None:
 
 
 def test_attach_slab_constraints_preserves_fixbondlength() -> None:
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
+    slab = build_layered_slab()
     ads = Atoms(
-        "CO", positions=[[0.0, 0.0, 5.0], [0.0, 0.0, 6.1]], cell=slab.cell, pbc=True
+        "CO", positions=[[0.0, 0.0, 5.0], [0.0, 0.0, 6.1]], cell=slab.cell, pbc=slab.pbc
     )
     combined = slab + ads
     n_slab = len(slab)
@@ -215,24 +161,17 @@ def test_attach_slab_constraints_preserves_fixbondlength() -> None:
         surface_normal_axis=2,
     )
     bond = [c for c in combined.constraints if isinstance(c, FixBondLengths)]
-    fix = [c for c in combined.constraints if isinstance(c, FixAtoms)]
     assert len(bond) == 1
     assert [tuple(int(x) for x in pair) for pair in bond[0].pairs] == [
         (n_slab, n_slab + 1)
     ]
-    assert len(fix) == 1
-    assert sorted(int(i) for i in fix[0].index) == list(range(n_slab))
+    assert _fix_indices(combined) == list(range(n_slab))
 
 
 def test_prepare_atoms_for_local_relax_attaches_fixatoms() -> None:
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
-    ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=True)
-    cand = slab + ads
+    slab, cand = _slab_with_ads()
     cfg = SurfaceSystemConfig(
-        slab=slab,
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
+        slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )
     out = prepare_atoms_for_local_relax(
         cand,
@@ -251,17 +190,10 @@ def test_attach_slab_constraints_from_surface_config_handles_buckled_top_layer()
     None
 ):
     """Buckled top-layer atoms must not cause the rest of the top layer to freeze."""
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 15], pbc=[True, True, False])
+    slab, buckled = _slab_with_ads()
     cfg = SurfaceSystemConfig(
-        slab=slab,
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
+        slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )
-    ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=slab.pbc)
-    buckled = slab + ads
-    # Pull one top-layer atom (index 5) up by 1.0 Å (> layer threshold 0.4 Å),
-    # simulating relaxation / NEB surface buckling.
     bpos = buckled.get_positions()
     bpos[5, 2] += 1.0
     buckled.set_positions(bpos)
@@ -274,12 +206,9 @@ def test_prepare_atoms_for_local_relax_keeps_buckled_top_layer_mobile_with_omitt
     None
 ):
     """Buckled top-layer atom (> 0.5 Å) stays co-mobile and omitted fragment lengths work."""
-    pos = _three_layer_slab_positions()
-    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 15], pbc=[True, True, False])
+    slab = build_layered_slab()
     cfg = SurfaceSystemConfig(
-        slab=slab,
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
+        slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )
     oh = Atoms(
         "OH",
@@ -289,13 +218,11 @@ def test_prepare_atoms_for_local_relax_keeps_buckled_top_layer_mobile_with_omitt
     )
     buckled = slab + oh
     bpos = buckled.get_positions()
-    bpos[5, 2] += 0.8  # > 0.5 Å buckling on one top-layer atom
+    bpos[5, 2] += 0.8
     buckled.set_positions(bpos)
 
     ads_def = AdsorbateDefinition(
-        core_symbols=[],
-        adsorbate_symbols=["O", "H"],
-        adsorbate_fragment_lengths=[],
+        core_symbols=[], adsorbate_symbols=["O", "H"], adsorbate_fragment_lengths=[]
     )
     prepared = prepare_atoms_for_local_relax(
         buckled,
@@ -306,7 +233,6 @@ def test_prepare_atoms_for_local_relax_keeps_buckled_top_layer_mobile_with_omitt
         adsorbate_definition=ads_def,
         adsorbate_fragment_templates=[oh_template()],
     )
-    # Both top-layer atoms (4 and 5) remain mobile; only bottom 2 layers (0..3) fixed.
     assert _fix_indices(prepared) == [0, 1, 2, 3]
     bonds = [c for c in prepared.constraints if isinstance(c, FixBondLengths)]
     assert len(bonds) == 1

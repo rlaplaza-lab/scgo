@@ -547,34 +547,9 @@ def run_ts_campaign(
 ) -> dict[str, list[dict[str, Any]]]:
     """Run transition-state search across multiple compositions in sequence.
 
-    ``output_dir`` is the shared campaign root. For each composition, minima are
-    loaded from ``{output_dir}/{path_key}_searches/`` (or under the current
-    working directory when ``output_dir`` is ``None``) and transition-state
-    artifacts are written to sibling ``{path_key}_ts_results/`` directories.
-
-    Args:
-        compositions: Iterable of compositions (formula strings, symbol lists,
-            or ``Atoms`` templates).
-        ts_params: Transition-state search parameter dictionary (built from or
-            merged onto :func:`~scgo.param_presets.get_ts_search_params`).
-        output_dir: Campaign root directory containing ``*_searches`` and
-            receiving ``*_ts_results``.
-        seed: Optional random seed unified with ``ts_params['seed']``.
-        verbosity: Logging verbosity level (``0``..``3``).
-        surface_config: Slab configuration for surface system types.
-        system_type: Explicit system type governing pairing and NEB policy.
-        adsorbates: Optional adsorbate fragment(s) attached to each core
-            composition for adsorbate system types.
-        log_summary: If ``True``, log overall NEB completion counts and elapsed
-            wall time.
-
-    Returns:
-        Mapping from resolved ``path_key`` to the list of per-pair NEB result
-        dictionaries for that composition.
-
-    Raises:
-        SCGOValidationError: If ``verbosity``, ``system_type``, ``ts_params``,
-            ``surface_config``, ``compositions``, or ``adsorbates`` are invalid.
+    Loads minima from ``{output_dir}/{path_key}_searches/`` (or under the
+    current working directory when ``output_dir`` is ``None``) and writes
+    transition-state artifacts to sibling ``{path_key}_ts_results/`` directories.
     """
     with _runner_boundary(verbosity):
         prepared = _prepare_ts_preamble(

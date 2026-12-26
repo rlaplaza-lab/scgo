@@ -29,6 +29,7 @@ Semantic equivalence with ASE-GA:
 from __future__ import annotations
 
 import itertools
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -51,28 +52,47 @@ from scgo.utils.geometry_math import (
 )
 
 
-def gather_atoms_by_tag(atoms: Atoms, *, skip_tag: int | None = None) -> None:
-    """Translate same-tag atoms onto the minimum-image convention (``apply_constraint=False``)."""
-    pbc = atoms.get_pbc()
+def gather_positions_by_tag(
+    positions: np.ndarray,
+    tags: np.ndarray,
+    cell: Any,
+    pbc: Any,
+    *,
+    skip_tag: int | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Translate same-tag positions onto the MIC without allocating ``Atoms``."""
+    pos = np.asarray(positions, dtype=float)
     if not bool(np.any(pbc)):
-        return
-    tags = np.asarray(atoms.get_tags())
-    pos = atoms.get_positions()
-    cell = atoms.get_cell()
-    changed = False
-    for tag in np.unique(tags):
+        return pos, False
+    tag_arr = np.asarray(tags)
+    out: np.ndarray | None = None
+    for tag in np.unique(tag_arr):
         if skip_tag is not None and int(tag) == int(skip_tag):
             continue
-        indices = np.flatnonzero(tags == tag)
+        indices = np.flatnonzero(tag_arr == tag)
         if len(indices) <= 1:
             continue
-        vectors, _ = find_mic_fast(pos[indices[1:]] - pos[indices[0]], cell, pbc)
-        new_pos = pos[indices[0]] + vectors
-        if not np.allclose(new_pos, pos[indices[1:]], rtol=0.0, atol=1e-12):
-            pos[indices[1:]] = new_pos
-            changed = True
+        src = pos if out is None else out
+        vectors, _ = find_mic_fast(src[indices[1:]] - src[indices[0]], cell, pbc)
+        new_pos = src[indices[0]] + vectors
+        if not np.allclose(new_pos, src[indices[1:]], rtol=0.0, atol=1e-12):
+            if out is None:
+                out = pos.copy()
+            out[indices[1:]] = new_pos
+    return (pos, False) if out is None else (out, True)
+
+
+def gather_atoms_by_tag(atoms: Atoms, *, skip_tag: int | None = None) -> None:
+    """Translate same-tag atoms onto the minimum-image convention (``apply_constraint=False``)."""
+    gathered, changed = gather_positions_by_tag(
+        atoms.get_positions(),
+        atoms.get_tags(),
+        atoms.get_cell(),
+        atoms.get_pbc(),
+        skip_tag=skip_tag,
+    )
     if changed:
-        atoms.set_positions(pos, apply_constraint=False)
+        atoms.set_positions(gathered, apply_constraint=False)
 
 
 def build_mobile_units(

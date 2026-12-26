@@ -30,6 +30,10 @@ logger = get_logger(__name__)
 
 _TAGS_KEY = "key_value_pairs"
 _JSON_PREFIX = "j:"
+# Precision used when hashing geometry + energy into deterministic final_id.
+_FINAL_ID_COORD_DECIMALS: int = 8
+_FINAL_ID_ENERGY_SIGFIGS: int = 12
+_FINAL_ID_ZERO_COORD: str = f"{0.0:.{_FINAL_ID_COORD_DECIMALS}f}"
 
 
 def _tags_dict(atoms: Atoms) -> dict[str, Any]:
@@ -158,16 +162,18 @@ def filter_by_tags(
 
 
 def _format_rounded_coord(value: float) -> str:
-    """Format a coordinate to 8 decimals, normalizing rounded ``-0.0`` to ``0.0``."""
-    formatted = f"{float(value):.8f}"
-    return "0.00000000" if formatted == "-0.00000000" else formatted
+    """Format a coordinate to ``_FINAL_ID_COORD_DECIMALS`` decimals, normalizing ``-0.0``."""
+    formatted = f"{float(value):.{_FINAL_ID_COORD_DECIMALS}f}"
+    return (
+        _FINAL_ID_ZERO_COORD if formatted == f"-{_FINAL_ID_ZERO_COORD}" else formatted
+    )
 
 
 def compute_final_id(atoms: Atoms, energy: float | None) -> str:
     """Compute a deterministic identifier for a final structure.
 
-    SHA256 over the centered copy's chemical symbols, positions rounded to 8
-    decimals, and the energy when one is given.
+    SHA256 over the centered copy's chemical symbols, positions rounded to
+    ``_FINAL_ID_COORD_DECIMALS`` decimals, and the energy when one is given.
     """
     a = Atoms(
         numbers=atoms.numbers,
@@ -184,7 +190,7 @@ def compute_final_id(atoms: Atoms, energy: float | None) -> str:
     parts = ["|".join(symbols)] + [";".join(p) for p in pos_rounded]
     if energy is not None:
         e_norm = 0.0 if float(energy) == 0.0 else float(energy)
-        parts.append(f"E={e_norm:.12e}")
+        parts.append(f"E={e_norm:.{_FINAL_ID_ENERGY_SIGFIGS}e}")
     payload = "::".join(parts).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 

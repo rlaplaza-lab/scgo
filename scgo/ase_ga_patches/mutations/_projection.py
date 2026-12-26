@@ -13,7 +13,7 @@ from scgo.ase_ga_patches.mutations._geometry import (
     _expand_atomic_tag_zero,
     _get_slab_top_layer,
     _pair_separation_vectors,
-    _reconnect_mobile_components,
+    _reconnect_positions,
     bond_threshold_for_zs,
     is_blmin_projectable,
 )
@@ -218,6 +218,8 @@ def project_steric_and_connectivity(
     margin: float = DEFAULT_PROJECTION_MARGIN,
     max_displacement: float | None = None,
     rng: np.random.Generator | None = None,
+    req_matrix: np.ndarray | None = None,
+    req_cross_mov: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast vectorized soft-sphere + connectivity projector honoring rigid tags and slab."""
     pos = np.array(positions, dtype=float, copy=True)
@@ -248,42 +250,49 @@ def project_steric_and_connectivity(
         else 2.5 * mean_covalent_bond_length_from_zs(num_arr)
     )
     eff_mic = bool(use_mic) and pbc is not None and bool(np.any(pbc))
-    has_blmin = bool(blmin)
-    req_matrix = (
-        blmin_matrix(num_arr, blmin)
-        if has_blmin and blmin is not None
-        else np.zeros((n_mobile, n_mobile), dtype=float)
+    has_blmin = bool(blmin) or req_matrix is not None
+    req_mat = (
+        req_matrix
+        if req_matrix is not None
+        else (
+            blmin_matrix(num_arr, blmin)
+            if blmin
+            else np.zeros((n_mobile, n_mobile), dtype=float)
+        )
     )
     mov_idx = np.flatnonzero(mov_mask)
     axis = int(surface_normal_axis)
     pos_origin = pos.copy()
     check_slab = bool(
-        has_blmin
-        and blmin is not None
+        (bool(blmin) or req_cross_mov is not None)
         and test_dist_to_slab
         and slab is not None
         and len(slab) > 0
     )
-    if check_slab and slab is not None and blmin is not None:
+    if check_slab and slab is not None:
         slab_pos = slab.get_positions()
-        req_cross_mov = blmin_matrix(num_arr[mov_idx], blmin, slab.get_atomic_numbers())
+        req_cross = (
+            req_cross_mov
+            if req_cross_mov is not None
+            else blmin_matrix(num_arr[mov_idx], blmin or {}, slab.get_atomic_numbers())
+        )
         slab_pbc_axis = bool(pbc[axis]) if pbc is not None else False
-        if not slab_pbc_axis and disp_cap > 0.0 and req_cross_mov.size > 0:
-            max_req_cross = float(np.max(req_cross_mov))
+        if not slab_pbc_axis and disp_cap > 0.0 and req_cross.size > 0:
+            max_req_cross = float(np.max(req_cross))
             mob_z = pos_origin[mov_idx, axis]
             z_lo = float(np.min(mob_z)) - disp_cap - max_req_cross - 1e-6
             z_hi = float(np.max(mob_z)) + disp_cap + max_req_cross + 1e-6
             near_slab = (slab_pos[:, axis] >= z_lo) & (slab_pos[:, axis] <= z_hi)
             if bool(np.any(near_slab)):
                 slab_pos = slab_pos[near_slab]
-                req_cross_mov = req_cross_mov[:, near_slab]
+                req_cross = req_cross[:, near_slab]
             else:
                 check_slab = False
                 slab_pos = np.zeros((0, 3), dtype=float)
-                req_cross_mov = np.zeros((len(mov_idx), 0), dtype=float)
+                req_cross = np.zeros((len(mov_idx), 0), dtype=float)
     else:
         slab_pos = np.zeros((0, 3), dtype=float)
-        req_cross_mov = np.zeros((len(mov_idx), 0), dtype=float)
+        req_cross = np.zeros((len(mov_idx), 0), dtype=float)
 
     outward_normal = np.zeros(3, dtype=float)
     outward_normal[axis] = 1.0
@@ -296,6 +305,19 @@ def project_steric_and_connectivity(
     iu_all = iu_all[keep_pairs]
     ju_all = ju_all[keep_pairs]
 
+    tag_mov_members = (
+        {
+            int(t): np.flatnonzero((tag_arr == t) & mov_mask)
+            for t in np.unique(tag_arr[mov_mask])
+        }
+        if use_tags
+        else {}
+    )
+    bond_thresh = (
+        bond_threshold_for_zs(num_arr, connectivity_factor)
+        if (check_connectivity and n_mobile >= 2)
+        else None
+    )
     steps = max(1, int(max_steps))
 
     def _unit_dirs(
@@ -312,13 +334,19 @@ def project_steric_and_connectivity(
         return dirs
 
     def _add_shifts(
-        displacements: np.ndarray, indices: np.ndarray, shifts: np.ndarray
+        displacements: np.ndarray,
+        hit_counts: np.ndarray,
+        indices: np.ndarray,
+        shifts: np.ndarray,
     ) -> None:
         if use_tags:
             for ai, s_vec in zip(indices, shifts, strict=True):
-                displacements[(tag_arr == tag_arr[ai]) & mov_mask] += s_vec
+                members = tag_mov_members[int(tag_arr[ai])]
+                displacements[members] += s_vec
+                hit_counts[members] += 1.0
         else:
             np.add.at(displacements, indices, shifts)
+            np.add.at(hit_counts, indices, 1.0)
 
     def _clamp_to_origin(pos_arr: np.ndarray) -> None:
         if disp_cap <= 0.0:
@@ -333,13 +361,14 @@ def project_steric_and_connectivity(
 
     for step_idx in range(steps):
         displacements = np.zeros_like(pos)
+        hit_counts = np.zeros(n_mobile, dtype=float)
         moved = False
 
         if has_blmin and iu_all.size > 0:
             vecs, dists = _pair_separation_vectors(
                 pos[ju_all] - pos[iu_all], cell, pbc, eff_mic
             )
-            req = req_matrix[iu_all, ju_all]
+            req = req_mat[iu_all, ju_all]
             clash = dists + _NORM_EPS < req
             if np.any(clash):
                 moved = True
@@ -353,6 +382,7 @@ def project_steric_and_connectivity(
                 if np.any(nz_i):
                     _add_shifts(
                         displacements,
+                        hit_counts,
                         ci[nz_i],
                         -(wi[nz_i] * mag[nz_i])[:, None] * dirs[nz_i],
                     )
@@ -360,6 +390,7 @@ def project_steric_and_connectivity(
                 if np.any(nz_j):
                     _add_shifts(
                         displacements,
+                        hit_counts,
                         cj[nz_j],
                         (wj[nz_j] * mag[nz_j])[:, None] * dirs[nz_j],
                     )
@@ -368,7 +399,7 @@ def project_steric_and_connectivity(
             vecs_s, dists_s = _pair_separation_vectors(
                 pos[mov_idx, None, :] - slab_pos[None, :, :], cell, pbc, eff_mic
             )
-            clash_s = dists_s + _NORM_EPS < req_cross_mov
+            clash_s = dists_s + _NORM_EPS < req_cross
             if np.any(clash_s):
                 moved = True
                 ii, jj = np.nonzero(clash_s)
@@ -376,34 +407,30 @@ def project_steric_and_connectivity(
                 dirs_s = _unit_dirs(vecs_s[ii, jj], cd_s, use_outward=True)
                 _add_shifts(
                     displacements,
+                    hit_counts,
                     mov_idx[ii],
-                    (req_cross_mov[ii, jj] - cd_s + float(margin))[:, None] * dirs_s,
+                    (req_cross[ii, jj] - cd_s + float(margin))[:, None] * dirs_s,
                 )
 
         if moved:
+            nonzero = hit_counts > 0.0
+            displacements[nonzero] /= hit_counts[nonzero, None]
             pos += displacements
             _clamp_to_origin(pos)
         elif not check_connectivity:
             break
 
-        if (
-            check_connectivity
-            and n_mobile >= 2
-            and (not moved or step_idx == steps - 2)
-        ):
-            work = Atoms(
-                num_arr,
-                positions=pos,
-                cell=cell if cell is not None else np.zeros((3, 3)),
-                pbc=pbc if pbc is not None else False,
-                tags=tag_arr,
-            )
-            rec_pos = _reconnect_mobile_components(
-                work,
+        if bond_thresh is not None and (not moved or step_idx == steps - 2):
+            rec_pos = _reconnect_positions(
+                pos,
+                bond_thresh,
+                cell=cell,
+                pbc=pbc,
                 use_mic=eff_mic,
-                connectivity_factor=connectivity_factor,
                 movable_mask=mov_mask,
-            ).get_positions()
+                tags=tag_arr,
+                use_tags=use_tags,
+            )
             if not np.allclose(rec_pos, pos, rtol=0.0, atol=1e-10):
                 pos = rec_pos
                 _clamp_to_origin(pos)

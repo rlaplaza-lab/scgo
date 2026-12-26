@@ -109,7 +109,11 @@ def cpu_non_relax_seconds_from_timings(
 ) -> float:
     """Return non-relax CPU wall time (precomputed or total minus relax)."""
     total = float(timings.get("total_wall_s", 0.0))
-    if "cpu_non_relax_s" in timings and "initial_relax_batch_s" not in timings:
+    if (
+        relax_s is None
+        and "cpu_non_relax_s" in timings
+        and "initial_relax_batch_s" not in timings
+    ):
         return float(timings["cpu_non_relax_s"])
     relax = relax_seconds_from_timings(timings) if relax_s is None else float(relax_s)
     return max(0.0, total - relax)

@@ -14,7 +14,7 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
     normalize_connectivity_factor,
 )
-from scgo.utils.validation import validate_positive
+from scgo.utils.validation import validate_int_bounds, validate_positive
 
 
 @dataclass(frozen=True)
@@ -50,8 +50,9 @@ class ClusterAdsorbateConfig:
             and self.height_max < self.height_min
         ):
             raise SCGOValidationError("height_max must be >= height_min")
-        if self.max_placement_attempts < 1:
-            raise SCGOValidationError("max_placement_attempts must be positive")
+        validate_int_bounds(
+            "max_placement_attempts", self.max_placement_attempts, min_val=1
+        )
         validate_positive("blmin_ratio", self.blmin_ratio, strict=True)
         validate_positive("cell_margin", self.cell_margin, strict=True)
         validate_positive(
@@ -67,6 +68,16 @@ class ClusterAdsorbateConfig:
                 name="structure_connectivity_factor",
             ),
         )
+
+    @property
+    def effective_blmin_ratio(self) -> float:
+        """Steric floor ratio clamped to at least ``BLMIN_RATIO_DEFAULT``."""
+        return max(float(self.blmin_ratio), BLMIN_RATIO_DEFAULT)
+
+    @property
+    def effective_min_distance_factor(self) -> float:
+        """Structure clash factor clamped to at least ``BLMIN_RATIO_DEFAULT``."""
+        return max(float(self.structure_min_distance_factor), BLMIN_RATIO_DEFAULT)
 
 
 def resolve_cluster_adsorbate_config(

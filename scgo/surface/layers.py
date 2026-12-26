@@ -14,7 +14,7 @@ from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.cache import BoundedLRUCache, atoms_geometry_cache_key
 from scgo.utils.geometry_math import in_plane_mic_distance_sq, unwrap_connected_pbc
-from scgo.utils.validation import validate_surface_normal_axis
+from scgo.utils.validation import validate_int_bounds, validate_surface_normal_axis
 
 _LAYER_CLUSTER_THRESHOLD_ANG = 0.4
 _ADAPTIVE_MIN_SIGNIFICANT_GAP_A = 0.05
@@ -330,17 +330,12 @@ def _slab_in_plane_geometry(
     return d_xy_sq, dz, d_nn
 
 
-def _exposed_surface_atom_indices(
-    slab: Atoms,
-    axis: int,
-    *,
-    geom: tuple[np.ndarray, np.ndarray, float] | None = None,
-) -> list[int]:
+def _exposed_surface_atom_indices(slab: Atoms, axis: int) -> list[int]:
     """Return slab atom indices unoccluded from above along ``axis`` (for stepped surfaces)."""
     n = len(slab)
     if n <= 1:
         return list(range(n))
-    d_xy_sq, dz, d_nn = _slab_in_plane_geometry(slab, axis) if geom is None else geom
+    d_xy_sq, dz, d_nn = _slab_in_plane_geometry(slab, axis)
     occ_r_sq = (_EXPOSED_OCCLUSION_NN_FRACTION * d_nn) ** 2
     occluded = np.any((dz < _EXPOSED_OCCLUSION_DZ_A) & (d_xy_sq < occ_r_sq), axis=1)
     coords = slab.get_positions()[:, axis]
@@ -359,13 +354,13 @@ def validate_slab_layer_policy(
 ) -> None:
     """Validate mutually exclusive slab layer fixing/relaxing counts."""
     pfx = f"{prefix}: " if prefix else ""
-    if n_fix_bottom_slab_layers is not None and n_fix_bottom_slab_layers < 1:
-        raise SCGOValidationError(
-            f"{pfx}n_fix_bottom_slab_layers must be >= 1, got {n_fix_bottom_slab_layers}"
+    if n_fix_bottom_slab_layers is not None:
+        validate_int_bounds(
+            f"{pfx}n_fix_bottom_slab_layers", n_fix_bottom_slab_layers, min_val=1
         )
-    if n_relax_top_slab_layers is not None and n_relax_top_slab_layers < 1:
-        raise SCGOValidationError(
-            f"{pfx}n_relax_top_slab_layers must be >= 1, got {n_relax_top_slab_layers}"
+    if n_relax_top_slab_layers is not None:
+        validate_int_bounds(
+            f"{pfx}n_relax_top_slab_layers", n_relax_top_slab_layers, min_val=1
         )
     if fix_all_slab_atoms and n_relax_top_slab_layers is not None:
         raise SCGOValidationError(

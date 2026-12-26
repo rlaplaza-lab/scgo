@@ -220,6 +220,25 @@ def test_validate_adsorbate_definition_keeps_gas_cores_valid() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "system_type",
+    ["gas_cluster_adsorbate", "surface_cluster_adsorbate", "surface_adsorbate"],
+)
+def test_validate_adsorbate_definition_rejects_empty_adsorbate_symbols(
+    system_type: Any,
+) -> None:
+    """Adsorbate system types reject empty adsorbate_symbols even when composition is empty."""
+    with pytest.raises(SCGOValidationError, match="adsorbate_symbols"):
+        validate_adsorbate_definition(
+            system_type=system_type,
+            composition=[],
+            adsorbate_definition=AdsorbateDefinition(
+                core_symbols=[], adsorbate_symbols=[]
+            ),
+            context="test",
+        )
+
+
 def test_adsorbate_definition_isolation_and_np_int64() -> None:
     core = ["Pt", "Pt"]
     ads = ["C", "O"]

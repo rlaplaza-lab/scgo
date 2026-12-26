@@ -64,11 +64,20 @@ class DiversityScorer:
         self._ref_matrix: np.ndarray | None = None
         self._ref_count: int = 0
         self._pending_rows: list[np.ndarray] = []
+        self._ref_unit_stats_key: tuple[int, int, int] | None = None
+        self._ref_unit_stats: (
+            list[tuple[int, int, float, float, np.ndarray, np.ndarray]] | None
+        ) = None
+        self._bond_scale_cache: tuple[bytes, float] | None = None
         self._unit_meta_cache: BoundedLRUCache[
             tuple[DescriptorLayout, int],
             list[tuple[int, int, float, float]],
         ] = BoundedLRUCache(_MAX_UNIT_META_CACHE_SIZE)
         self._init_descriptors(self.reference_structures)
+
+    def _invalidate_ref_stats(self) -> None:
+        self._ref_unit_stats_key = None
+        self._ref_unit_stats = None
 
     def _init_descriptors(self, structures: list[Atoms]) -> None:
         """Populate initial descriptor cache and layout state."""
@@ -78,6 +87,7 @@ class DiversityScorer:
         self._ref_layout = layout
         self._ragged = ragged
         self._pending_rows.clear()
+        self._invalidate_ref_stats()
 
     @property
     def _ref_descriptors(self) -> np.ndarray | None:
@@ -103,6 +113,7 @@ class DiversityScorer:
                 self._ref_matrix[self._ref_count : needed] = pending
                 self._ref_count = needed
             self._pending_rows.clear()
+            self._invalidate_ref_stats()
         if self._ref_matrix is None or self._ref_count == 0:
             return None
         return self._ref_matrix[: self._ref_count]
@@ -187,11 +198,18 @@ class DiversityScorer:
         return all_nums[start:stop]
 
     def _mean_bond_diameter(self, atoms: Atoms) -> float:
-        """Mean covalent bond diameter (Å) of the compared atoms."""
-        return max(
-            mean_covalent_bond_length_from_zs(self._active_atomic_numbers(atoms)),
+        """Mean covalent bond diameter (Å) of the compared atoms (cached)."""
+        active_zs = self._active_atomic_numbers(atoms)
+        z_key = active_zs.tobytes()
+        cached = self._bond_scale_cache
+        if cached is not None and cached[0] == z_key:
+            return cached[1]
+        scale = max(
+            mean_covalent_bond_length_from_zs(active_zs),
             _DISTANCE_SUM_EPS,
         )
+        self._bond_scale_cache = (z_key, scale)
+        return scale
 
     def _unit_slices_metadata(
         self,
@@ -238,6 +256,27 @@ class DiversityScorer:
 
         return self._unit_meta_cache.put(cache_key, meta)
 
+    def _cached_ref_unit_stats(
+        self,
+        ref_descriptors: np.ndarray,
+        unit_meta: list[tuple[int, int, float, float]],
+        n_atoms_key: int,
+    ) -> list[tuple[int, int, float, float, np.ndarray, np.ndarray]]:
+        """Precompute per-unit ``(ref_sums, ref_zero_mask)`` while refs are unchanged."""
+        stats_key = (id(self._ref_matrix), ref_descriptors.shape[0], n_atoms_key)
+        if self._ref_unit_stats is not None and self._ref_unit_stats_key == stats_key:
+            return self._ref_unit_stats
+        stats: list[tuple[int, int, float, float, np.ndarray, np.ndarray]] = []
+        for u_start, u_stop, weight, frac in unit_meta:
+            if weight <= 0.0 or u_stop <= u_start:
+                continue
+            ref_sums = np.sum(ref_descriptors[:, u_start:u_stop], axis=1)
+            ref_zero = ref_sums <= _DISTANCE_SUM_EPS
+            stats.append((u_start, u_stop, weight, frac, ref_sums, ref_zero))
+        self._ref_unit_stats_key = stats_key
+        self._ref_unit_stats = stats
+        return stats
+
     def score(self, atoms: Atoms) -> float:
         """Compute average dimensionless dissimilarity to all references.
 
@@ -276,9 +315,17 @@ class DiversityScorer:
             return 0.0
 
         unit_meta = self._unit_slices_metadata(atoms, candidate_layout)
+        n_atoms_key = 0 if self.comparator.blocks is not None else len(atoms)
+        unit_stats = self._cached_ref_unit_stats(
+            ref_descriptors, unit_meta, n_atoms_key
+        )
         bond_scale = self._mean_bond_diameter(atoms)
         combined_dissimilarities = self._score_against_ref_matrix(
-            candidate_desc, ref_descriptors, unit_meta, bond_scale
+            candidate_desc,
+            ref_descriptors,
+            unit_meta,
+            bond_scale,
+            unit_stats=unit_stats,
         )
         finite_vals = combined_dissimilarities[np.isfinite(combined_dissimilarities)]
         if finite_vals.size == 0:
@@ -291,6 +338,9 @@ class DiversityScorer:
         ref_descriptors: np.ndarray,
         unit_meta: list[tuple[int, int, float, float]],
         bond_scale: float,
+        *,
+        unit_stats: list[tuple[int, int, float, float, np.ndarray, np.ndarray]]
+        | None = None,
     ) -> np.ndarray:
         """Compute per-reference combined dissimilarity for one candidate descriptor."""
         n_refs = ref_descriptors.shape[0]
@@ -298,24 +348,32 @@ class DiversityScorer:
         cum_diffs = np.zeros(n_refs, dtype=float)
         max_diffs = np.zeros(n_refs, dtype=float)
 
-        for u_start, u_stop, weight, frac in unit_meta:
-            if weight <= 0.0 or u_stop <= u_start:
-                continue
+        if unit_stats is None:
+            iter_units = [
+                (
+                    u_start,
+                    u_stop,
+                    weight,
+                    frac,
+                    (rs := np.sum(ref_descriptors[:, u_start:u_stop], axis=1)),
+                    rs <= _DISTANCE_SUM_EPS,
+                )
+                for u_start, u_stop, weight, frac in unit_meta
+                if weight > 0.0 and u_stop > u_start
+            ]
+        else:
+            iter_units = unit_stats
+
+        for u_start, u_stop, weight, frac, ref_sums, ref_zero in iter_units:
             cand_slice = candidate_desc[u_start:u_stop]
-            ref_slice = ref_descriptors[:, u_start:u_stop]
             diff_slice = differences[:, u_start:u_stop]
 
-            cand_sum = float(np.sum(cand_slice))
-            ref_sums = np.sum(ref_slice, axis=1)
-            both_zero = (cand_sum <= _DISTANCE_SUM_EPS) & (
-                ref_sums <= _DISTANCE_SUM_EPS
-            )
-            if np.all(both_zero):
+            cand_zero = float(np.sum(cand_slice)) <= _DISTANCE_SUM_EPS
+            both_zero = ref_zero if cand_zero else np.zeros(n_refs, dtype=bool)
+            if cand_zero and bool(np.all(ref_zero)):
                 continue
 
-            one_zero = (~both_zero) & (
-                (cand_sum <= _DISTANCE_SUM_EPS) | (ref_sums <= _DISTANCE_SUM_EPS)
-            )
+            one_zero = (~ref_zero) if cand_zero else ref_zero
             valid = ~(both_zero | one_zero)
             unit_norm = np.zeros(n_refs, dtype=float)
             unit_norm[one_zero] = 1.0
@@ -417,11 +475,14 @@ class DiversityScorer:
             )
             self._ragged = True
             self._ref_matrix = None
+            self._ref_count = 0
             self._ref_layout = None
             self._pending_rows.clear()
+            self._invalidate_ref_stats()
             return
 
         self._pending_rows.append(new_desc)
+        self._invalidate_ref_stats()
 
     def __len__(self) -> int:
         """Return number of reference structures.

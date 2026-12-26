@@ -472,10 +472,10 @@ def create_mutation_operators(
     policy = get_system_policy(system_type)
     partition_composition = list(composition)
     if policy.slab_is_search_target and policy.has_adsorbate and adsorbate_definition:
-        ads = adsorbate_definition.adsorbate_symbols
-        core = adsorbate_definition.core_symbols
-        if isinstance(ads, list) and isinstance(core, list):
-            partition_composition = [str(s) for s in core] + [str(s) for s in ads]
+        partition_composition = [
+            *(str(s) for s in adsorbate_definition.core_symbols),
+            *(str(s) for s in adsorbate_definition.adsorbate_symbols),
+        ]
     part = core_adsorbate_partition_details(
         system_type,
         partition_composition,
@@ -527,6 +527,9 @@ def create_mutation_operators(
             SymmetricCoreMutation(**sym_kw, rng=get_child_rng_or_none(rng)),
             SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng)),
         ]
+        if allow_cluster_fragmentation:
+            for op in exact_ops:
+                op.allow_disconnected_mobile = True
         return exact_ops, {"rattle": 0, "symmetry_fragment": 1}
 
     eff_rattle_strength: float | str = (
@@ -809,6 +812,8 @@ def create_mutation_operators(
 
     for op in operators:
         op.connectivity_factor = resolved_cf
+        if allow_cluster_fragmentation:
+            op.allow_disconnected_mobile = True
 
     stamp_operator_symmetry(
         operators,

@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 from ase.data import chemical_symbols
+from scipy.sparse.csgraph import connected_components as _connected_components
 
 from scgo.ase_ga_patches._slab_clash import SlabClashChecker, build_mobile_units
 from scgo.exceptions import SCGOValidationError
@@ -15,10 +16,7 @@ from scgo.initialization.atomic_radii import (
     get_covalent_radius,
     get_covalent_radius_by_z,
 )
-from scgo.initialization.geometry_helpers import (
-    find_connected_components,
-    is_cluster_connected,
-)
+from scgo.initialization.geometry_helpers import is_cluster_connected
 from scgo.initialization.initialization_config import (
     BOND_REPAIR_INSET,
     CONNECTIVITY_FACTOR,
@@ -42,6 +40,7 @@ from scgo.utils.geometry_math import (
     append_unique_unit_vector as _append_unique_unit_vector,
     find_mic_fast,
     mic_displacement,
+    pairwise_distances as _geom_pairwise_distances,
     random_unit_vector as _random_unit_vector,
 )
 
@@ -262,11 +261,8 @@ def _filter_unique_tags(
 ) -> np.ndarray | None:
     """Return tags to mutate, or ``None`` when none remain."""
     if target_tags is not None:
-        target_tags_set = set(target_tags)
-        unique_tags = np.array([t for t in unique_tags if t in target_tags_set])
-    if len(unique_tags) == 0:
-        return None
-    return unique_tags
+        unique_tags = unique_tags[np.isin(unique_tags, list(target_tags))]
+    return unique_tags if len(unique_tags) else None
 
 
 def _select_target_group_tags(
@@ -296,14 +292,8 @@ def _select_target_group_tags(
     group_tags = np.arange(n, dtype=int)
     if target_tags is None:
         return group_tags, group_tags
-    target_set = set(target_tags)
-    selected = np.array(
-        [idx for idx in range(n) if int(orig_arr[idx]) in target_set],
-        dtype=int,
-    )
-    if len(selected) == 0:
-        return group_tags, None
-    return group_tags, selected
+    selected = np.flatnonzero(np.isin(orig_arr, list(target_tags)))
+    return group_tags, (selected if len(selected) else None)
 
 
 def _pca_sorted_eigenvectors(
@@ -687,48 +677,104 @@ def preserves_mobile_connectivity(
     )
 
 
-def _component_groups(
-    mobile: Atoms,
-    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-    use_mic: bool,
-) -> list[np.ndarray]:
-    components = find_connected_components(mobile, connectivity_factor, use_mic)
-    return sorted(
-        (np.asarray(idxs, dtype=int) for idxs in components.values() if idxs),
-        key=len,
-        reverse=True,
-    )
-
-
-def _closest_pair_gap(
+def _reconnect_positions(
     positions: np.ndarray,
-    group_a: np.ndarray,
-    group_b: np.ndarray,
-    atoms: Atoms,
-    use_mic: bool,
-) -> tuple[float, int, int]:
-    """Shortest gap between two index groups, and the atom indices of that pair."""
-    index_a, index_b, dist = _closest_atom_pair_with_dist(
-        positions[group_a],
-        positions[group_b],
-        cell=atoms.cell,
-        pbc=atoms.pbc,
-        use_mic=bool(use_mic),
+    bond_thresh: np.ndarray,
+    *,
+    cell: Any = None,
+    pbc: Any = None,
+    use_mic: bool = False,
+    movable_mask: np.ndarray | None = None,
+    tags: np.ndarray | None = None,
+    use_tags: bool = False,
+) -> np.ndarray:
+    """Iteratively pull disconnected fragments onto the largest component on raw arrays.
+
+    When ``use_tags=True``, intra-tag edges are preserved so rigid moieties are
+    never split during reconnection.
+    """
+    pos = np.array(positions, dtype=float, copy=True)
+    n = len(pos)
+    if n < 2:
+        return pos
+
+    mask = None if movable_mask is None else np.asarray(movable_mask, dtype=bool)
+    same_tag = (
+        (np.asarray(tags, dtype=int)[:, None] == np.asarray(tags, dtype=int)[None, :])
+        if (use_tags and tags is not None)
+        else None
     )
-    return dist, int(group_a[index_a]), int(group_b[index_b])
+    eff_mic = (
+        bool(use_mic) and cell is not None and pbc is not None and bool(np.any(pbc))
+    )
+    max_step: float | None = None
+    if eff_mic:
+        lengths = np.linalg.norm(np.asarray(cell, dtype=float), axis=1)
+        periodic = lengths[np.asarray(pbc, dtype=bool)]
+        periodic = periodic[periodic > 1e-8]
+        if len(periodic) > 0:
+            max_step = 0.45 * float(np.min(periodic))
 
+    prev_state: tuple[int, float] | None = None
+    for _ in range(max(n, 1)):
+        d_mat = _geom_pairwise_distances(pos, cell=cell, pbc=pbc, use_mic=eff_mic)
+        adj = d_mat <= bond_thresh
+        if same_tag is not None:
+            adj = adj | same_tag
+        n_comp, labels = _connected_components(adj, directed=False)
+        if int(n_comp) <= 1:
+            break
 
-def _clamp_repair_step(atoms: Atoms, step: float, use_mic: bool) -> float:
-    """Keep one repair step from crossing the periodic cell."""
-    step = float(step)
-    if step <= 0.0 or not use_mic or not np.any(atoms.pbc):
-        return max(0.0, step)
-    lengths = np.asarray(atoms.cell.lengths(), dtype=float)
-    periodic = lengths[np.asarray(atoms.pbc, dtype=bool)]
-    periodic = periodic[periodic > 1e-8]
-    if len(periodic) == 0:
-        return step
-    return min(step, 0.45 * float(np.min(periodic)))
+        groups = sorted(
+            (np.flatnonzero(labels == c) for c in range(int(n_comp))),
+            key=len,
+            reverse=True,
+        )
+        largest = groups[0]
+        largest_movable = True if mask is None else bool(np.all(mask[largest]))
+        best: tuple[float, int, int, np.ndarray, float] | None = None
+        for smaller in groups[1:]:
+            smaller_movable = True if mask is None else bool(np.all(mask[smaller]))
+            if smaller_movable:
+                moving, sign = smaller, 1.0
+            elif largest_movable:
+                moving, sign = largest, -1.0
+            else:
+                continue
+            sub_d = d_mat[np.ix_(smaller, largest)]
+            si, li = divmod(int(np.argmin(sub_d)), len(largest))
+            gap = float(sub_d[si, li])
+            if best is None or gap < best[0]:
+                best = (gap, int(smaller[si]), int(largest[li]), moving, sign)
+        if best is None:
+            break
+
+        gap, small_idx, large_idx, moving, sign = best
+        cur_state = (int(n_comp), gap)
+        if gap <= 1e-8 or (
+            prev_state is not None
+            and cur_state[0] >= prev_state[0]
+            and cur_state[1] >= prev_state[1] - 1e-7
+        ):
+            break
+        prev_state = cur_state
+
+        needed = max(
+            0.0, gap - BOND_REPAIR_INSET * float(bond_thresh[small_idx, large_idx])
+        )
+        if max_step is not None:
+            needed = min(needed, max_step)
+        if needed <= 1e-8:
+            break
+        direction = mic_displacement(
+            pos[small_idx], pos[large_idx], cell, pbc, use_mic=eff_mic
+        )
+        norm = float(np.linalg.norm(direction))
+        if norm <= 1e-8:
+            break
+        pos[moving] += sign * (needed / norm) * direction
+
+    return pos
 
 
 def _reconnect_mobile_components(
@@ -738,62 +784,29 @@ def _reconnect_mobile_components(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     movable_mask: np.ndarray | None = None,
+    use_tags: bool = False,
+    split_tag_zero: bool = True,
 ) -> Atoms:
-    """Pull the nearest fragment onto the largest component in one step."""
+    """Pull disconnected fragments onto the largest component."""
     work = mobile.copy()
     work.set_constraint()
-    groups = _component_groups(work, connectivity_factor, use_mic)
-    if len(groups) < 2:
+    if len(work) < 2:
         return work
-    positions = work.get_positions()
-    symbols = work.get_chemical_symbols()
-    spec = normalize_connectivity_factor(connectivity_factor)
-    mask = None if movable_mask is None else np.asarray(movable_mask, dtype=bool)
-    largest = groups[0]
-    largest_movable = True if mask is None else bool(np.all(mask[largest]))
-    best: tuple[float, int, int, np.ndarray, float] | None = None
-    for smaller in groups[1:]:
-        smaller_movable = True if mask is None else bool(np.all(mask[smaller]))
-        if smaller_movable:
-            moving = smaller
-            sign = 1.0
-        elif largest_movable:
-            moving = largest
-            sign = -1.0
-        else:
-            continue
-        gap, small_idx, large_idx = _closest_pair_gap(
-            positions, smaller, largest, work, use_mic
-        )
-        if best is None or gap < best[0]:
-            best = (gap, small_idx, large_idx, moving, sign)
-    if best is None:
-        return work
-    gap, small_idx, large_idx, moving, sign = best
-    if gap <= 1e-8:
-        return work
-    threshold = pair_bond_threshold(
-        get_covalent_radius(symbols[small_idx]),
-        get_covalent_radius(symbols[large_idx]),
-        symbols[small_idx],
-        symbols[large_idx],
-        spec,
+    b_thresh = bond_threshold_for_zs(work.get_atomic_numbers(), connectivity_factor)
+    raw_tags = work.get_tags()
+    tags = (
+        _expand_atomic_tag_zero(raw_tags) if (use_tags and split_tag_zero) else raw_tags
     )
-    needed = _clamp_repair_step(work, gap - BOND_REPAIR_INSET * threshold, use_mic)
-    if needed <= 1e-8:
-        return work
-    direction = mic_displacement(
-        positions[small_idx],
-        positions[large_idx],
-        work.cell,
-        work.pbc,
-        use_mic=bool(use_mic),
+    updated = _reconnect_positions(
+        work.get_positions(),
+        b_thresh,
+        cell=work.cell,
+        pbc=work.pbc,
+        use_mic=use_mic,
+        movable_mask=movable_mask,
+        tags=tags,
+        use_tags=use_tags,
     )
-    norm = float(np.linalg.norm(direction))
-    if norm <= 1e-8:
-        return work
-    updated = positions.copy()
-    updated[moving] += sign * (needed / norm) * direction
     work.set_positions(updated, apply_constraint=False)
     return work
 

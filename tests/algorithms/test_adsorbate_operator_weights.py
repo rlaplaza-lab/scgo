@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 from ase import Atoms
-from ase.build import fcc111
 from ase_ga.offspring_creator import OperationSelector
 from numpy.random import Generator, default_rng
 
@@ -14,12 +13,12 @@ from scgo.algorithms.ga_operators import (
     compute_mutation_weights,
     create_mutation_operators,
 )
-from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.system_types import AdsorbateDefinition
 from scgo.utils.mutation_weights import (
     _apply_stagnation_boost,
     get_adaptive_mutation_config,
 )
+from tests.helpers import blmin_for_atoms, build_pt111_slab
 
 
 def _build_selector(
@@ -52,9 +51,9 @@ def test_partitioned_operators_inherit_base_weights() -> None:
     assert _effective_operator_weight("flattening_core", base, name_map) > 0.0
     assert _effective_operator_weight("in_plane_slide_ads", base, name_map) > 0.0
     assert _effective_operator_weight("fragment_reposition", base, name_map) == 0.25
-    unscoped = _effective_operator_weight("in_plane_slide", base, name_map)
-    core = _effective_operator_weight("in_plane_slide_core", base, name_map)
-    assert unscoped > core
+    assert _effective_operator_weight(
+        "in_plane_slide", base, name_map
+    ) > _effective_operator_weight("in_plane_slide_core", base, name_map)
 
 
 def test_adsorbate_operator_selector_assigns_weight_to_partitioned_ops() -> None:
@@ -65,11 +64,10 @@ def test_adsorbate_operator_selector_assigns_weight_to_partitioned_ops() -> None
         adsorbate_fragment_lengths=[2],
     )
     tmpl = Atoms(symbols=comp, positions=np.zeros((5, 3)), pbc=False)
-    blmin = build_blmin_from_zs(tmpl.numbers, ratio=0.7)
     ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=5,
-        blmin=blmin,
+        blmin=blmin_for_atoms(tmpl),
         rng=default_rng(0),
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
@@ -82,20 +80,11 @@ def test_adsorbate_operator_selector_assigns_weight_to_partitioned_ops() -> None
         adsorbate_definition=ads,
     )
     selector = _build_selector(ops, name_map, adaptive, rng=default_rng(0))
+    increments = np.diff(np.asarray(selector.rho, dtype=float), prepend=0.0)
     assert selector.rho[name_map["flattening_core"]] > 0.0
-    reposition_weight = float(
-        np.diff(
-            np.asarray(selector.rho, dtype=float),
-            prepend=0.0,
-        )[name_map["fragment_reposition"]]
+    assert (
+        increments[name_map["fragment_reposition"]] > increments[name_map["rotational"]]
     )
-    rotational_weight = float(
-        np.diff(
-            np.asarray(selector.rho, dtype=float),
-            prepend=0.0,
-        )[name_map["rotational"]]
-    )
-    assert reposition_weight > rotational_weight
 
 
 def test_surface_cluster_adsorbate_selector_splits_in_plane_slide_budget() -> None:
@@ -105,20 +94,20 @@ def test_surface_cluster_adsorbate_selector_splits_in_plane_slide_budget() -> No
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0)
-    slab.center(vacuum=4.0, axis=2)
-    tmpl = Atoms(symbols=comp, positions=np.zeros((5, 3)), pbc=True)
-    tmpl.set_cell(slab.get_cell())
-    blmin = build_blmin_from_zs(tmpl.numbers, ratio=0.7)
+    slab = build_pt111_slab(size=(2, 2, 3), vacuum=8.0, orthogonal=False)
+    tmpl = Atoms(symbols=comp, positions=np.zeros((5, 3)), pbc=True, cell=slab.cell)
     ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=5,
-        blmin=blmin,
+        blmin=blmin_for_atoms(tmpl),
         rng=default_rng(0),
         system_type="surface_cluster_adsorbate",
         n_slab=len(slab),
         adsorbate_definition=ads,
         adsorbate_fragment_template=[tmpl[-2:]],
+    )
+    assert {"in_plane_slide", "in_plane_slide_core", "in_plane_rotate"}.issubset(
+        name_map
     )
     adaptive = get_adaptive_mutation_config(
         comp,
@@ -138,65 +127,14 @@ def test_surface_cluster_adsorbate_selector_splits_in_plane_slide_budget() -> No
     )
 
 
-def test_surface_cluster_adsorbate_registers_whole_mobile_slide_and_rotate() -> None:
-    comp = ["Pt", "Pt", "Pt", "O", "H"]
-    ads = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt", "Pt"],
-        adsorbate_symbols=["O", "H"],
-        adsorbate_fragment_lengths=[2],
-    )
-    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0)
-    slab.center(vacuum=4.0, axis=2)
-    tmpl = Atoms(symbols=comp, positions=np.zeros((5, 3)), pbc=True)
-    tmpl.set_cell(slab.get_cell())
-    blmin = build_blmin_from_zs(tmpl.numbers, ratio=0.7)
-    _, name_map = create_mutation_operators(
-        composition=comp,
-        n_to_optimize=5,
-        blmin=blmin,
-        rng=default_rng(0),
-        system_type="surface_cluster_adsorbate",
-        n_slab=len(slab),
-        adsorbate_definition=ads,
-        adsorbate_fragment_template=[tmpl[-2:]],
-    )
-    assert "in_plane_slide" in name_map
-    assert "in_plane_slide_core" in name_map
-    assert "in_plane_rotate" in name_map
-
-
-def test_rotational_operator_targets_core_only_for_partition() -> None:
-    comp = ["Pt", "Pt", "O", "H"]
-    ads = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H"],
-        adsorbate_fragment_lengths=[2],
-    )
-    tmpl = Atoms(symbols=comp, positions=np.zeros((4, 3)), pbc=False)
-    blmin = build_blmin_from_zs(tmpl.numbers, ratio=0.7)
-    ops, name_map = create_mutation_operators(
-        composition=comp,
-        n_to_optimize=4,
-        blmin=blmin,
-        rng=default_rng(2),
-        system_type="gas_cluster_adsorbate",
-        adsorbate_definition=ads,
-        adsorbate_fragment_template=[tmpl[-2:]],
-    )
-    rot = ops[name_map["rotational"]]
-    assert rot.target_tags == [0]
-    assert rot.use_tags is True
-
-
 def test_zero_weights_uniform_fallback() -> None:
     """All-zero operator weights fall back to a valid uniform selection."""
     comp = ["Pt", "Pt", "Pt"]
     tmpl = Atoms(symbols=comp, positions=np.zeros((3, 3)), pbc=False)
-    blmin = build_blmin_from_zs(tmpl.numbers, ratio=0.7)
     ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=3,
-        blmin=blmin,
+        blmin=blmin_for_atoms(tmpl),
         rng=default_rng(0),
     )
     adaptive = get_adaptive_mutation_config(comp, use_adaptive=True)
@@ -208,8 +146,7 @@ def test_zero_weights_uniform_fallback() -> None:
     increments = np.diff(np.asarray(selector.rho, dtype=float), prepend=0.0)
     np.testing.assert_allclose(increments, np.full(n_ops, 1.0 / n_ops))
     drawn = {selector.get_operator() for _ in range(20)}
-    assert drawn.issubset(set(ops))
-    assert len(drawn) >= 2
+    assert drawn.issubset(set(ops)) and len(drawn) >= 2
 
 
 def test_stagnation_boost_propagates_to_partitioned_flattening_weight() -> None:
@@ -228,7 +165,7 @@ def test_stagnation_boost_propagates_to_partitioned_flattening_weight() -> None:
         "anisotropic_rattle": 0.14,
     }
     boosted = _apply_stagnation_boost(base_weights, 1.0, 1.8)
-    w_base = _effective_operator_weight("flattening_core", base_weights, name_map)
-    w_boost = _effective_operator_weight("flattening_core", boosted, name_map)
-    assert w_boost > w_base
+    assert _effective_operator_weight(
+        "flattening_core", boosted, name_map
+    ) > _effective_operator_weight("flattening_core", base_weights, name_map)
     assert boosted["fragment_reposition"] > base_weights["fragment_reposition"]

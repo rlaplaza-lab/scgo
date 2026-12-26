@@ -23,35 +23,7 @@ __all__ = ["PermutationMutation"]
 
 class PermutationMutation(MutationOperator):
     descriptor = "PermutationMutation"
-    """Mutation that permutes a percentage of the atom types in the cluster.
-
-    Parameters
-    ----------
-    n_top: Number of atoms optimized by the GA.
-
-    probability: Fraction of the groups to be permuted; the number of
-        pair swaps performed is ceil(n_groups * probability / 2).
-
-    test_dist_to_slab: whether to also make sure that the distances
-        between the atoms and the slab satisfy the blmin.
-
-    use_tags: if True, the atomic tags will be used to preserve
-        molecular identity. Permutations will then happen
-        at the molecular level, i.e. swapping the center-of-
-        positions of two moieties while preserving their
-        internal geometries.
-
-    blmin: Dictionary defining the minimum distance between atoms
-        after the permutation. If equal to None (the default),
-        no such check is performed.
-
-    rng: Random number generator
-        Must be an instance of ``np.random.Generator`` or ``None``.
-
-    verbose: bool
-        If True, forward verbose diagnostics to ASE (operator verbosity).
-
-    """
+    """Swap positions of chemically distinct atoms or rigid tag moieties."""
 
     def __init__(
         self,
@@ -89,6 +61,7 @@ class PermutationMutation(MutationOperator):
         than triggering a full redraw of the swap set. The mutation fails
         only when no pair can be applied without a clash.
         """
+        self.last_attempt_count = 0
         prepared = _prepare_swap_groups(self, atoms, unwrap_pbc=False)
         if prepared is None:
             return None
@@ -126,6 +99,7 @@ class PermutationMutation(MutationOperator):
         for pi_idx in self.rng.permutation(len(valid_pairs)):
             if applied >= n_swaps:
                 break
+            self.last_attempt_count += 1
             i, j = valid_pairs[int(pi_idx)]
             pos_before = pos.copy()
             ind1, ind2, _shift1, _shift2 = swap_tag_group_centroids(

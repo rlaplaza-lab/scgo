@@ -301,5 +301,28 @@ def test_diversity_scorer_isolates_caller_atoms_and_ignores_non_finite(
     # Inject a NaN reference descriptor row and verify score() ignores it.
     assert scorer._ref_matrix is not None
     scorer._ref_matrix[1, :] = float("nan")
+    scorer._invalidate_ref_stats()
     score_with_nan = scorer.score(cand)
     assert np.isfinite(score_with_nan) and score_with_nan > 0.0
+
+
+def test_diversity_scorer_ragged_switch_resets_ref_count_and_caches_stats() -> None:
+    comp = PureInteratomicDistanceComparator()
+    ref1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    ref2 = Atoms("Pt2", positions=[[0, 0, 0], [3.0, 0, 0]])
+    cand = Atoms("Pt2", positions=[[0, 0, 0], [2.8, 0, 0]])
+
+    scorer = DiversityScorer([ref1], comp)
+    s1 = scorer.score(cand)
+    assert scorer._ref_unit_stats is not None
+    scorer.add_reference(ref2)
+    s2 = scorer.score(cand)
+    assert s2 != pytest.approx(s1)
+
+    # Switching to ragged layout resets _ref_count to 0 and keeps pairwise scoring working.
+    scorer.add_reference(
+        Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.2, 2.0, 0]])
+    )
+    assert scorer._ragged is True
+    assert scorer._ref_count == 0
+    assert scorer.score(cand) == pytest.approx(s2)

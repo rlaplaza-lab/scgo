@@ -203,21 +203,30 @@ def prescreen_band_energies_batch(
     eval_fn = evaluate_bands_fn or evaluate_bands_single_point
     band_energy_lists: list[list[float] | None] = [None] * len(bands)
     if bands and prescreen_energy:
-        need_eval: list[int] = []
+        uncached_bands: list[list[Atoms]] = []
+        uncached_map: list[tuple[int, list[int]]] = []
         for idx, imgs in enumerate(bands):
-            if all(_image_has_cached_forces(img) for img in imgs):
-                band_energy_lists[idx] = [
-                    float(_image_potential_energy(img)) for img in imgs
-                ]
-            else:
-                need_eval.append(idx)
-        if need_eval:
-            evaluated = eval_fn(
-                [bands[k] for k in need_eval],
-                ensure_relaxer(),
-            )
-            for local_i, idx in enumerate(need_eval):
-                band_energy_lists[idx] = evaluated[local_i]
+            energies: list[float] = [0.0] * len(imgs)
+            missing_pos: list[int] = []
+            for k, img in enumerate(imgs):
+                if _image_has_cached_forces(img):
+                    energies[k] = float(_image_potential_energy(img))
+                else:
+                    missing_pos.append(k)
+            band_energy_lists[idx] = energies
+            if missing_pos:
+                uncached_bands.append([imgs[k] for k in missing_pos])
+                uncached_map.append((idx, missing_pos))
+        if uncached_bands:
+            evaluated = eval_fn(uncached_bands, ensure_relaxer())
+            for (idx, missing_pos), eval_vals in zip(
+                uncached_map, evaluated, strict=True
+            ):
+                target = band_energy_lists[idx]
+                if target is None:
+                    continue
+                for k, val in zip(missing_pos, eval_vals, strict=True):
+                    target[k] = float(val)
 
     product_sp_by_idx: dict[int, float] = {}
     sym_need_product: list[int] = []
@@ -253,24 +262,20 @@ def prescreen_single_band_energy(
     images: list[Atoms],
     result: dict[str, Any],
     *,
+    neb_cfg: NebRunConfig,
     use_torchsim: bool,
     relaxer: Any | None,
     reference_reactant_energy: float | None,
     reference_product_energy: float | None,
-    max_endpoint_mismatch: float | str | None,
-    min_saddle_prominence: float | None,
-    max_spurious_barrier: float | None,
     energy_already_verified: bool,
-    climb: bool,
     steps_budget: int,
-    n_adsorbate_mobile: int | None,
 ) -> tuple[list[float] | None, bool]:
     """Run initial energy prescreening and return ``(band_energies, use_two_stage)``."""
     used_sym_copy = bool(images[-1].info.get("scgo_symmetry_copy"))
     prescreen_energy = should_prescreen_neb_energy_profile(
-        max_endpoint_mismatch,
-        min_saddle_prominence,
-        max_spurious_barrier,
+        neb_cfg.max_endpoint_mismatch,
+        neb_cfg.min_saddle_prominence,
+        neb_cfg.neb_max_spurious_barrier,
     )
     band_energies: list[float] | None = None
     prod_e_check: float | None = None
@@ -321,16 +326,16 @@ def prescreen_single_band_energy(
         reference_reactant_energy=reference_reactant_energy,
         reference_product_energy=reference_product_energy,
         used_symmetry_copy=used_sym_copy,
-        min_saddle_prominence=min_saddle_prominence,
-        max_spurious_barrier=max_spurious_barrier,
+        min_saddle_prominence=neb_cfg.min_saddle_prominence,
+        max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
         energy_already_verified=energy_already_verified,
     )
 
     use_two_stage = neb_uses_two_stage_climb(
-        climb,
+        neb_cfg.neb_climb,
         steps_budget,
         initial_energies=band_energies,
-        min_interior_barrier=neb_two_stage_barrier_floor(n_adsorbate_mobile),
+        min_interior_barrier=neb_two_stage_barrier_floor(neb_cfg.n_adsorbate_mobile),
     )
     return band_energies, use_two_stage
 
@@ -375,14 +380,12 @@ def finalize_neb_band_result(
                 if unusable_reason == "non-finite forces"
                 else f"{label} band unusable ({unusable_reason or 'failed'})"
             )
-        if band_runtime_failure:
-            err_exc = RuntimeError(
-                str(result["error"] or f"{label} band unusable ({unusable_reason})")
+        if band_runtime_failure and error_tracker is not None:
+            error_tracker.record(
+                RuntimeError(
+                    str(result["error"] or f"{label} band unusable ({unusable_reason})")
+                )
             )
-            if error_tracker is not None:
-                error_tracker.record(err_exc)
-            else:
-                result["_unexpected_error"] = err_exc
         active_log.warning(
             "Skipping %s finalization for pair %s (%s): %s",
             label,

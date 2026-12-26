@@ -21,6 +21,7 @@ ROTATION_AXIS_TOLERANCE: float = 1e-10
 _ZERO_VEC_TOL: float = 1e-12
 _CELL_DET_TOL: float = 1e-10
 _ORTHO_REL_TOL: float = 1e-10
+_WRAP_EPS: float = 1e-7
 _PRIM_PY_MAX_N: int = 40
 
 DEGENERATE_AXIS: np.ndarray = np.array([0.0, 0.0, 1.0])
@@ -858,7 +859,7 @@ def wrap_periodic_positions(
     def _wrap_block(pts: np.ndarray) -> np.ndarray:
         if cell_inv is None:
             return np.asarray(wrap_positions(pts, c_arr, pbc=pbc_mask), dtype=float)
-        shifts = np.floor(pts @ cell_inv + 1e-7)
+        shifts = np.floor(pts @ cell_inv + _WRAP_EPS)
         shifts[:, ~pbc_mask] = 0.0
         return pts - shifts @ c_arr
 

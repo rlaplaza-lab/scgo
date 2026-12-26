@@ -76,14 +76,7 @@ def finite_float_or_none(value: Any) -> float | None:
 
 
 def _assign_penalty_energy(atoms: Atoms) -> float:
-    """Assign penalty energy to atoms object when relaxation fails.
-
-    Args:
-        atoms: The ASE Atoms object to assign penalty energy to.
-
-    Returns:
-        The penalty energy value (PENALTY_ENERGY).
-    """
+    """Tag ``atoms`` with ``PENALTY_ENERGY`` and attach a zero-force SinglePointCalculator."""
     set_tags(
         atoms,
         potential_energy=PENALTY_ENERGY,
@@ -159,6 +152,8 @@ def canonicalize_storage_frame(
     atoms so adsorbates straddling cell boundaries stay intact. When
     ``n_slab == 0``, falls back to the gas-like path (wrap + optional centering).
     """
+    if len(atoms) == 0:
+        return
     if pbc_aware and n_slab > 0:
         n = len(atoms)
         if n_slab < n:
@@ -229,26 +224,7 @@ def perform_local_relaxation(
     preserve_frame: bool = False,
     assign_penalty_on_non_finite: bool = True,
 ) -> float:
-    """Performs a local structure relaxation on an ASE Atoms object.
-
-    Args:
-        atoms: The ASE Atoms object to be relaxed.
-        calculator: The ASE calculator for energy and force evaluations.
-        optimizer: The ASE optimizer class (e.g., `FIRE`, `LBFGS`).
-        fmax: The maximum force convergence criterion (in eV/Å).
-        steps: The maximum number of optimization steps to perform.
-        logfile: Optional path to a file for logging optimizer output.
-        trajectory: Optional path to a file for saving the optimization trajectory.
-        center_after_relax: If True (default), call
-            :func:`.canonicalize_relaxed_for_storage` after relaxation (gas frame).
-            Use False with ``surface_mode=True`` for slab+adsorbate systems.
-        surface_mode: When True and ``center_after_relax`` is False, apply the
-            slab-aware storage canonicalize (no bare PBC wrap / COM recenter).
-        n_slab: Slab atom count for surface-mode canonicalize.
-
-    Returns:
-        The potential energy of the relaxed structure. Returns penalty energy if relaxation fails.
-    """
+    """Perform local relaxation on ``atoms`` and return its energy (or penalty on failure)."""
     atoms.calc = calculator
     dyn: Optimizer | None = (
         optimizer(atoms, trajectory=trajectory, logfile=logfile)
@@ -335,14 +311,7 @@ def perform_local_relaxation(
 
 
 def ensure_float64_forces(atoms: Atoms) -> np.ndarray:
-    """Ensure forces in atoms object are float64 for database compatibility.
-
-    Args:
-        atoms: ASE Atoms object, modified in-place.
-
-    Returns:
-        The float64 forces array.
-    """
+    """Ensure ``atoms`` forces are float64 (in-place) for database compatibility."""
     forces: np.ndarray | None = None
     if atoms.calc is not None:
         try:
@@ -455,18 +424,7 @@ def prepare_atoms_for_xyz_export(atoms: Atoms, *, copy: bool = True) -> Atoms:
 
 
 def extract_energy_from_atoms(atoms: Atoms) -> float | None:
-    """Extract energy from atoms object, handling various formats.
-
-    Attempts to extract energy from atoms object in order of preference:
-    1. structure tag ``raw_score`` (ASE GA database format, returns -raw_score)
-    2. get_potential_energy() method (if calculator is attached)
-
-    Args:
-        atoms: The Atoms object to extract energy from.
-
-    Returns:
-        Energy value in eV, or None if energy cannot be extracted.
-    """
+    """Extract energy in eV from ``raw_score`` tag or calculator, else ``None``."""
     raw = get_tag(atoms, "raw_score")
     if raw is not None:
         return -float(raw)
@@ -503,16 +461,7 @@ def validate_pair_id(pair_id: str) -> tuple[int, int]:
 def extract_minima_from_database(
     candidates: list[Atoms],
 ) -> list[tuple[float, Atoms]]:
-    """Extract energy and atoms from database candidates.
-
-    Args:
-        candidates: List of candidate objects from ASE database (each candidate
-            is an Atoms object with info['key_value_pairs']['raw_score']).
-
-    Returns:
-        A list of (energy, Atoms) tuples sorted by energy (lowest first).
-        Returns an empty list if no valid candidates are found.
-    """
+    """Extract ``(energy, Atoms)`` tuples from DB candidates sorted ascending by energy."""
     if not candidates:
         return []
 
@@ -525,15 +474,7 @@ def extract_minima_from_database(
 
 
 def get_cluster_formula(composition: list[str]) -> str:
-    """Generate a chemical formula string from a list of atomic symbols.
-
-    Args:
-        composition: A list of atomic symbols, e.g., ["Au", "Pt", "Au"].
-
-    Returns:
-        A string representing the chemical formula, sorted alphabetically
-        by element, e.g., 'Au2Pt'.
-    """
+    """Return alphabetical chemical formula for ``composition`` (e.g. ``'Au2Pt'``)."""
     counts: Counter[str] = get_composition_counts(composition)
     return "".join(
         f"{elem}{count if count > 1 else ''}" for elem, count in sorted(counts.items())
@@ -613,10 +554,6 @@ def get_system_path_key(
         name = str(surface_name).strip()
         if name:
             validate_safe_path_segment(name, "surface_name")
-            if ".." in name:
-                raise SCGOValidationError(
-                    f"Invalid surface_name {surface_name!r}: must not contain '..'."
-                )
             parts.append(name)
     return "_".join(parts)
 
@@ -1033,34 +970,15 @@ def _check_duplicate_in_energy_bins(
     comparer: Any,
     energy_tolerance: float,
 ) -> bool:
-    """Check if atoms structure is a duplicate in the specified energy bins.
-
-    Args:
-        atoms: Structure to check for duplicates.
-        energy: Energy of the structure.
-        bins_to_check: Set of bin indices to check (typically current bin ± 1).
-        energy_bins: Dictionary mapping bin indices to lists of (energy, Atoms) tuples.
-        comparer: Structure comparator object.
-        energy_tolerance: Maximum energy difference for potential duplicates.
-
-    Returns:
-        True if a duplicate is found, False otherwise.
-    """
+    """Return True if ``atoms`` matches an existing entry in ``bins_to_check``."""
     for check_bin in bins_to_check:
-        if check_bin not in energy_bins:
-            continue
-
-        for unique_energy, unique_atoms_object in energy_bins[check_bin]:
-            if len(atoms) != len(unique_atoms_object):
-                continue
-
-            energy_diff: float = abs(energy - unique_energy)
-            if energy_diff > energy_tolerance:
-                continue
-
-            if comparer.looks_like(atoms, unique_atoms_object):
+        for unique_energy, unique_atoms_object in energy_bins.get(check_bin, ()):
+            if (
+                len(atoms) == len(unique_atoms_object)
+                and abs(energy - unique_energy) <= energy_tolerance
+                and comparer.looks_like(atoms, unique_atoms_object)
+            ):
                 return True
-
     return False
 
 
@@ -1073,67 +991,36 @@ def energy_bin_index(
     """Map *energy* to a bin index (floor, or round when ``round_nearest``)."""
     if bin_width <= 0:
         return 0
-    if round_nearest:
-        return round(energy / bin_width)
-    return math.floor(energy / bin_width)
-
-
-def _create_energy_bins(
-    energy_tolerance: float, first_minimum: tuple[float, Atoms]
-) -> tuple[Callable[[float], int], dict[int, list[tuple[float, Atoms]]]]:
-    """Set up energy binning for duplicate detection."""
-    bin_width: float = max(energy_tolerance * 1.5, 1e-9)
-
-    def get_bin_index(energy: float) -> int:
-        return energy_bin_index(energy, bin_width)
-
-    energy_bins: dict[int, list[tuple[float, Atoms]]] = {}
-    first_energy, first_atoms = first_minimum
-    first_bin: int = get_bin_index(first_energy)
-    energy_bins[first_bin] = [(first_energy, first_atoms)]
-
-    return get_bin_index, energy_bins
+    return (
+        round(energy / bin_width) if round_nearest else math.floor(energy / bin_width)
+    )
 
 
 def _find_unique_minima_with_binning(
     sorted_minima: list[tuple[float, Atoms]],
     comparer: Any,
     energy_tolerance: float,
-    get_bin_index: Callable[[float], int],
-    energy_bins: dict[int, list[tuple[float, Atoms]]],
 ) -> list[tuple[float, Atoms]]:
-    """Find unique minima using energy binning optimization.
-
-    Args:
-        sorted_minima: List of (energy, Atoms) tuples sorted by energy
-            (lowest first).
-        comparer: Structure comparator object.
-        energy_tolerance: Maximum energy difference for potential duplicates.
-        get_bin_index: Function to get bin index for an energy value.
-        energy_bins: Dictionary mapping bin indices to lists of (energy, Atoms) tuples.
-
-    Returns:
-        List of unique (energy, Atoms) tuples, preserving the input ``sorted_minima``
-        energy order (energy-ascending by construction, since minima are appended in
-        the order they appear in the already energy-sorted input).
-    """
-    unique_minima = []
+    """Deduplicate energy-sorted ``(energy, Atoms)`` pairs via adjacent-bin lookup."""
+    bin_width = max(energy_tolerance * 1.5, 1e-9)
     first_energy, first_atoms = sorted_minima[0]
-    unique_minima.append((first_energy, first_atoms))
+    energy_bins: dict[int, list[tuple[float, Atoms]]] = {
+        energy_bin_index(first_energy, bin_width): [(first_energy, first_atoms)]
+    }
+    unique_minima: list[tuple[float, Atoms]] = [(first_energy, first_atoms)]
 
     for energy, atoms in sorted_minima[1:]:
-        bin_idx: int = get_bin_index(energy)
-        # Check same bin and adjacent bins to catch structures near bin boundaries
-        bins_to_check: set[int] = {bin_idx - 1, bin_idx, bin_idx + 1}
-
+        bin_idx = energy_bin_index(energy, bin_width)
         if not _check_duplicate_in_energy_bins(
-            atoms, energy, bins_to_check, energy_bins, comparer, energy_tolerance
+            atoms,
+            energy,
+            {bin_idx - 1, bin_idx, bin_idx + 1},
+            energy_bins,
+            comparer,
+            energy_tolerance,
         ):
             unique_minima.append((energy, atoms))
-            if bin_idx not in energy_bins:
-                energy_bins[bin_idx] = []
-            energy_bins[bin_idx].append((energy, atoms))
-
+            energy_bins.setdefault(bin_idx, []).append((energy, atoms))
     return unique_minima
 
 
@@ -1257,19 +1144,9 @@ def filter_unique_minima(
             resolved_energy_tol = min(resolved_energy_tol, float(cmp_energy_tol))
     bin_comparer = struct_cmp if struct_cmp is not None else comparer
 
-    sorted_minima: list[tuple[float, Atoms]] = sorted(
-        valid_minima,
-        key=lambda item: item[0],
-    )
-
-    # Set up energy binning
-    get_bin_index, energy_bins = _create_energy_bins(
-        resolved_energy_tol, sorted_minima[0]
-    )
-
-    # Find unique minima using binning optimization
-    unique_minima: list[tuple[float, Atoms]] = _find_unique_minima_with_binning(
-        sorted_minima, bin_comparer, resolved_energy_tol, get_bin_index, energy_bins
+    sorted_minima = sorted(valid_minima, key=lambda item: item[0])
+    unique_minima = _find_unique_minima_with_binning(
+        sorted_minima, bin_comparer, resolved_energy_tol
     )
 
     for energy, atoms in unique_minima:
@@ -1298,23 +1175,7 @@ def deep_merge_dicts(
     *,
     copy_base: bool = True,
 ) -> dict[str, Any]:
-    """Deep merge override dict into base dict.
-
-    Recursively merges nested dictionaries, allowing override values
-    to override base values while preserving unmodified base structure.
-    Mutable container values (``dict``, ``list``, ``set``) from ``override``
-    are copied so later mutations of the merged result never mutate ``override``.
-
-    Args:
-        base: Base dictionary (from get_default_params).
-        override: Override dictionary (user-provided minimal params).
-        copy_base: If True (default), deep-copy ``base`` before merging so the
-            caller receives an independent dict. Pass False when ``base`` is
-            already a fresh copy (e.g. from :func:`~scgo.param_presets.get_default_params`).
-
-    Returns:
-        Merged dictionary with override values taking precedence.
-    """
+    """Recursively merge ``override`` into ``base``, copying mutable container overrides."""
     if not override:
         return deepcopy(base) if copy_base else base
 

@@ -10,7 +10,6 @@ import ase.db
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 from ase.calculators.emt import EMT
 from numpy.random import Generator
 
@@ -20,7 +19,11 @@ from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag
 from scgo.system_types import get_system_policy
 from scgo.utils.helpers import perform_local_relaxation
-from tests.helpers import _pt3_with_calc, assert_minima_structurally_valid
+from tests.helpers import (
+    _pt3_with_calc,
+    assert_minima_structurally_valid,
+    build_pt111_slab,
+)
 
 # Effectively always accept the trial in the Metropolis step.
 _ALWAYS_ACCEPT_TEMPERATURE = 1e6
@@ -318,8 +321,7 @@ def test_move_atoms_tag_groups_supports_force_strategies() -> None:
 
 
 def test_move_atoms_skips_com_recenter_on_surface(rng: Generator) -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=[True, True, False])
     z0 = float(slab.get_positions()[:, 2].max() + 1.5)
     atoms = slab.copy() + Atoms("Pt2", positions=[[0.5, 0.5, z0], [1.5, 0.6, z0]])
     movable = [len(slab), len(slab) + 1]
@@ -427,8 +429,7 @@ def test_move_atoms_adsorbate_scale_does_not_throttle_core() -> None:
     assert policy.constrain_adsorbate_moves
     assert scale < 1.0
 
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=[True, True, False])
     n_slab = len(slab)
     z0 = float(slab.get_positions()[:, 2].max() + 1.5)
     core = Atoms(
@@ -518,8 +519,7 @@ def test_bh_surface_relax_keeps_slab_frame() -> None:
             _ = (fmax, steps)
             return True
 
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=[True, True, False])
     n_slab = len(slab)
     z0 = float(slab.get_positions()[:, 2].max() + 1.5)
     atoms = slab.copy() + Atoms("Pt", positions=[[1.0, 1.0, z0]])
@@ -667,14 +667,8 @@ def test_move_atoms_splits_tag_zero_per_atom_without_split_mode() -> None:
     np.testing.assert_allclose(delta[2], delta[3], atol=1e-12)
 
 
-def test_bh_surface_frozen_core_reference_drags_attached_adsorbate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Explicit reference_core in surface mode drags attached adsorbate with the core."""
-    from scgo.surface.config import SurfaceSystemConfig
-    from scgo.system_types import AdsorbateDefinition
-
-    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
+def _surface_pt3_oh_for_bh() -> tuple[Atoms, Atoms, Atoms, Atoms, int]:
+    slab = build_pt111_slab(size=(3, 4, 2), vacuum=8.0, pbc=[True, True, False])
     n_slab = len(slab)
     z_top = float(np.max(slab.positions[:, 2]))
     core = Atoms(
@@ -685,29 +679,61 @@ def test_bh_surface_frozen_core_reference_drags_attached_adsorbate(
             [2.3, 3.25, z_top + 2.2],
         ],
     )
-    oh = Atoms(
-        "OH",
-        positions=[[2.3, 1.8, z_top + 4.2], [2.3, 1.8, z_top + 5.17]],
-    )
-    combined = slab + core + oh
+    oh = Atoms("OH", positions=[[2.3, 1.8, z_top + 4.2], [2.3, 1.8, z_top + 5.17]])
+    return slab, core, oh, slab + core + oh, n_slab
+
+
+@pytest.mark.parametrize("with_fixatoms", [False, True])
+def test_bh_surface_frozen_core_reference_drags_adsorbate_and_bypasses_fixatoms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_fixatoms: bool
+) -> None:
+    """Explicit reference_core drags adsorbate with core even when FixAtoms is attached."""
+    from ase.constraints import FixAtoms
+
+    from scgo.algorithms.simple_go import _break_coincident_atoms
+    from scgo.surface.config import SurfaceSystemConfig
+    from scgo.system_types import AdsorbateDefinition
+
+    if with_fixatoms:
+        coinc = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        coinc.set_constraint(FixAtoms(indices=[0, 1]))
+        assert _break_coincident_atoms(coinc, np.random.default_rng(0)) is True
+        assert float(np.linalg.norm(coinc.positions[1] - coinc.positions[0])) > 1.0
+
+    slab, core, oh, combined, n_slab = _surface_pt3_oh_for_bh()
+    if with_fixatoms:
+        combined.set_constraint(FixAtoms(indices=list(range(len(combined)))))
     combined.calc = EMT()
-    # Shifted reference core in XY plane
     shift = np.array([1.2, 0.8, 0.0])
     ref_core = core.copy()
     ref_core.translate(shift)
 
-    captured_init: list[np.ndarray] = []
+    captured: list[np.ndarray] = []
+    seen_n_top: list[int] = []
+    seen_seat: list[bool] = []
     real_relax = basinhopping_go.perform_local_relaxation
+    real_comp = basinhopping_go.resolve_run_uniqueness_comparator
+    real_seat = basinhopping_go.seat_positions_onto_slab
 
     def _spy_relax(a: Atoms, *args: Any, **kwargs: Any) -> float:
-        if not captured_init:
-            captured_init.append(a.get_positions().copy())
+        if not captured:
+            captured.append(a.get_positions().copy())
         return real_relax(a, *args, **kwargs)
 
+    def _spy_comp(*args: Any, **kwargs: Any) -> Any:
+        seen_n_top.append(int(kwargs["effective_n_top"]))
+        return real_comp(*args, **kwargs)
+
+    def _spy_seat(*args: Any, **kwargs: Any) -> np.ndarray:
+        seen_seat.append(True)
+        return real_seat(*args, **kwargs)
+
     monkeypatch.setattr(basinhopping_go, "perform_local_relaxation", _spy_relax)
+    monkeypatch.setattr(basinhopping_go, "resolve_run_uniqueness_comparator", _spy_comp)
+    monkeypatch.setattr(basinhopping_go, "seat_positions_onto_slab", _spy_seat)
     bh_go(
         combined,
-        output_dir=str(tmp_path / "bh_ref_drag"),
+        output_dir=str(tmp_path / f"bh_ref_drag_{int(with_fixatoms)}"),
         niter=1,
         niter_local_relaxation=1,
         system_type="surface_cluster_adsorbate",
@@ -724,14 +750,14 @@ def test_bh_surface_frozen_core_reference_drags_attached_adsorbate(
         clean=True,
         rng=np.random.default_rng(5),
     )
-    assert captured_init
-    init_pos = captured_init[0]
+    assert captured and seen_seat
+    # Full mobile span (core + adsorbate = 5) preserved for uniqueness comparator.
+    assert seen_n_top == [5]
     np.testing.assert_allclose(
-        init_pos[n_slab : n_slab + 3], ref_core.get_positions(), atol=1e-6
+        captured[0][n_slab : n_slab + 3], ref_core.get_positions(), atol=1e-6
     )
-    # Adsorbate OH was dragged along by the same shift as the reference core.
     np.testing.assert_allclose(
-        init_pos[n_slab + 3 :], oh.get_positions() + shift, atol=1e-6
+        captured[0][n_slab + 3 :], oh.get_positions() + shift, atol=1e-6
     )
 
 
@@ -765,74 +791,52 @@ def test_bh_shrinks_auto_dr_on_post_relax_structural_rejection(
     assert seen_drs[1] == pytest.approx(seen_drs[0] * 0.90, rel=1e-6)
 
 
-def test_bh_and_simple_go_set_positions_bypass_existing_constraints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """bh_go reference_core placement and simple_go coincident separation ignore pre-existing FixAtoms."""
+def test_move_atoms_fixatoms_recenter_com_and_diversity_final_rescore() -> None:
+    """_move_atoms bypasses FixAtoms during recenter_com; sort_minima_by_fitness rescores diversity."""
     from ase.constraints import FixAtoms
 
-    from scgo.algorithms.simple_go import _break_coincident_atoms
-    from scgo.surface.config import SurfaceSystemConfig
-    from scgo.system_types import AdsorbateDefinition
+    from scgo.algorithms.search_context import sort_minima_by_fitness
+    from scgo.utils.comparators import PureInteratomicDistanceComparator
+    from scgo.utils.diversity_scorer import DiversityScorer
+    from scgo.utils.fitness_strategies import (
+        FitnessStrategy,
+        get_fitness_from_atoms,
+        set_fitness_in_atoms,
+    )
 
-    # 1) simple_go._break_coincident_atoms with FixAtoms attached
-    coinc = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
-    coinc.set_constraint(FixAtoms(indices=[0, 1]))
-    assert _break_coincident_atoms(coinc, np.random.default_rng(0)) is True
-    assert float(np.linalg.norm(coinc.positions[1] - coinc.positions[0])) > 1.0
-
-    # 2) bh_go freeze_core_geometry + reference_core with pre-existing FixAtoms on all atoms
-    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
-    n_slab = len(slab)
-    z_top = float(np.max(slab.positions[:, 2]))
-    core = Atoms(
+    atoms = Atoms(
         "Pt3",
-        positions=[
-            [1.0, 1.0, z_top + 2.2],
-            [3.6, 1.0, z_top + 2.2],
-            [2.3, 3.25, z_top + 2.2],
-        ],
+        positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]],
+        cell=[18.0, 18.0, 18.0],
     )
-    oh = Atoms("OH", positions=[[2.3, 1.8, z_top + 4.2], [2.3, 1.8, z_top + 5.17]])
-    combined = slab + core + oh
-    combined.set_constraint(FixAtoms(indices=list(range(len(combined)))))
-    combined.calc = EMT()
-    shift = np.array([1.0, 0.6, 0.0])
-    ref_core = core.copy()
-    ref_core.translate(shift)
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    cm_before = atoms.get_center_of_mass().copy()
+    moved, _ = _move_atoms(
+        atoms,
+        dr=0.4,
+        move_fraction=1.0,
+        rng=np.random.default_rng(11),
+        movable_indices=[1, 2],
+        recenter_com=True,
+    )
+    np.testing.assert_allclose(moved.get_center_of_mass(), cm_before, atol=1e-8)
 
-    captured: list[np.ndarray] = []
-    real_relax = basinhopping_go.perform_local_relaxation
-
-    def _spy_relax(a: Atoms, *args: Any, **kwargs: Any) -> float:
-        if not captured:
-            captured.append(a.get_positions().copy())
-        return real_relax(a, *args, **kwargs)
-
-    monkeypatch.setattr(basinhopping_go, "perform_local_relaxation", _spy_relax)
-    bh_go(
-        combined,
-        output_dir=str(tmp_path / "bh_fixatoms_bypass"),
-        niter=1,
-        niter_local_relaxation=1,
-        system_type="surface_cluster_adsorbate",
-        surface_config=SurfaceSystemConfig(slab=slab),
-        n_slab=n_slab,
-        adsorbate_definition=AdsorbateDefinition(
-            core_symbols=["Pt", "Pt", "Pt"],
-            adsorbate_symbols=["O", "H"],
-            adsorbate_fragment_lengths=[2],
-        ),
-        freeze_core_geometry=True,
-        reference_core=ref_core,
+    # Diversity rescoring: candidate A had high stale fitness before being added
+    # to the reference pool; rescoring against final pool ranks novel B above A.
+    a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], cell=[12] * 3)
+    b = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [3.2, 0.0, 0.0]], cell=[12] * 3)
+    set_fitness_in_atoms(a, 0.99, FitnessStrategy.DIVERSITY)
+    set_fitness_in_atoms(b, 0.10, FitnessStrategy.DIVERSITY)
+    scorer = DiversityScorer([a.copy()], PureInteratomicDistanceComparator())
+    minima = [(-1.0, a), (-0.5, b)]
+    sort_minima_by_fitness(
+        minima,
+        FitnessStrategy.DIVERSITY,
+        logging.getLogger("test"),
         verbosity=0,
-        clean=True,
-        rng=np.random.default_rng(7),
+        diversity_scorer=scorer,
     )
-    assert captured
-    np.testing.assert_allclose(
-        captured[0][n_slab : n_slab + 3], ref_core.get_positions(), atol=1e-6
-    )
-    np.testing.assert_allclose(
-        captured[0][n_slab + 3 :], oh.get_positions() + shift, atol=1e-6
+    assert minima[0][1] is b
+    assert float(get_fitness_from_atoms(b) or 0.0) > float(
+        get_fitness_from_atoms(a) or 0.0
     )

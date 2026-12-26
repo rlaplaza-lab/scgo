@@ -81,103 +81,76 @@ def test_xyz_file_export_round_trip(tmp_path, rng, symbols, tags, positions):
             assert got == expected
 
 
-def test_bh_run_trials_directory_files_and_db_output(tmp_path, rng):
-    """Verify BH run_trials directory layout, permissions, XYZ naming, and SQLite DB."""
+def _assert_sqlite_has_systems(db_path: str | Path) -> None:
+    assert os.path.exists(db_path)
+    with sqlite3.connect(str(db_path)) as conn:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table';"
+            ).fetchall()
+        ]
+    assert "systems" in tables
+
+
+@pytest.mark.parametrize(
+    ("optimizer", "comp", "gok", "db_name", "extra_file"),
+    [
+        (
+            "bh",
+            ["Pt", "Pt"],
+            {"niter": 2, "niter_local_relaxation": 3, "system_type": "gas_cluster"},
+            "bh_go.db",
+            None,
+        ),
+        (
+            "ga",
+            ["Pt", "Pt", "Pt"],
+            {
+                "niter": 1,
+                "population_size": 4,
+                "niter_local_relaxation": 2,
+                "n_jobs_population_init": 1,
+                "system_type": "gas_cluster",
+            },
+            "ga_go.db",
+            "population.log",
+        ),
+    ],
+)
+def test_run_trials_directory_files_and_db_output(
+    tmp_path, rng, optimizer, comp, gok, db_name, extra_file
+):
+    """Verify BH/GA run_trials directory layout, permissions, XYZ naming, and SQLite DB."""
     from scgo.metadata.run_dir import get_run_directories
 
-    comp = ["Pt", "Pt"]
-    output_dir = str(tmp_path / "bh_output_test")
-
+    output_dir = str(tmp_path / f"{optimizer}_output_test")
     results = run_trials(
         composition=comp,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 2,
-            "niter_local_relaxation": 3,
-            "system_type": "gas_cluster",
-        },
+        global_optimizer=optimizer,
+        global_optimizer_kwargs=gok,
         output_dir=output_dir,
         calculator_for_global_optimization=EMT(),
         validate_with_hessian=False,
         rng=rng,
         verbosity=0,
     )
-
-    assert len(results) >= 1
-    assert os.path.exists(output_dir)
-    assert os.access(output_dir, os.W_OK)
-
+    assert len(results) >= 1 and os.access(output_dir, os.W_OK)
     run_dirs = get_run_directories(output_dir)
-    assert len(run_dirs) == 1
-    run_dir = run_dirs[0]
-    assert os.path.exists(run_dir)
-    assert os.access(run_dir, os.W_OK)
+    assert len(run_dirs) == 1 and os.access(run_dirs[0], os.W_OK)
 
-    xyz_dir = os.path.join(output_dir, "final_unique_minima")
-    assert os.path.exists(xyz_dir)
-    assert os.access(xyz_dir, os.W_OK)
-
-    xyz_files = list(Path(xyz_dir).glob("*.xyz"))
-    assert len(xyz_files) >= 1
-    filename = xyz_files[0].name
-    assert "minimum_" in filename
-    assert "run_" in filename
-    assert filename.endswith(".xyz")
-    assert "Pt2" in filename
-
-    bh_db_path = os.path.join(run_dir, "bh_go.db")
-    assert os.path.exists(bh_db_path)
-    file_size = os.path.getsize(bh_db_path)
-    assert 1000 < file_size < 10 * 1024 * 1024
-
-    with sqlite3.connect(bh_db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
-        tables = [row[0] for row in cursor.fetchall()]
-        assert "systems" in tables
-
-
-def test_ga_database_file_creation(tmp_path, rng):
-    """Test that GA database files are created correctly."""
-    comp = ["Pt", "Pt", "Pt"]
-    output_dir = str(tmp_path / "ga_db_test")
-
-    # Run GA trial
-    run_trials(
-        composition=comp,
-        global_optimizer="ga",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "population_size": 4,
-            "niter_local_relaxation": 2,
-            "n_jobs_population_init": 1,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
+    xyz_dir = Path(output_dir) / "final_unique_minima"
+    xyz_files = list(xyz_dir.glob("*.xyz"))
+    assert xyz_files and os.access(xyz_dir, os.W_OK)
+    assert all(
+        tok in xyz_files[0].name for tok in ("minimum_", "run_", f"Pt{len(comp)}")
     )
 
-    # Check GA database (new structure: run_*/)
-    from scgo.metadata.run_dir import get_run_directories
-
-    run_dirs = get_run_directories(output_dir)
-    assert len(run_dirs) > 0
-    run_dir = run_dirs[0]
-    ga_db_path = os.path.join(run_dir, "ga_go.db")
-    assert os.path.exists(ga_db_path)
-
-    # Verify it's a valid SQLite database
-    with sqlite3.connect(ga_db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
-        tables = [row[0] for row in cursor.fetchall()]
-        assert "systems" in tables
-
-    # Check population log file
-    pop_log_path = os.path.join(run_dir, "population.log")
-    assert os.path.exists(pop_log_path)
+    db_path = Path(run_dirs[0]) / db_name
+    _assert_sqlite_has_systems(db_path)
+    assert 1000 < db_path.stat().st_size < 10 * 1024 * 1024
+    if extra_file is not None:
+        assert (Path(run_dirs[0]) / extra_file).exists()
 
 
 def test_empty_results_handling(tmp_path, rng, monkeypatch):

@@ -11,7 +11,6 @@ import os
 import pickle
 import re
 import sqlite3
-import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -24,7 +23,7 @@ from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
+from ase.calculators.calculator import Calculator, FileIOCalculator
 from ase.data import atomic_numbers
 
 from scgo.algorithms import bh_go, ga_go, simple_go
@@ -90,7 +89,6 @@ from scgo.system_types import (
     as_adsorbate_definition,
     get_system_policy,
     resolve_mobile_composition,
-    resolve_search_mobile_composition,
     resolve_structure_mic,
     validate_adsorbate_definition,
     validate_minimum_structure,
@@ -125,6 +123,9 @@ from scgo.utils.phase_logging import (
     with_detail,
 )
 from scgo.utils.rng_helpers import create_child_rng
+from scgo.utils.torchsim_policy import (
+    is_gpu_or_torch_calculator as _is_gpu_or_torch_calculator,
+)
 from scgo.utils.validation import validate_composition, validate_safe_path_segment
 
 logger = get_logger(__name__)
@@ -136,7 +137,6 @@ _VALIDATION_CANDIDATE_ERRORS = (
     RuntimeError,
     OSError,
     FloatingPointError,
-    np.linalg.LinAlgError,
 )
 _SYSTEM_TYPE_REQUIRED_MSG = (
     "system_type must be set in global_optimizer_kwargs "
@@ -219,64 +219,6 @@ def _validate_minimum_worker(
         ):
             return (energy, atoms)
     return None
-
-
-_TORCH_OR_MLIP_MODULE_PREFIXES: tuple[str, ...] = (
-    "torch",
-    "torch_sim",
-    "mace",
-    "fairchem",
-    "metatomic",
-    "upet",
-    "sevenn",
-    "chgnet",
-    "orb_models",
-    "mattersim",
-    "nequip",
-    "allegro",
-    "scgo.calculators.mace_helpers",
-    "scgo.calculators.uma_helpers",
-    "scgo.calculators.upet_helpers",
-    "scgo.calculators.torchsim_helpers",
-    "scgo.calculators.dispersion",
-)
-
-
-def _is_gpu_or_torch_calculator(calculator: Calculator) -> bool:
-    """Return True when ``calculator`` is GPU- or PyTorch/MLIP-backed."""
-    torch_mod = sys.modules.get("torch")
-    nn_module = (
-        getattr(getattr(torch_mod, "nn", None), "Module", None)
-        if torch_mod is not None
-        else None
-    )
-    seen: set[int] = set()
-    cur: Any = calculator
-    while cur is not None and id(cur) not in seen and len(seen) < 8:
-        seen.add(id(cur))
-        mod = getattr(type(cur), "__module__", "") or ""
-        if any(
-            mod == prefix or mod.startswith(f"{prefix}.")
-            for prefix in _TORCH_OR_MLIP_MODULE_PREFIXES
-        ):
-            return True
-        for attr in ("device", "_device"):
-            dev = getattr(cur, attr, None)
-            if dev is not None:
-                dev_s = str(dev).strip().lower()
-                if any(tok in dev_s for tok in ("cuda", "mps", "gpu", "xpu")):
-                    return True
-        if nn_module is not None:
-            for attr in ("model", "predictor"):
-                if isinstance(getattr(cur, attr, None), nn_module):
-                    return True
-            models = getattr(cur, "models", None)
-            if isinstance(models, (list, tuple)) and any(
-                isinstance(m, nn_module) for m in models
-            ):
-                return True
-        cur = getattr(cur, "_inner", None)
-    return False
 
 
 def _validate_candidates_parallel(
@@ -721,6 +663,8 @@ class _PreparedRunInputs:
     surface_config: SurfaceSystemConfig | None
     adsorbate_definition: AdsorbateDefinition | None
     calculator: Calculator
+    prepared_surface_config: SurfaceSystemConfig | None = None
+    slab_partition: SlabSearchPartition | None = None
 
 
 def _prepare_run_inputs(
@@ -772,6 +716,12 @@ def _prepare_run_inputs(
         system_type,
         [("surface_config", optimizer_kwargs.get("surface_config"))],
     )
+    prepared_surface_cfg = surface_cfg
+    slab_partition: SlabSearchPartition | None = None
+    if policy.slab_is_search_target and isinstance(surface_cfg, SurfaceSystemConfig):
+        prepared_surface_cfg, slab_partition = prepare_slab_search_surface_config(
+            surface_cfg
+        )
     ads_def = as_adsorbate_definition(optimizer_kwargs.get("adsorbate_definition"))
     resolved_composition = list(composition)
     if ads_def is not None and policy.has_adsorbate:
@@ -794,6 +744,8 @@ def _prepare_run_inputs(
         surface_config=surface_cfg,
         adsorbate_definition=ads_def,
         calculator=calculator,
+        prepared_surface_config=prepared_surface_cfg,
+        slab_partition=slab_partition,
     )
 
 
@@ -910,27 +862,7 @@ def scgo(
     *,
     _prepared: _PreparedRunInputs | None = None,
 ) -> list[tuple[float, Atoms]]:
-    """Run global optimization for a fixed composition into one run directory.
-
-    Args:
-        composition: List of atomic symbols.
-        global_optimizer: Optimizer name ("simple", "bh", or "ga").
-        global_optimizer_kwargs: Optimizer parameters.
-        output_dir: Run output directory (typically ``run_*/``).
-        rng: Random number generator.
-        calculator_for_global_optimization: ASE calculator.
-        verbosity: Verbosity level (0=quiet, 1=normal, 2=debug, 3=trace).
-        run_id: Optional run ID.
-        clean: Start fresh if True.
-
-    Returns:
-        List of (energy, Atoms) for minima.
-
-    Raises:
-        SCGOValidationError: For invalid parameters (unknown ``global_optimizer``,
-            missing ``system_type``, missing calculator, or unusable
-            ``surface_config`` / ``adsorbate_definition``).
-    """
+    """Run global optimization for a fixed composition into one run directory."""
     prepared = (
         _prepared
         if _prepared is not None
@@ -959,7 +891,8 @@ def scgo(
             policy=prepared.policy,
             optimizer_name_lower=prepared.optimizer_name_lower,
             optimizer_kwargs=dict(prepared.optimizer_kwargs),
-            surface_cfg=prepared.surface_config,
+            surface_cfg=prepared.prepared_surface_config,
+            slab_partition=prepared.slab_partition,
             ads_def=prepared.adsorbate_definition,
             timing_kwargs=timing_kwargs,
             output_dir=output_dir,
@@ -981,6 +914,7 @@ def _run_scgo_body(
     optimizer_name_lower: str,
     optimizer_kwargs: dict[str, Any],
     surface_cfg: SurfaceSystemConfig | None,
+    slab_partition: SlabSearchPartition | None,
     ads_def: AdsorbateDefinition | None,
     timing_kwargs: dict[str, Any],
     output_dir: str,
@@ -1053,12 +987,8 @@ def _run_scgo_body(
             ),
         }
         if policy.uses_surface and surface_cfg is not None:
-            prepared_partition: SlabSearchPartition | None = None
             surface_config = surface_cfg
             if policy.slab_is_search_target:
-                surface_config, prepared_partition = prepare_slab_search_surface_config(
-                    surface_config
-                )
                 optimizer_kwargs["surface_config"] = surface_config
             optimizer_kwargs.setdefault("n_slab", len(surface_config.slab))
             atoms = _create_surface_initialized_atoms(
@@ -1074,7 +1004,7 @@ def _run_scgo_body(
                 ),
                 system_type=system_type,
                 fixed_deposited_core=resolved_ref_core,
-                prepared_partition=prepared_partition,
+                prepared_partition=slab_partition,
                 **sym_kwargs,
             )
         elif policy.has_adsorbate and ads_def is not None:
@@ -1147,6 +1077,38 @@ def _run_scgo_body(
     return all_minima
 
 
+def _discover_matching_other_dbs(
+    output_dir: str | Path,
+    *,
+    run_id: str,
+    prev_comp: list[str],
+) -> tuple[list[Path], list[Path], dict[Path, str | None]]:
+    """Return ``(current_dbs, matching_prior_dbs, run_id_by_path)`` under ``output_dir``."""
+    all_dbs = discover_db_files(
+        output_dir,
+        merge_registry=True,
+        require_scgo=True,
+        nested_under_run=True,
+    )
+    base_dir_str = str(output_dir)
+    current_dbs: list[Path] = []
+    other_dbs: list[Path] = []
+    run_id_by_path: dict[Path, str | None] = {}
+    for db_path in all_dbs:
+        rid = resolve_run_id_from_db_path(str(db_path), base_dir=base_dir_str)
+        if rid == run_id:
+            current_dbs.append(db_path)
+        else:
+            run_id_by_path[db_path] = rid
+            other_dbs.append(db_path)
+    matching_prior = (
+        _filter_by_composition(Path(output_dir), other_dbs, prev_comp)
+        if other_dbs
+        else []
+    )
+    return current_dbs, matching_prior, run_id_by_path
+
+
 def _collect_scoped_db_paths(
     output_dir: str | Path,
     *,
@@ -1165,24 +1127,8 @@ def _collect_scoped_db_paths(
             nested_under_run=True,
         )
         return current_dbs if clean else current_dbs + (prior_db_paths or [])
-    all_dbs = discover_db_files(
-        output_dir,
-        merge_registry=True,
-        require_scgo=True,
-        nested_under_run=True,
-    )
-    base_dir_str = str(output_dir)
-    current_dbs = []
-    other_dbs: list[Path] = []
-    for db_path in all_dbs:
-        if resolve_run_id_from_db_path(str(db_path), base_dir=base_dir_str) == run_id:
-            current_dbs.append(db_path)
-        else:
-            other_dbs.append(db_path)
-    matching_prior = (
-        _filter_by_composition(Path(output_dir), other_dbs, prev_comp)
-        if other_dbs
-        else []
+    current_dbs, matching_prior, _ = _discover_matching_other_dbs(
+        output_dir, run_id=run_id, prev_comp=prev_comp
     )
     return current_dbs + matching_prior
 
@@ -1257,32 +1203,7 @@ def run_trials(
     allow_metadata_mismatch: bool = False,
     search_mobile_count: int | None = None,
 ) -> list[tuple[float, Atoms]]:
-    """Run global optimization once, filter and validate results across runs.
-
-    Args:
-        composition: List of atomic symbols.
-        global_optimizer: Optimizer name (e.g., "bh", "ga").
-        global_optimizer_kwargs: Optimizer parameters.
-        output_dir: Searches directory (parent of ``run_*/`` dirs).
-        rng: Random number generator.
-        calculator_for_global_optimization: ASE calculator.
-        validate_with_hessian: Whether to validate with Hessian.
-        check_hessian: Whether to compute the Hessian during validation.
-        imag_freq_threshold: Imaginary-frequency cutoff for validation (cm^-1).
-        validation_n_jobs: Parallel workers for Hessian/force validation; ``None``
-            inherits the top-level ``params["n_jobs"]`` (and defaults to
-            ``DEFAULT_N_JOBS`` when that is also unset).
-        verbosity: Verbosity level.
-        run_id: Optional run ID.
-        clean: Start fresh if True.
-        search_mobile_count: Optional trailing-mobile atom count used as
-            ``n_top`` for uniqueness filtering. When omitted, defaults to
-            ``len(composition)``. Slab-target runs pass the true mobile count
-            here so dedupe does not collapse distinct top-layer geometries.
-
-    Returns:
-        List of (energy, Atoms) for unique minima.
-    """
+    """Run global optimization once, then deduplicate, validate, and export results."""
     prepared = _prepare_run_inputs(
         composition=composition,
         global_optimizer=global_optimizer,
@@ -1301,6 +1222,8 @@ def run_trials(
     policy = prepared.policy
     system_type = policy.system_type
     surface_cfg = prepared.surface_config
+    prepared_surface_cfg = prepared.prepared_surface_config
+    slab_partition = prepared.slab_partition
     ads_def = prepared.adsorbate_definition
     calculator_for_global_optimization = prepared.calculator
     normalized_gok = prepared.optimizer_kwargs
@@ -1367,24 +1290,8 @@ def run_trials(
     prior_db_paths: list[Path] | None = None
     previous_minima: list[tuple[float, Atoms]] = []
     if not clean:
-        all_prior_scgo = discover_db_files(
-            output_dir,
-            merge_registry=True,
-            require_scgo=True,
-            nested_under_run=True,
-        )
-        run_id_by_path: dict[Path, str | None] = {}
-        other_dbs: list[Path] = []
-        for db_path in all_prior_scgo:
-            rid = resolve_run_id_from_db_path(str(db_path), base_dir=output_dir)
-            if rid == run_id:
-                continue
-            run_id_by_path[db_path] = rid
-            other_dbs.append(db_path)
-        prior_db_paths = (
-            _filter_by_composition(Path(output_dir), other_dbs, prev_comp)
-            if other_dbs
-            else []
+        _cur_dbs, prior_db_paths, run_id_by_path = _discover_matching_other_dbs(
+            output_dir, run_id=run_id, prev_comp=prev_comp
         )
         if prior_db_paths:
             discovered_entries = [(str(p), run_id_by_path[p]) for p in prior_db_paths]
@@ -1486,10 +1393,11 @@ def run_trials(
         verbosity=verbosity,
     )
     dedupe_mic = resolve_structure_mic(system_type, surface_cfg)
-    uniqueness = uniqueness_settings_from_mapping(global_optimizer_kwargs)
-    raw_energy_tol = global_optimizer_kwargs.get("energy_tolerance")
-    algo_fmax = float(global_optimizer_kwargs.get("fmax") or fmax_threshold)
-    comparator_n_top = global_optimizer_kwargs.get("comparator_n_top")
+    uniqueness = uniqueness_settings_from_mapping(normalized_gok)
+    raw_energy_tol = normalized_gok.get("energy_tolerance")
+    raw_algo_fmax = normalized_gok.get("fmax")
+    algo_fmax = float(raw_algo_fmax if raw_algo_fmax is not None else fmax_threshold)
+    comparator_n_top = normalized_gok.get("comparator_n_top")
     if comparator_n_top is not None:
         if search_mobile_count is not None and int(comparator_n_top) != int(
             search_mobile_count
@@ -1503,20 +1411,16 @@ def run_trials(
         dedupe_n_top = int(comparator_n_top)
     elif search_mobile_count is not None:
         dedupe_n_top = int(search_mobile_count)
-    elif policy.slab_is_search_target and isinstance(surface_cfg, SurfaceSystemConfig):
-        dedupe_n_top = len(
-            resolve_search_mobile_composition(
-                system_type=system_type,
-                composition=list(composition),
-                surface_config=surface_cfg,
-                adsorbate_definition=ads_def,
-            )
+    elif slab_partition is not None:
+        n_ads_mobile = (
+            len(ads_def.adsorbate_symbols)
+            if (policy.has_adsorbate and ads_def is not None)
+            else len(composition)
         )
+        dedupe_n_top = slab_partition.n_mobile_slab + n_ads_mobile
     else:
         dedupe_n_top = len(composition)
-    freeze_core_dedupe = bool(
-        global_optimizer_kwargs.get("freeze_core_geometry", False)
-    )
+    freeze_core_dedupe = bool(normalized_gok.get("freeze_core_geometry", False))
     n_mobile_for_etol = (
         max(1, dedupe_n_top - int(ads_def.n_core))
         if (freeze_core_dedupe and ads_def is not None)
@@ -1537,7 +1441,7 @@ def run_trials(
         resolved_geo = resolve_uniqueness_geometry(
             system_type=system_type,
             n_atoms=len(sample_min_atoms),
-            surface_config=surface_cfg,
+            surface_config=prepared_surface_cfg,
             adsorbate_definition=ads_def,
             settings=uniqueness,
             symbols=sample_min_atoms.get_chemical_symbols(),
@@ -1564,34 +1468,27 @@ def run_trials(
     # passes connectivity / connected-components checks regardless of which
     # algorithm produced it (simple/BH/GA already gate internally; this is a
     # defense-in-depth backstop before the physical hessian/vibration gate).
-    gate_cluster_adsorbate_config_raw = global_optimizer_kwargs.get(
-        "cluster_adsorbate_config"
-    )
+    gate_cluster_adsorbate_config_raw = normalized_gok.get("cluster_adsorbate_config")
     gate_cluster_adsorbate_config = (
         gate_cluster_adsorbate_config_raw
         if isinstance(gate_cluster_adsorbate_config_raw, ClusterAdsorbateConfig)
         else None
     )
-    gate_surface_config: SurfaceSystemConfig | None = surface_cfg
-    gate_n_slab: int | None = None
-    gate_n_slab_deposit: int | None = None
-    if policy.uses_surface and surface_cfg is not None:
-        if policy.slab_is_search_target:
-            gate_surface_config, gate_part = prepare_slab_search_surface_config(
-                surface_cfg
-            )
-            # Match GA storage: the frozen bottom prefix defines the deposit
-            # boundary so mobile top layers count as search core.
-            gate_n_slab_deposit = int(gate_part.n_fixed)
-        else:
-            gate_surface_config = surface_cfg
-        gate_n_slab = len(gate_surface_config.slab)
+    gate_surface_config = prepared_surface_cfg
+    gate_n_slab = (
+        len(gate_surface_config.slab)
+        if (policy.uses_surface and gate_surface_config is not None)
+        else None
+    )
+    gate_n_slab_deposit = (
+        int(slab_partition.n_fixed) if slab_partition is not None else None
+    )
     unique_candidates = _gate_structurally_valid_candidates(
         unique_candidates,
         system_type,
         gate_surface_config,
         gate_n_slab,
-        global_optimizer_kwargs,
+        normalized_gok,
         gate_cluster_adsorbate_config,
         adsorbate_definition=ads_def,
         n_slab_deposit=gate_n_slab_deposit,
@@ -1613,7 +1510,7 @@ def run_trials(
         # Ensure validation runs in a separate directory without permanently
         # mutating the caller's calculator.directory attribute.
         val_dir = os.path.join(output_dir, "validation")
-        if hasattr(calculator_for_global_optimization, "directory"):
+        if isinstance(calculator_for_global_optimization, FileIOCalculator):
             os.makedirs(val_dir, exist_ok=True)
 
         validated_minima: list[tuple[float, Atoms]] = []
@@ -1737,9 +1634,10 @@ def run_trials(
 
     # Preserve strategy ordering (highest fitness first for high_energy / diversity)
     # after deduplication and parallel validation, which sort by ascending energy.
+    fitness_strategy = normalized_gok.get("fitness_strategy", "low_energy")
     sort_minima_by_fitness(
         all_minima=final_minima,
-        fitness_strategy=normalized_gok.get("fitness_strategy", "low_energy"),
+        fitness_strategy=fitness_strategy,
         logger=logger,
         verbosity=verbosity,
     )
@@ -1751,12 +1649,22 @@ def run_trials(
         len(final_minima),
         verbosity=verbosity,
     )
-    log_info_v(
-        logger,
-        "Best potential energy: %.4f eV",
-        best_energy,
-        verbosity=verbosity,
-    )
+    fs_label = getattr(fitness_strategy, "value", str(fitness_strategy))
+    if fs_label == "low_energy":
+        log_info_v(
+            logger,
+            "Best potential energy: %.4f eV",
+            best_energy,
+            verbosity=verbosity,
+        )
+    else:
+        log_info_v(
+            logger,
+            "Top-ranked structure potential energy (%s): %.4f eV",
+            fs_label,
+            best_energy,
+            verbosity=verbosity,
+        )
 
     logger.info(
         'Writing %s final structures to "%s"',
@@ -1820,7 +1728,7 @@ def run_trials(
         ):
             if i > 0:
                 n_core_mobile = _resolve_n_core_mobile_for_alignment(
-                    atoms_clean, global_optimizer_kwargs
+                    atoms_clean, normalized_gok
                 )
                 _align_slab_minimum_to_reference(
                     reference_atoms,
@@ -1898,15 +1806,7 @@ def _write_results_summary(
     run_id: str,
     params: dict[str, Any] | None = None,
 ) -> None:
-    """Write a summary file of results by run.
-
-    Args:
-        output_dir: Base output directory.
-        final_minima: List of final unique minima.
-        composition_str: Chemical formula string.
-        run_id: Current run ID.
-        params: Same snapshot as ``run_*/metadata.json`` (optimizer, trials, etc.).
-    """
+    """Write ``results_summary.json`` aggregating final minima counts by run."""
     # Count structures by run_id
     run_counts: Counter[str] = Counter()
     for _, atoms in final_minima:

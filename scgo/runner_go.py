@@ -19,6 +19,7 @@ from scgo.metadata.run_dir import ensure_run_id
 from scgo.minima_search import run_trials
 from scgo.runner_params import (
     _build_campaign_items,
+    _check_unique_campaign_keys,
     _resolve_go_params,
     _run_campaign_loop,
     resolve_workflow_seed,
@@ -74,7 +75,8 @@ def _run_go_trials(
     _params_prepared: bool = False,
 ) -> list[tuple[float, Atoms]]:
     """Run global optimization for a composition; return unique minima sorted by energy."""
-    configure_logging(verbosity)
+    if not _params_prepared:
+        configure_logging(verbosity)
 
     policy = get_system_policy(system_type)
     validate_system_composition(composition, policy)
@@ -90,7 +92,6 @@ def _run_go_trials(
         else _resolve_go_params(params)
     )
 
-    # Resolve calculator class only when no pre-built calculator was supplied.
     calculator_cls = (
         get_calculator_class(params["calculator"])
         if calculator_for_global_optimization is None
@@ -101,10 +102,9 @@ def _run_go_trials(
         seed_kw=seed,
         go_params=None if (seed is not None and _params_prepared) else params,
     )
-    if seed is not None and _params_prepared:
+    if seed is not None:
         params["seed"] = seed
 
-    # Convert seed to generator at API boundary
     rng = ensure_rng(seed)
 
     surface_cfg = params.get("surface_config")
@@ -166,10 +166,11 @@ def _run_go_trials(
         params_base=None,
     )
 
-    resolved_calculator = (
-        calculator_for_global_optimization
-        if calculator_for_global_optimization is not None
-        else calculator_cls(**calculator_kwargs)  # type: ignore[misc]
+    owns_calculator = calculator_for_global_optimization is None
+    resolved_calculator: Calculator | None = (
+        calculator_cls(**calculator_kwargs)  # type: ignore[misc]
+        if owns_calculator
+        else calculator_for_global_optimization
     )
 
     try:
@@ -194,6 +195,8 @@ def _run_go_trials(
             search_mobile_count=len(search_comp),
         )
     finally:
+        if owns_calculator:
+            resolved_calculator = None
         release_gpu_memory(logger=logger)
 
     return final_unique_minima
@@ -248,18 +251,7 @@ def _run_go_campaign_compositions(
         "Starting global optimization campaign for %d compositions", num_compositions
     )
 
-    # Create the calculator once and reuse it for all compositions to avoid file
-    # handle leaks. When the caller supplies a pre-warmed calculator (e.g. a loaded
-    # MLIP or EMT()) it is reused as-is without resolving ``params["calculator"]``
-    # through ``get_calculator_class``; the campaign only builds its own when none
-    # is supplied.
-    owns_calculator = calculator_for_global_optimization is None
-    if owns_calculator:
-        calculator_kwargs = params.get("calculator_kwargs", {})
-        calculator_for_global_optimization = get_calculator_class(params["calculator"])(
-            **calculator_kwargs,
-        )
-
+    policy = get_system_policy(system_type)
     surface_cfg = (
         params.get("surface_config")
         if isinstance(params.get("surface_config"), SurfaceSystemConfig)
@@ -272,6 +264,17 @@ def _run_go_campaign_compositions(
         surface_config=surface_cfg,
         base_params=params,
     )
+    _check_unique_campaign_keys([item[3] for item in campaign_items], "campaign")
+    for comp, _ads_def, _trial_params, _path_key in campaign_items:
+        validate_system_composition(comp, policy)
+
+    # Create the calculator once after fast validation and reuse it across items.
+    owns_calculator = calculator_for_global_optimization is None
+    if owns_calculator:
+        calculator_kwargs = params.get("calculator_kwargs", {})
+        calculator_for_global_optimization = get_calculator_class(params["calculator"])(
+            **calculator_kwargs,
+        )
     campaign_parent = (
         Path(output_dir).expanduser().resolve() if output_dir is not None else None
     )
@@ -378,11 +381,8 @@ def _run_go_campaign_compositions(
             error_detail_fn=_error_detail_fn,
         )
     finally:
-        # Best-effort: free CUDA memory to avoid fragmentation when campaigns are run
-        # sequentially in the same process. Only drop our own calculator reference when
-        # the campaign built it; a caller-supplied calculator is left intact for reuse.
         if owns_calculator:
-            del calculator_for_global_optimization
+            calculator_for_global_optimization = None
         release_gpu_memory(logger=logger)
 
     return all_results

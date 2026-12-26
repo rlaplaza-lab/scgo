@@ -52,35 +52,38 @@ class BoundedLRUCache(Generic[_K, _V]):
         self._lock = threading.Lock()
         self._data: OrderedDict[_K, _V] = OrderedDict()
 
-    def _get_unlocked(self, key: _K, default: Any = None) -> Any:
-        val = self._data.get(key, _CACHE_MISSING)
-        if val is _CACHE_MISSING:
-            return default
-        self._data.move_to_end(key)
-        return val
-
-    def _put_unlocked(self, key: _K, value: _V) -> _V:
-        self._data[key] = value
-        self._data.move_to_end(key)
-        while len(self._data) > self._maxsize:
-            self._data.popitem(last=False)
-        return value
-
     def get(self, key: _K, default: Any = None) -> Any:
         with self._lock:
-            return self._get_unlocked(key, default)
+            val = self._data.get(key, _CACHE_MISSING)
+            if val is _CACHE_MISSING:
+                return default
+            self._data.move_to_end(key)
+            return val
 
     def put(self, key: _K, value: _V) -> _V:
         with self._lock:
-            return self._put_unlocked(key, value)
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+            return value
 
     def pop(self, key: _K, default: Any = None) -> Any:
         with self._lock:
             return self._data.pop(key, default)
 
+    def delete_matching(self, predicate: Callable[[_K], bool]) -> None:
+        with self._lock:
+            for key in [k for k in self._data if predicate(k)]:
+                del self._data[key]
+
     def keys(self) -> list[_K]:
         with self._lock:
             return list(self._data.keys())
+
+    def snapshot(self) -> dict[_K, _V]:
+        with self._lock:
+            return dict(self._data)
 
     def clear(self) -> None:
         with self._lock:
@@ -97,9 +100,12 @@ class UnifiedCache:
     def __init__(self, max_size: int = DEFAULT_UNIFIED_CACHE_MAX_SIZE):
         max_size = validate_int_bounds("max_size", max_size, min_val=1)
         self._store: BoundedLRUCache[tuple[str, Any], Any] = BoundedLRUCache(max_size)
-        self._lock = self._store._lock
-        self._cache = self._store._data
+        self._inflight_lock = threading.Lock()
         self._inflight: dict[tuple[str, Any], threading.Event] = {}
+
+    @property
+    def _cache(self) -> dict[tuple[str, Any], Any]:
+        return self._store.snapshot()
 
     def get(self, namespace: str, key: Any, default: Any = None) -> Any:
         return self._store.get((namespace, key), default)
@@ -112,8 +118,8 @@ class UnifiedCache:
     ) -> Any:
         cache_key = (namespace, key)
         while True:
-            with self._lock:
-                val = self._store._get_unlocked(cache_key, _CACHE_MISSING)
+            with self._inflight_lock:
+                val = self._store.get(cache_key, _CACHE_MISSING)
                 if val is not _CACHE_MISSING:
                     return val
                 inflight_ev = self._inflight.get(cache_key)
@@ -129,30 +135,24 @@ class UnifiedCache:
                 continue
             try:
                 value = compute_func()
-                with self._lock:
-                    self._store._put_unlocked(cache_key, value)
+                with self._inflight_lock:
+                    self._store.put(cache_key, value)
             finally:
-                with self._lock:
+                with self._inflight_lock:
                     if self._inflight.get(cache_key) is ev:
                         del self._inflight[cache_key]
                 ev.set()
             return value
 
     def clear_namespace(self, namespace: str) -> None:
-        with self._lock:
-            for key in [k for k in self._cache if k[0] == namespace]:
-                del self._cache[key]
+        self._store.delete_matching(lambda k: k[0] == namespace)
 
     def clear_prefix(self, namespace: str, prefix: str) -> None:
-        with self._lock:
-            for key in [
-                k
-                for k in self._cache
-                if k[0] == namespace
-                and isinstance(k[1], str)
-                and k[1].startswith(prefix)
-            ]:
-                del self._cache[key]
+        self._store.delete_matching(
+            lambda k: (
+                k[0] == namespace and isinstance(k[1], str) and k[1].startswith(prefix)
+            )
+        )
 
 
 _global_cache: UnifiedCache | None = None

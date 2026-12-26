@@ -10,6 +10,7 @@ import pytest
 from ase import Atoms
 from ase.build import fcc111
 from ase.calculators.singlepoint import SinglePointCalculator
+from ase.constraints import FixBondLengths
 
 from scgo.calculators.torchsim_neb import NebBandRelaxOutput
 from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
@@ -20,6 +21,182 @@ from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.system_types import AdsorbateDefinition
 from scgo.ts_search import transition_state_run as ts_run_mod
 from scgo.utils.ts_runner_kwargs import NebRunConfig
+
+SIMULATED_OOM = (
+    "CUDA out of memory [scgo-simulated-failure]. Tried to allocate 6.43 GiB."
+)
+
+
+def pt_slab(
+    size: tuple[int, int, int] = (2, 2, 1),
+    *,
+    vacuum: float = 8.0,
+    orthogonal: bool = True,
+    element: str = "Pt",
+) -> tuple[Atoms, int, float]:
+    """Return ``(slab, n_slab, z_top)`` for a 2D-periodic ``fcc111`` slab."""
+    slab = fcc111(element, size=size, vacuum=vacuum, orthogonal=orthogonal)
+    slab.pbc = [True, True, False]
+    return slab, len(slab), float(slab.get_positions()[:, 2].max())
+
+
+def pt8_cube() -> Atoms:
+    """Return a 2.5 Å Pt8 cube cluster."""
+    return Atoms(
+        "Pt8",
+        positions=[
+            [i, j, k] for i in (0.0, 2.5) for j in (0.0, 2.5) for k in (0.0, 2.5)
+        ],
+    )
+
+
+def pt8_oh_pair(*, product_side: str = "side") -> tuple[Atoms, Atoms]:
+    """Pt8 cube with OH on the top face (reactant) and a side or 90°-rotated product."""
+    core = pt8_cube()
+    length = 0.97
+    oh_r = Atoms(
+        "OH",
+        positions=[[1.25, 1.25, 4.3], [1.25, 1.25, 4.3 + length]],
+    )
+    if product_side == "side":
+        oh_p = Atoms(
+            "OH",
+            positions=[[4.3, 1.25, 1.25], [4.3 + length, 1.25, 1.25]],
+        )
+    elif product_side == "rotated_90":
+        oh_p = Atoms(
+            "OH",
+            positions=[[1.25, 1.25, 4.3], [1.25 + length, 1.25, 4.3]],
+        )
+    else:
+        raise ValueError(product_side)
+    a1, a2 = core.copy() + oh_r, core.copy() + oh_p
+    for atoms in (a1, a2):
+        atoms.set_constraint(FixBondLengths([(8, 9)]))
+    return a1, a2
+
+
+def pt8_water_pair(*, open_hh: bool = False) -> tuple[Atoms, Atoms]:
+    """Pt8 cube + H2O on top (+z) hopping to side (+x) with 90° rotation or open H–H."""
+    core = pt8_cube()
+    water_r = Atoms(
+        "OHH",
+        positions=[
+            [1.25, 1.25, 4.3],
+            [1.25 + 0.76, 1.25, 4.3 + 0.59],
+            [1.25 - 0.76, 1.25, 4.3 + 0.59],
+        ],
+    )
+    if open_hh:
+        water_p = Atoms(
+            "OHH",
+            positions=[
+                [4.3, 1.25, 1.25],
+                [4.3 + 0.3, 1.25 + 1.1, 1.25],
+                [4.3 + 0.3, 1.25 - 1.1, 1.25],
+            ],
+        )
+        for hi in (1, 2):
+            d_r = float(np.linalg.norm(water_r.positions[hi] - water_r.positions[0]))
+            direction = water_p.positions[hi] - water_p.positions[0]
+            water_p.positions[hi] = water_p.positions[0] + d_r * (
+                direction / np.linalg.norm(direction)
+            )
+        pairs = [(8, 9), (8, 10)]
+    else:
+        water_p = water_r.copy()
+        pos = water_p.get_positions()
+        origin = pos[0].copy()
+        rot90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        pos = origin + (pos - origin) @ rot90.T
+        water_p.set_positions(pos + (np.array([4.3, 1.25, 1.25]) - pos[0]))
+        pairs = [(8, 9), (8, 10), (9, 10)]
+    a1, a2 = core.copy() + water_r, core.copy() + water_p
+    for atoms in (a1, a2):
+        atoms.set_constraint(FixBondLengths(pairs))
+    return a1, a2
+
+
+def make_ts_result_stub(
+    pair_id: str = "0_1",
+    *,
+    atoms: Atoms | None = None,
+    status: str = "success",
+    neb_converged: bool = True,
+    ts_energy: float = -0.5,
+    barrier_height: float = 0.5,
+    n_imaginary_modes: int | None = 1,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a minimal TS result dict for post-processing/checkpoint/runner tests."""
+    ts_atoms = (
+        atoms.copy()
+        if atoms is not None
+        else Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.0]])
+    )
+    res: dict[str, Any] = {
+        "pair_id": pair_id,
+        "status": status,
+        "neb_converged": neb_converged,
+        "n_images": 3,
+        "spring_constant": 0.1,
+        "reactant_energy": -1.0,
+        "product_energy": -0.9,
+        "ts_energy": ts_energy,
+        "barrier_height": barrier_height,
+        "barrier_forward": barrier_height,
+        "barrier_reverse": max(0.0, barrier_height - 0.1),
+        "n_imaginary_modes": n_imaginary_modes,
+        "saddle_verified": n_imaginary_modes == 1,
+        "error": None,
+        "transition_state": ts_atoms,
+    }
+    res.update(extra)
+    return res
+
+
+def stub_ts_search_run(
+    monkeypatch: pytest.MonkeyPatch,
+    minima_by_formula: dict[str, list[tuple[float, Atoms]]],
+    *,
+    pairs: list[tuple[int, int]] | Callable[..., list[tuple[int, int]]] | None = None,
+    find_ts: Callable[..., dict[str, Any]] | None = None,
+    stub_io: bool = True,
+) -> dict[str, Any]:
+    """Stub minima load, pair selection, calculator lookup, and serial NEB in ``ts_run_mod``."""
+    captured: dict[str, Any] = {"find_kwargs": {}, "pair_kwargs": {}}
+
+    def _default_find(_r: Atoms, _p: Atoms, _c: Any, **kw: Any) -> dict[str, Any]:
+        captured["find_kwargs"].update(kw)
+        return {
+            "status": "failed",
+            "pair_id": kw.get("pair_id", "stub"),
+            "error": "stub",
+            "neb_converged": False,
+        }
+
+    def _select(minima: Any, **kw: Any) -> list[tuple[int, int]]:
+        captured["pair_kwargs"].update(kw)
+        if callable(pairs):
+            return pairs(minima, **kw)
+        return [(0, 1)] if pairs is None else list(pairs)
+
+    monkeypatch.setattr(
+        ts_run_mod,
+        "load_minima_by_composition",
+        lambda *_a, **_k: dict(minima_by_formula),
+    )
+    monkeypatch.setattr(ts_run_mod, "select_structure_pairs", _select)
+    monkeypatch.setattr(ts_run_mod, "get_calculator_class", lambda _n: object)
+    monkeypatch.setattr(ts_run_mod, "find_transition_state", find_ts or _default_find)
+    if stub_io:
+        monkeypatch.setattr(
+            "scgo.ts_search.neb_execution.save_neb_result", lambda *_a, **_k: None
+        )
+        monkeypatch.setattr(
+            ts_run_mod, "save_transition_state_results", lambda *_a, **_k: None
+        )
+    return captured
 
 
 class StubNebRelaxer:

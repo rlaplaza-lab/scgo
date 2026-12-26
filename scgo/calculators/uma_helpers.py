@@ -29,6 +29,7 @@ from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
     infer_model_name_from_calculator,
+    missing_mlip_extra_msg,
     package_version_at_least,
 )
 
@@ -43,10 +44,7 @@ _UMA_REQUIRED_TASK: dict[str, str] = {
     "uma-s-1p2p1-ft-r2scan": "omat",
 }
 
-_MISSING_FAIRCHEM_MSG = (
-    "fairchem-core is not installed. Install with: pip install 'scgo[uma]' "
-    "(do not combine with the [mace] or [upet] extras in the same environment)."
-)
+_MISSING_FAIRCHEM_MSG = missing_mlip_extra_msg("fairchem-core", "uma")
 
 
 class UMA(InnerDelegatingCalculator):
@@ -105,7 +103,6 @@ class UMA(InnerDelegatingCalculator):
             _, calc = self._hessian_calc
             if hasattr(calc, "reset"):
                 calc.reset()
-            self._hessian_calc = None
 
     def get_hessian(
         self,
@@ -195,63 +192,14 @@ def ensure_fairchem_torchsim_pbc_compat() -> bool:
 def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
     if getattr(fti, "_scgo_pbc_070_patched", False):
         return True
-    orig = getattr(fti, "_simstate_to_atomicdata_batch", None)
-    if not callable(orig):
+    if not callable(getattr(fti, "_simstate_to_atomicdata_batch", None)):
         return False
-    has_file = getattr(fti, "__file__", None) is not None
-    if has_file and getattr(fti, "_scgo_pbc_070_checked", False):
-        return False
-    if has_file and package_version_at_least("fairchem-core", "2.27.0") is True:
-        fti._scgo_pbc_070_checked = True
-        return False
-
-    probe_cell = (
-        torch.eye(3, dtype=torch.float32).unsqueeze(0).expand(2, 3, 3).contiguous()
-    )
-    probe_pbc = torch.tensor(
-        [[False, False, False], [True, True, False]], dtype=torch.bool
-    )
-    from torch_sim.state import SimState  # type: ignore
-
-    probe_state: Any = SimState(
-        positions=torch.zeros((2, 3), dtype=torch.float32),
-        masses=torch.ones(2, dtype=torch.float32),
-        cell=probe_cell,
-        pbc=probe_pbc,
-        atomic_numbers=torch.tensor([1, 1], dtype=torch.long),
-        system_idx=torch.tensor([0, 1], dtype=torch.long),
-    )
-
-    needs_patch = False
-    try:
-        res = orig(probe_state, None, torch.float32)
-    except (RuntimeError, TypeError, AttributeError, ValueError, KeyError) as exc:
-        msg = str(exc).lower()
-        if isinstance(exc, RuntimeError) and (
-            "expand" in msg or "number of sizes" in msg
-        ):
-            needs_patch = True
-        elif getattr(fti, "__file__", None) is not None:
-            needs_patch = package_version_at_least("fairchem-core", "2.27.0") is False
-            if needs_patch:
-                logger.warning(
-                    "FairChem TorchSim PBC probe failed unexpectedly (%s); "
-                    "applying 2D-PBC compatibility patch for fairchem-core < 2.27.0",
-                    exc,
-                )
-            else:
-                logger.debug(
-                    "FairChem TorchSim PBC probe failed (%s); skipping compat patch",
-                    exc,
-                )
-    else:
-        pbc_out = getattr(res, "pbc", None)
-        if isinstance(pbc_out, torch.Tensor) and tuple(pbc_out.shape) != (2, 3):
-            needs_patch = True
-    if not needs_patch:
-        if has_file:
+    if getattr(fti, "__file__", None) is not None:
+        if getattr(fti, "_scgo_pbc_070_checked", False):
+            return False
+        if package_version_at_least("fairchem-core", "2.27.0") is not False:
             fti._scgo_pbc_070_checked = True
-        return False
+            return False
 
     def _simstate_to_atomicdata_batch_compat(
         sim_state: Any,
@@ -319,9 +267,12 @@ def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
             if key == "batch" or not isinstance(value, torch.Tensor):
                 continue
             cat_dims[key] = atomic_data_batch.__cat_dim__(key, value) or 0
-            if "index" in key or key == "cell_offsets":
+            if "index" in key:
                 slices[key] = [0] * (n_systems + 1)
                 cumsum[key] = [0, *n_atoms_cumsum]
+            elif key == "cell_offsets":
+                slices[key] = [0] * (n_systems + 1)
+                cumsum[key] = [0] * (n_systems + 1)
             elif key in ("cell", "pbc", "charge", "spin", "natoms", "nedges"):
                 slices[key] = list(range(n_systems + 1))
                 cumsum[key] = [0] * (n_systems + 1)

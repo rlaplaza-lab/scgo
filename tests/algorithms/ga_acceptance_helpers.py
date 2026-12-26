@@ -21,8 +21,6 @@ def make_gas_offspring_context(
     cell: list[float] | None = None,
     rng: np.random.Generator | None = None,
     use_adaptive: bool = False,
-    current_mutation_probability: float = 0.0,
-    operators_epoch: int = 0,
     fast_prefilter_enabled: bool = False,
     attach_emt: bool = False,
 ):
@@ -80,11 +78,8 @@ def make_gas_offspring_context(
         freeze_adsorbate_internal_geometry=False,
         adsorbate_fragment_templates=None,
         surface_config=None,
-        adaptive_config=adaptive_config,
-        current_mutation_probability=current_mutation_probability,
         operators_list=operators_list,
         name_map=name_map,
-        operators_epoch=operators_epoch,
         fast_prefilter_enabled=fast_prefilter_enabled,
     )
     return ctx, atoms_template, adaptive_config

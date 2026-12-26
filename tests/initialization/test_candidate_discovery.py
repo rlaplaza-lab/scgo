@@ -153,7 +153,7 @@ class TestDeduplicateSeedCandidates:
             (-1.0, a1.copy()),
             (-2.0, a2.copy()),
         ]
-        assert len(deduplicate_seed_candidates(entries)) >= 2
+        assert len(deduplicate_seed_candidates(entries)) == 3
 
 
 def test_db_candidate_cache_auto_invalidates_on_update(
@@ -346,3 +346,47 @@ def test_prefilter_handles_algorithm_and_date_tags_without_oom() -> None:
     assert _path_relevance_status(
         f"runs/Pt5_C{'9' * 5000}_searches/run_001/cluster.db", target
     ) == (True, True)
+
+
+def test_discover_all_candidates_caches_exact_on_sub_only_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pt2_atoms: Atoms,
+    pt3_atoms: Atoms,
+) -> None:
+    """include_exact=False populates both buckets so a follow-up include_exact=True hits cache."""
+    from scgo.utils.cache import get_global_cache
+    from tests.helpers import write_minima_db
+
+    sub_db = write_minima_db(
+        tmp_path / "Pt2_searches" / "run_001" / "ga_go.db", [(pt2_atoms.copy(), -5.0)]
+    )
+    exact_db = write_minima_db(
+        tmp_path / "Pt3_searches" / "run_001" / "ga_go.db", [(pt3_atoms.copy(), -9.0)]
+    )
+    assert sub_db.exists() and exact_db.exists()
+
+    get_global_cache().clear_namespace("composition")
+    load_calls = 0
+    real_load = candidate_discovery._load_db_candidates
+
+    def _spy_load(path: str, *, clone: bool = True):
+        nonlocal load_calls
+        load_calls += 1
+        return real_load(path, clone=clone)
+
+    monkeypatch.setattr(candidate_discovery, "_load_db_candidates", _spy_load)
+    glob_pat = str(tmp_path / "**" / "*.db")
+
+    sub1, exact1 = _discover_all_candidates(
+        ["Pt", "Pt", "Pt"], db_glob_pattern=glob_pat, include_exact=False
+    )
+    assert "Pt2" in sub1 and exact1 == {}
+    calls_after_first = load_calls
+    assert calls_after_first == 2
+
+    sub2, exact2 = _discover_all_candidates(
+        ["Pt", "Pt", "Pt"], db_glob_pattern=glob_pat, include_exact=True
+    )
+    assert "Pt2" in sub2 and "Pt3" in exact2
+    assert load_calls == calls_after_first

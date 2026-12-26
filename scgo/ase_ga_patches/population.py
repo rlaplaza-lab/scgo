@@ -106,41 +106,7 @@ def _pair_was_used(c1id: Any, c2id: Any, pairs: set[Any]) -> bool:
 
 
 class Population:
-    """Population class which maintains the current population
-    and proposes which candidates to pair together.
-
-    Parameters
-    ----------
-    data_connection: DataConnection object
-        ASE database connection for reading and writing candidates.
-
-    population_size: int
-        The number of candidates in the population.
-
-    comparator: Comparator object
-        this will tell if two configurations are equal.
-        Default compare atoms objects directly.
-
-    logfile: str
-        Text file that contains information about the population
-        The format is::
-
-            timestamp: generation(if available): id1,id2,id3...
-
-        Using this file greatly speeds up convergence checks.
-        Default None meaning that no file is written.
-
-    use_extinct: boolean
-        Set this to True if mass extinction and the extinct key
-        are going to be used. Default is False.
-
-    rng: Random number generator
-        Must be an instance of ``np.random.Generator`` or ``None``.
-
-    run_id: str or None
-        When given, only candidates tagged with this run_id are considered.
-
-    """
+    """Maintains the fittest unique GA population and proposes parent pairs."""
 
     def __init__(
         self,
@@ -389,7 +355,7 @@ class Population:
     def get_two_candidates(self, with_history=True):
         """Select two distinct parent candidates in O(1) via masked upper-triangle weights."""
         if len(self.pop) < 2:
-            self.update(_from_selection=True)
+            self.update(_write_log=False, _from_selection=True)
 
         n_pop = len(self.pop)
         if n_pop < 2:
@@ -475,34 +441,7 @@ class Population:
 
 
 class FitnessStrategyPopulation(Population):
-    """Population class with configurable fitness strategies.
-
-    Extends the base Population class to support different fitness calculation
-    strategies beyond simple energy minimization, with efficient diversity scoring.
-
-    Parameters
-    ----------
-    data_connection: DataConnection object
-        Database connection for population management.
-    population_size: int
-        Number of individuals in population.
-    fitness_strategy: str
-        Strategy name ("low_energy", "high_energy", "diversity").
-    diversity_scorer: DiversityScorer or None
-        Scorer for diversity calculations. Required for diversity strategy.
-    diversity_update_interval: int
-        Number of generations between reference updates (for diversity strategy).
-    comparator: Comparator object
-        Comparator for structure similarity checks.
-    logfile: str or None
-        Optional log file for population tracking.
-    use_extinct: bool
-        Whether to use extinct flag for mass extinction.
-    rng: Random number generator
-        Random number generator for stochastic operations.
-    run_id: str or None
-        When given, only candidates tagged with this run_id are considered.
-    """
+    """Population supporting ``low_energy``, ``high_energy``, and ``diversity`` strategies."""
 
     def __init__(
         self,

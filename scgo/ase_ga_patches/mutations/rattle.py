@@ -132,13 +132,9 @@ def _run_rattle_trials(
             if track_attempts:
                 operator.last_attempt_count = 0
             return None
-        if (
-            operator.use_tags
-            and operator._policy.has_adsorbate
-            and len(unique_tags) == 1
-        ):
+        if operator.use_tags and len(unique_tags) == 1:
             only_indices = np.flatnonzero(group_tags == unique_tags[0])
-            if len(only_indices) == n_mobile and int(orig_tags[only_indices[0]]) != 0:
+            if len(only_indices) == n_mobile and int(orig_tags[only_indices[0]]) > 0:
                 if track_attempts:
                     operator.last_attempt_count = 0
                 return None
@@ -233,12 +229,7 @@ def _run_scaled_rattle_trials(
                 pos,
                 group_index_map[tag_int],
                 sample_step(),
-                break_rigid=break_rigid
-                and (
-                    not operator.use_tags
-                    or not operator._policy.has_adsorbate
-                    or tag_int == 0
-                ),
+                break_rigid=break_rigid and (not operator.use_tags or tag_int <= 0),
             )
         return pos
 
@@ -249,45 +240,7 @@ def _run_scaled_rattle_trials(
 
 class RattleMutation(MutationOperator):
     descriptor = "RattleMutation"
-    """An implementation of the rattle mutation as described in:
-
-    R.L. Johnston Dalton Transactions, Vol. 22,
-    No. 22. (2003), pp. 4193-4207
-
-    Parameters
-    ----------
-    blmin: Dictionary defining the minimum distance between atoms
-        after the rattle.
-
-    n_top: Number of atoms optimized by the GA.
-
-    rattle_strength: Strength with which the atoms are moved; each
-        Cartesian component is displaced uniformly in
-        [-rattle_strength, rattle_strength).
-
-    rattle_prop: The probability with which each atom (or each tag group,
-        when use_tags is True) is rattled. One group is always rattled
-        per attempt, regardless of this probability.
-
-    test_dist_to_slab: whether to also make sure that the distances
-        between the atoms and the slab satisfy the blmin.
-
-    use_tags: if True, the atomic tags will be used to preserve
-        molecular identity. Same-tag atoms will then be
-        displaced collectively, so that the internal
-        geometry is preserved.
-
-    system_type: System type (e.g., "gas_cluster", "surface_cluster",
-        "gas_cluster_adsorbate", "surface_cluster_adsorbate").
-        Used to ensure physical validity of mutations.
-
-    rng: Random number generator
-        Must be an instance of ``np.random.Generator`` or ``None``.
-
-    verbose: bool
-        If True, forward verbose diagnostics to ASE (operator verbosity).
-
-    """
+    """Johnston-style rattle mutation with interleaved half-strength fallback and rigid-tag support."""
 
     def __init__(
         self,
@@ -396,12 +349,7 @@ class RattleMutation(MutationOperator):
                     pos,
                     group_index_map[tag_int],
                     step,
-                    break_rigid=break_rigid
-                    and (
-                        not self.use_tags
-                        or not self._policy.has_adsorbate
-                        or tag_int == 0
-                    ),
+                    break_rigid=break_rigid and (not self.use_tags or tag_int <= 0),
                 )
             return pos
 

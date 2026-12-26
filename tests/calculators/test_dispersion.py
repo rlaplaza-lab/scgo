@@ -16,6 +16,10 @@ from scgo.calculators.dispersion import (
     resolve_relaxer_dispersion_xc,
 )
 from scgo.exceptions import SCGOValidationError
+from tests.calculators.conftest import (
+    make_dummy_torchsim_model,
+    patch_release_gpu_memory,
+)
 
 
 @pytest.mark.parametrize(
@@ -194,25 +198,13 @@ def test_non_matpes_relaxer_rejects_r2scan_before_loading_weights():
 @pytest.mark.requires_mace
 def test_explicit_r2scan_wraps_a_caller_supplied_model():
     import torch
-    from torch_sim.models.interface import ModelInterface, SumModel
+    from torch_sim.models.interface import SumModel
 
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-    class _Tiny(ModelInterface):
-        def __init__(self) -> None:
-            super().__init__()
-            self._device = torch.device("cpu")
-            self._dtype = torch.float32
-            self._compute_stress = False
-            self._compute_forces = True
-
-        def forward(self, state, **kwargs):  # noqa: ANN001
-            del state, kwargs
-            return {}
-
     wrapped = TorchSimBatchRelaxer(
         device="cpu",
-        model=_Tiny(),
+        model=make_dummy_torchsim_model(dtype=torch.float32),
         mace_model_name=MATPES_R2SCAN_MODEL,
         dispersion_xc=R2SCAN_DISPERSION_XC,
         max_steps=1,
@@ -373,13 +365,7 @@ def test_r2scan_d3_hessian_releases_cuda_vram_on_error(
 
     from scgo.calculators import dispersion as disp
 
-    released: list[object] = []
-
-    def _record_release(*, device: object = None) -> str:
-        released.append(device)
-        return ""
-
-    monkeypatch.setattr(disp, "release_gpu_memory", _record_release)
+    released = patch_release_gpu_memory(monkeypatch, disp, return_value="")
 
     class _CudaErrorModel:
         device = "cuda:0"
@@ -399,7 +385,7 @@ def test_r2scan_d3_hessian_releases_cuda_vram_on_error(
         disp.r2scan_d3_hessian(
             Atoms("H", positions=[[0.0, 0.0, 0.0]]), _CudaErrorModel()
         )
-    assert released == ["cuda:0"]
+    assert released == [{"device": "cuda:0"}]
 
 
 def test_wrap_model_with_r2scan_d3_does_not_double_wrap(

@@ -444,3 +444,48 @@ def test_symmetrize_cluster_core_linear_dinfh_to_d2h() -> None:
     assert len(sym_atoms) == 3
     assert rms < 1e-6
     assert sym_info.point_group == "Dinfh"
+
+
+def test_validate_structure_does_not_mutate_positions_on_invalid_layout() -> None:
+    """Invalid slab prefix or mobile symbols raise BEFORE in-place point-group symmetrization."""
+    from scgo.system_types import (
+        AdsorbateDefinition,
+        validate_structure_for_system_type,
+    )
+    from tests.helpers import make_pt111_surface_config
+
+    perturbed = pt4_td_atoms()
+    perturbed.positions[0] += [0.012, -0.008, 0.006]
+    # 1. Invalid mobile symbols for gas_cluster_adsorbate: must not rewrite perturbed positions.
+    before_gas = perturbed.get_positions().copy()
+    with pytest.raises(SCGOValidationError, match="Mobile symbols mismatch"):
+        validate_structure_for_system_type(
+            perturbed,
+            system_type="gas_cluster_adsorbate",
+            adsorbate_definition=AdsorbateDefinition(
+                core_symbols=["Pt", "Pt", "Pt"], adsorbate_symbols=["O"]
+            ),
+            validation=StructureValidationPolicy(
+                target_point_group="Td", symmetry_tol=1e-3, symmetry_rmsd_max=0.05
+            ),
+            rewrite_point_group=True,
+        )
+    np.testing.assert_array_equal(perturbed.get_positions(), before_gas)
+
+    # 2. Invalid slab prefix on surface_cluster: must not rewrite positions.
+    cfg = make_pt111_surface_config(size=(2, 2, 1), vacuum=8.0)
+    bad_slab = cfg.slab.copy()
+    bad_slab.symbols[0] = "Au"
+    combined = bad_slab + perturbed.copy()
+    before_surf = combined.get_positions().copy()
+    with pytest.raises(SCGOValidationError, match="Slab-first ordering contract"):
+        validate_structure_for_system_type(
+            combined,
+            system_type="surface_cluster",
+            surface_config=cfg,
+            validation=StructureValidationPolicy(
+                target_point_group="Td", symmetry_tol=1e-3, symmetry_rmsd_max=0.05
+            ),
+            rewrite_point_group=True,
+        )
+    np.testing.assert_array_equal(combined.get_positions(), before_surf)

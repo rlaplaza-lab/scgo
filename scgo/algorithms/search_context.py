@@ -23,7 +23,7 @@ from scgo.database import (
     database_retry,
 )
 from scgo.database.sync import PRESET_HPC
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.metadata.atoms import filter_by_tags, get_tag, set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.symmetry.policy import enforce_exact_symmetry, resolve_active_point_group
@@ -48,8 +48,10 @@ from scgo.utils.comparators import (
 from scgo.utils.diversity_scorer import DiversityScorer
 from scgo.utils.fitness_strategies import (
     FitnessStrategy,
+    calculate_fitness,
     get_fitness_from_atoms,
     resolve_fitness_strategy,
+    set_fitness_in_atoms,
 )
 from scgo.utils.helpers import extract_minima_from_database
 from scgo.utils.logging import get_logger, log_info_v
@@ -146,6 +148,129 @@ def validate_and_resolve_run_context(
     )
 
 
+@dataclass(frozen=True)
+class SurfacePartitionPlan:
+    """Resolved slab/mobile split shared by BH and GA setup."""
+
+    surface_config: SurfaceSystemConfig | None
+    n_slab: int
+    n_fixed: int
+    n_mobile_slab: int
+    n_slab_deposit: int | None
+    search_composition: list[str]
+    deposit_composition: list[str]
+
+
+def resolve_surface_search_partition(
+    *,
+    system_type: SystemType,
+    policy: SystemPolicy,
+    surface_config: SurfaceSystemConfig | None,
+    composition: Sequence[str],
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    n_slab: int = 0,
+    atoms: Atoms | None = None,
+    prepare_slab_config: bool = False,
+) -> SurfacePartitionPlan:
+    """Resolve slab counts and mobile/deposit compositions for BH and GA."""
+    all_syms = list(atoms.get_chemical_symbols()) if atoms is not None else None
+    if not policy.uses_surface:
+        comp = all_syms if all_syms is not None else list(composition)
+        return SurfacePartitionPlan(None, 0, 0, 0, None, comp, list(comp))
+
+    eff_cfg = surface_config
+    n_mobile_slab = 0
+    if policy.slab_is_search_target:
+        if eff_cfg is None:
+            raise SCGOValidationError(
+                f"system_type={system_type!r} requires surface_config."
+            )
+        from scgo.surface.partition import (
+            prepare_slab_search_surface_config,
+            resolve_slab_search_partition,
+        )
+
+        if prepare_slab_config:
+            eff_cfg, part = prepare_slab_search_surface_config(eff_cfg)
+        else:
+            part = resolve_slab_search_partition(eff_cfg)
+        eff_n_slab = len(eff_cfg.slab)
+        n_fixed, n_mobile_slab = int(part.n_fixed), int(part.n_mobile_slab)
+        if all_syms is not None:
+            search_comp, deposit_comp = all_syms[n_fixed:], all_syms[eff_n_slab:]
+        else:
+            from scgo.system_types.composition import resolve_search_mobile_composition
+
+            search_comp = resolve_search_mobile_composition(
+                system_type=system_type,
+                composition=list(composition),
+                surface_config=eff_cfg,
+                adsorbate_definition=adsorbate_definition,
+            )
+            deposit_comp = (
+                [str(s) for s in adsorbate_definition.adsorbate_symbols]
+                if (policy.has_adsorbate and adsorbate_definition is not None)
+                else []
+            )
+    else:
+        if n_slab <= 0 and eff_cfg is None:
+            raise SCGOValidationError(
+                "Surface system type requires n_slab > 0 or surface_config."
+            )
+        eff_n_slab = int(n_slab) if n_slab > 0 else len(eff_cfg.slab)  # type: ignore[union-attr]
+        n_fixed = eff_n_slab
+        search_comp = all_syms[n_fixed:] if all_syms is not None else list(composition)
+        deposit_comp = list(search_comp)
+
+    n_slab_deposit = resolve_validation_n_slab_deposit(
+        system_type,
+        surface_config=eff_cfg,
+        n_fixed=n_fixed if policy.slab_is_search_target else None,
+    )
+    return SurfacePartitionPlan(
+        eff_cfg,
+        eff_n_slab,
+        n_fixed,
+        n_mobile_slab,
+        n_slab_deposit,
+        search_comp,
+        deposit_comp,
+    )
+
+
+def resolve_frozen_core_template(
+    *,
+    reference_core: Atoms | None,
+    adsorbate_definition: AdsorbateDefinition | None,
+    surface_mode: bool,
+    slab_ref: Atoms | None,
+    relax_bare_core: typing.Callable[[list[str]], tuple[float, Atoms]],
+    skip_single_atom_relax: bool = False,
+) -> Atoms | None:
+    """Resolve and validate the frozen nanoparticle core template for BH/GA."""
+    from scgo.cluster_adsorbate.constraints import resolve_reference_core_atoms
+
+    if adsorbate_definition is None or not adsorbate_definition.core_symbols:
+        raise SCGOValidationError(
+            "freeze_core_geometry=True requires an adsorbate_definition with non-empty core_symbols."
+        )
+    core_symbols = [str(s) for s in adsorbate_definition.core_symbols]
+    if reference_core is not None:
+        return resolve_reference_core_atoms(
+            reference_core,
+            core_symbols=core_symbols,
+            slab_ref=slab_ref if surface_mode else None,
+        )
+    if skip_single_atom_relax and len(core_symbols) < 2:
+        return None
+    energy, relaxed_core = relax_bare_core(core_symbols)
+    if is_failed_relaxation(energy, relaxed_core):
+        raise SCGORuntimeError(
+            f"freeze_core_geometry=True failed to relax bare core template (energy={energy!r})."
+        )
+    return relaxed_core
+
+
 def resolve_auto_relax_budget(
     niter_local_relaxation: int | str,
     *,
@@ -162,18 +287,15 @@ def resolve_auto_relax_budget(
         from scgo.utils.search_budget import auto_niter_local_relaxation
 
         policy = get_system_policy(system_type)
-        slab_cfg = (
-            surface_config if isinstance(surface_config, SurfaceSystemConfig) else None
-        )
         comp_list = list(composition)
         mob_comp = (
             resolve_search_mobile_composition(
                 system_type=system_type,
                 composition=comp_list,
-                surface_config=slab_cfg,
+                surface_config=surface_config,
                 adsorbate_definition=adsorbate_definition,
             )
-            if (slab_cfg is not None or not policy.slab_is_search_target)
+            if (surface_config is not None or not policy.slab_is_search_target)
             else comp_list
         )
         resolved = auto_niter_local_relaxation(
@@ -189,6 +311,83 @@ def resolve_auto_relax_budget(
     result = int(niter_local_relaxation)
     validate_positive("niter_local_relaxation", result, strict=True)
     return result
+
+
+def resolve_auto_search_budgets(
+    *,
+    algorithm: typing.Literal["bh", "ga"],
+    niter: int | str,
+    niter_local_relaxation: int | str,
+    composition: Sequence[str],
+    system_type: SystemType,
+    fmax: float,
+    surface_config: SurfaceSystemConfig | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    population_size: int | str | None = None,
+    min_surface_steps: int | None = None,
+    n_slab: int = 0,
+) -> tuple[int, int, int]:
+    """Resolve ``'auto'`` iteration, population, and local-relaxation budgets."""
+    comp_list = list(composition)
+    if algorithm == "bh":
+        policy = get_system_policy(system_type)
+        eff_slab = (
+            n_slab
+            if n_slab > 0
+            else (len(surface_config.slab) if surface_config is not None else 0)
+        )
+        budget_comp = (
+            []
+            if (policy.slab_is_search_target and not policy.has_adsorbate)
+            else (comp_list[eff_slab:] if policy.uses_surface else comp_list)
+        )
+        pop_out = 0
+        if is_auto_sentinel(niter, include_none=False):
+            from scgo.utils.search_budget import bh_auto_budget
+
+            niter = bh_auto_budget(
+                budget_comp,
+                system_type=system_type,
+                surface_config=surface_config,
+                adsorbate_definition=adsorbate_definition,
+            )
+    else:
+        if population_size is None:
+            raise SCGOValidationError(
+                "population_size is required for GA budget resolution."
+            )
+        budget_comp = comp_list
+        if is_auto_sentinel(niter, include_none=False) or is_auto_sentinel(
+            population_size, include_none=False
+        ):
+            from scgo.utils.search_budget import ga_auto_budget
+
+            auto_pop, auto_gen = ga_auto_budget(
+                budget_comp,
+                system_type=system_type,
+                surface_config=surface_config,
+                adsorbate_definition=adsorbate_definition,
+            )
+            if is_auto_sentinel(niter, include_none=False):
+                niter = auto_gen
+            if is_auto_sentinel(population_size, include_none=False):
+                population_size = auto_pop
+        validate_integer("population_size", population_size)
+        pop_out = int(population_size)
+
+    validate_integer("niter", niter)
+    niter_int = int(niter)
+    validate_positive("niter", niter_int, strict=True)
+    relax_int = resolve_auto_relax_budget(
+        niter_local_relaxation,
+        composition=budget_comp or comp_list,
+        system_type=system_type,
+        fmax=float(fmax),
+        surface_config=surface_config,
+        adsorbate_definition=adsorbate_definition,
+        min_surface_steps=min_surface_steps,
+    )
+    return niter_int, relax_int, pop_out
 
 
 def validate_ga_common_params(
@@ -636,6 +835,7 @@ def sort_minima_by_fitness(
     logger: typing.Any,
     *,
     verbosity: int = 1,
+    diversity_scorer: DiversityScorer | None = None,
 ) -> None:
     """Sort *all_minima* by fitness in place (no-op for ``low_energy``)."""
     fitness_strategy = FitnessStrategy(
@@ -643,6 +843,18 @@ def sort_minima_by_fitness(
     )
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
+        if (
+            fitness_strategy == FitnessStrategy.DIVERSITY
+            and diversity_scorer is not None
+        ):
+            for energy, atoms in all_minima:
+                fitness = calculate_fitness(
+                    energy=energy,
+                    atoms=atoms,
+                    strategy=fitness_strategy,
+                    diversity_scorer=diversity_scorer,
+                )
+                set_fitness_in_atoms(atoms, fitness, fitness_strategy)
 
         def _fitness_key(item: tuple[float, Atoms]) -> float:
             val = get_fitness_from_atoms(item[1], default=-float("inf"))

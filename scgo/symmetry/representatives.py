@@ -263,6 +263,12 @@ def _displace_along_free_axes(
     ) -> np.ndarray | None:
         if reconstruct_fn is None or full_core_pos is None or len(full_core_pos) < 2:
             return None
+        try:
+            base_full = np.asarray(reconstruct_fn(out), dtype=np.float64)
+        except RuntimeError:
+            return None
+        if len(base_full) < 2:
+            return None
         q_draws: list[float] = []
         col_list: list[np.ndarray] = []
         site_map: list[tuple[int, np.ndarray]] = []
@@ -275,12 +281,12 @@ def _displace_along_free_axes(
                     full_pert = np.asarray(reconstruct_fn(pert), dtype=np.float64)
                 except RuntimeError:
                     return None
-                col_list.append((full_pert - full_core_pos).ravel())
+                col_list.append((full_pert - base_full).ravel())
                 site_map.append((site_idx, e_vec))
         if not col_list:
             return None
         j_full = np.column_stack(col_list)
-        u_rig = _rigid_tangent_basis(full_core_pos)
+        u_rig = _rigid_tangent_basis(base_full)
         j_int = j_full - u_rig @ (u_rig.T @ j_full) if u_rig.shape[1] > 0 else j_full
         _uj, sj, vjt = np.linalg.svd(j_int, full_matrices=False)
         keep = sj > 1e-6
@@ -508,68 +514,6 @@ def displace_core_representatives_along_free_axes(
         )
     except SCGOValidationError:
         return None
-
-
-def _match_reps_by_element_and_shell(
-    pos_a: np.ndarray,
-    zs_a: Sequence[int],
-    reps_a: Sequence[int],
-    pos_b: np.ndarray,
-    zs_b: Sequence[int],
-    reps_b: Sequence[int],
-    *,
-    mults_a: Sequence[int] | None = None,
-    mults_b: Sequence[int] | None = None,
-    radii_a: Sequence[float] | np.ndarray | None = None,
-    radii_b: Sequence[float] | np.ndarray | None = None,
-) -> list[int] | None:
-    """Permute ``reps_b`` to match ``reps_a`` by ``(Z, orbit multiplicity, radius)``.
-
-    Returns the reordered ``reps_b`` indices, or ``None`` when the multisets of
-    ``(Z, multiplicity)`` cannot be paired one-to-one.
-    """
-    n_reps = len(reps_a)
-    if n_reps != len(reps_b) or n_reps == 0:
-        return None
-    if mults_a is not None and len(mults_a) != n_reps:
-        return None
-    if mults_b is not None and len(mults_b) != n_reps:
-        return None
-    ma = [int(m) for m in mults_a] if mults_a is not None else [1] * n_reps
-    mb = [int(m) for m in mults_b] if mults_b is not None else [1] * n_reps
-
-    if radii_a is not None and len(radii_a) == n_reps:
-        ra_list = [float(r) for r in radii_a]
-    else:
-        com_a = pos_a.mean(axis=0)
-        ra_list = [float(np.linalg.norm(pos_a[int(i)] - com_a)) for i in reps_a]
-    if radii_b is not None and len(radii_b) == n_reps:
-        rb_list = [float(r) for r in radii_b]
-    else:
-        com_b = pos_b.mean(axis=0)
-        rb_list = [float(np.linalg.norm(pos_b[int(i)] - com_b)) for i in reps_b]
-
-    buckets_a: dict[tuple[int, int], list[tuple[float, int]]] = {}
-    buckets_b: dict[tuple[int, int], list[tuple[float, int]]] = {}
-    for k in range(n_reps):
-        key_a = (int(zs_a[int(reps_a[k])]), ma[k])
-        buckets_a.setdefault(key_a, []).append((ra_list[k], k))
-        key_b = (int(zs_b[int(reps_b[k])]), mb[k])
-        buckets_b.setdefault(key_b, []).append((rb_list[k], int(reps_b[k])))
-
-    if buckets_a.keys() != buckets_b.keys():
-        return None
-
-    matched = [0] * n_reps
-    for key, items_a in buckets_a.items():
-        items_b = buckets_b[key]
-        if len(items_a) != len(items_b):
-            return None
-        items_a.sort(key=lambda t: t[0])
-        items_b.sort(key=lambda t: t[0])
-        for (_ra, idx_a), (_rb, rep_b) in zip(items_a, items_b, strict=True):
-            matched[idx_a] = rep_b
-    return matched
 
 
 def _first_geometry_ok_blend(
@@ -944,36 +888,41 @@ def _match_and_align_finite_au(
     *,
     mults_a: Sequence[int] | None = None,
     mults_b: Sequence[int] | None = None,
-    radii_a: Sequence[float] | np.ndarray | None = None,
-    radii_b: Sequence[float] | np.ndarray | None = None,
     ops_a: np.ndarray | None = None,
     ops_b: np.ndarray | None = None,
     center_a: np.ndarray | None = None,
     center_b: np.ndarray | None = None,
     min_reps: int = 1,
 ) -> tuple[list[int], np.ndarray] | None:
-    """Match finite-group AU representatives and align B onto A when ops are given."""
+    """Match finite-group AU reps by ``(Z, multiplicity)`` and align B onto A."""
     reps_a_list = [int(i) for i in reps_a]
-    if len(reps_a_list) < min_reps or len(reps_a_list) != len(reps_b):
+    n_reps = len(reps_a_list)
+    if n_reps < min_reps or n_reps != len(reps_b):
         return None
-    m_a = mults_a if mults_a is not None and len(mults_a) == len(reps_a_list) else None
-    m_b = mults_b if mults_b is not None and len(mults_b) == len(reps_b) else None
-    r_a = radii_a if radii_a is not None and len(radii_a) == len(reps_a_list) else None
-    r_b = radii_b if radii_b is not None and len(radii_b) == len(reps_b) else None
-    matched_b = _match_reps_by_element_and_shell(
-        pos_a,
-        zs_a,
-        reps_a_list,
-        pos_b,
-        zs_b,
-        reps_b,
-        mults_a=m_a,
-        mults_b=m_b,
-        radii_a=r_a,
-        radii_b=r_b,
-    )
-    if matched_b is None:
+    if mults_a is not None and len(mults_a) != n_reps:
         return None
+    if mults_b is not None and len(mults_b) != n_reps:
+        return None
+    m_a = [int(m) for m in mults_a] if mults_a is not None else [1] * n_reps
+    m_b = [int(m) for m in mults_b] if mults_b is not None else [1] * n_reps
+
+    buckets_a: dict[tuple[int, int], list[int]] = {}
+    buckets_b: dict[tuple[int, int], list[int]] = {}
+    for k in range(n_reps):
+        buckets_a.setdefault((int(zs_a[reps_a_list[k]]), m_a[k]), []).append(k)
+        rb = int(reps_b[k])
+        buckets_b.setdefault((int(zs_b[rb]), m_b[k]), []).append(rb)
+    if buckets_a.keys() != buckets_b.keys():
+        return None
+
+    matched_b = [0] * n_reps
+    for key, idxs_a in buckets_a.items():
+        idxs_b = buckets_b[key]
+        if len(idxs_a) != len(idxs_b):
+            return None
+        for k_a, rep_b in zip(idxs_a, idxs_b, strict=True):
+            matched_b[k_a] = rep_b
+
     if ops_a is not None and ops_b is not None:
         aligned_b = _align_matched_reps(
             pos_b,
@@ -985,7 +934,7 @@ def _match_and_align_finite_au(
             center_a=center_a,
             center_b=center_b,
             zs_a=zs_a,
-            mults_a=m_a,
+            mults_a=m_a if mults_a is not None else None,
             zs_b=zs_b,
         )
         return reps_a_list, aligned_b

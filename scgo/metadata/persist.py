@@ -97,37 +97,25 @@ def _select_matching_row(
     return None
 
 
-def _needs_mark_transaction(db: Any, db_updates: list[dict[str, Any]]) -> bool:
-    """Cheap read-only check before opening an IMMEDIATE write transaction."""
+def _has_marked_final_minima(db: Any) -> bool:
+    """Cheap read-only check before opening a write transaction for clear-only DBs."""
     from scgo.database.sync import database_retry
-
-    final_ids = [u["final_id"] for u in db_updates]
 
     def _check() -> bool:
         with db.c.managed_connection() as conn:
-            kvp = SYSTEMS_JSON_COLUMN
-            if (
+            return (
                 conn.execute(
                     f"SELECT 1 FROM systems "
-                    f"WHERE json_extract({kvp}, '$.final_unique_minimum') = 1 "
+                    f"WHERE json_extract({SYSTEMS_JSON_COLUMN}, '$.final_unique_minimum') = 1 "
                     "LIMIT 1"
                 ).fetchone()
                 is not None
-            ):
-                return True
-            if not final_ids:
-                return False
-            rows_by_fid = _fetch_rows_by_final_ids(conn, kvp=kvp, final_ids=final_ids)
-            return any(
-                _select_matching_row(rows_by_fid.get(u["final_id"], []), u["run_id"])
-                is not None
-                for u in db_updates
             )
 
     return bool(
         database_retry(
             _check,
-            operation_name="check pending final minima updates",
+            operation_name="check pending final minima clears",
         )
     )
 
@@ -277,7 +265,7 @@ def mark_final_minima_in_db(
         )
         try:
             with get_connection(db_path) as db:
-                if not _needs_mark_transaction(db, db_updates):
+                if not db_updates and not _has_marked_final_minima(db):
                     continue
 
                 def _mark_rows(
@@ -298,7 +286,7 @@ def mark_final_minima_in_db(
                             rows_by_fid.get(update["final_id"], []),
                             update["run_id"],
                         )
-                        if row_id is None:
+                        if row_id is None or row_id in kept_row_ids:
                             continue
 
                         kept_row_ids.add(row_id)

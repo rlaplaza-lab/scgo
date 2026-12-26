@@ -12,7 +12,6 @@ from ase.constraints import FixBondLengths
 from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.system_types import (
-    StructureValidationPolicy,
     get_system_policy,
     validate_structure_for_system_type,
 )
@@ -77,15 +76,7 @@ def prepare_neb_endpoints(
             and int(neb_cfg.n_slab) < n_slab_full
         ):
             n_slab_deposit = int(neb_cfg.n_slab)
-    validation = StructureValidationPolicy(
-        connectivity_factor=neb_cfg.connectivity_factor,
-        cluster_adsorbate_config=neb_cfg.cluster_adsorbate_config,
-        allow_cluster_fragmentation=neb_cfg.allow_cluster_fragmentation,
-        allow_adsorbate_surface_detachment=neb_cfg.allow_adsorbate_surface_detachment,
-        enforce_adsorbate_subgraph_integrity=neb_cfg.enforce_adsorbate_subgraph_integrity,
-        binding_penetration_tolerance_a=neb_cfg.binding_penetration_tolerance_a,
-        n_slab_deposit=n_slab_deposit,
-    )
+    validation = neb_cfg.to_validation_policy(n_slab_deposit=n_slab_deposit)
     for ep in (react, prod):
         validate_structure_for_system_type(
             ep,

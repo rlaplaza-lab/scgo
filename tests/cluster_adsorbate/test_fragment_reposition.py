@@ -5,15 +5,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 from ase.constraints import FixAtoms
 from numpy.random import default_rng
 
+import scgo.cluster_adsorbate.detach as detach_mod
 import scgo.cluster_adsorbate.reposition as reposition_mod
 from scgo.algorithms.partition_metadata import apply_mobile_core_ads_tags
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+from scgo.cluster_adsorbate.detach import FragmentDetachMutation
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
-from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.surface.presets import make_n_doped_graphite_surface_config
 from scgo.system_types import (
@@ -21,19 +21,11 @@ from scgo.system_types import (
     StructureValidationPolicy,
     validate_minimum_structure,
 )
-from tests.helpers import oh_template
+from tests.helpers import blmin_for_atoms, build_pt111_slab, oh_template, pt3_triangle
 
 
 def _pt3_oh_system() -> tuple[Atoms, Atoms]:
-    core = Atoms(
-        "Pt3",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.5, 0.0, 0.0],
-            [1.25, 2.165, 0.0],
-        ],
-        pbc=False,
-    )
+    core = pt3_triangle()
     oh = Atoms("OH", positions=[[1.25, 1.0, 2.0], [1.25, 1.0, 2.96]], pbc=False)
     combined = core + oh
     combined.set_cell([20, 20, 20])
@@ -43,52 +35,46 @@ def _pt3_oh_system() -> tuple[Atoms, Atoms]:
 
 
 def test_fragment_reposition_preserves_bond_length() -> None:
-    combined, oh_template = _pt3_oh_system()
-    template_bond = float(
-        np.linalg.norm(oh_template.positions[1] - oh_template.positions[0])
-    )
+    combined, oh_tmpl = _pt3_oh_system()
     ads_def = AdsorbateDefinition(
         core_symbols=["Pt", "Pt", "Pt"],
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    blmin = build_blmin_from_zs(combined.numbers, ratio=0.7)
     op = FragmentRepositionMutation(
-        blmin,
+        blmin_for_atoms(combined, ratio=0.7),
         len(combined),
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads_def,
-        fragment_templates=[oh_template],
+        fragment_templates=[oh_tmpl],
         rng=default_rng(3),
     )
-    for seed in range(30):
+    successes = 0
+    for seed in range(10):
         op.rng = default_rng(seed)
         out = op.mutate(combined)
         if out is None:
             continue
-        o_pos = out.positions[3]
-        h_pos = out.positions[4]
-        bond = float(np.linalg.norm(h_pos - o_pos))
-        assert abs(bond - template_bond) < 1e-6
+        successes += 1
+        assert out.get_distance(3, 4) == pytest.approx(0.96, abs=1e-6)
         assert not np.allclose(out.positions, combined.positions)
-        return
-    raise AssertionError("fragment_reposition did not succeed within 30 seeds")
+    assert successes >= 8, f"Low gas reposition rate: {successes}/10"
 
 
 def test_fragment_reposition_changes_relative_pose(monkeypatch) -> None:
-    combined, oh_template = _pt3_oh_system()
+    combined, oh_tmpl = _pt3_oh_system()
     ads_def = AdsorbateDefinition(
         core_symbols=["Pt", "Pt", "Pt"],
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    blmin = build_blmin_from_zs(combined.numbers, ratio=0.7)
+    blmin = blmin_for_atoms(combined, ratio=0.7)
     op = FragmentRepositionMutation(
         blmin,
         len(combined),
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads_def,
-        fragment_templates=[oh_template],
+        fragment_templates=[oh_tmpl],
         rng=default_rng(11),
     )
     out = op.mutate(combined)
@@ -110,7 +96,7 @@ def test_fragment_reposition_changes_relative_pose(monkeypatch) -> None:
         len(combined),
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads_def,
-        fragment_templates=[oh_template],
+        fragment_templates=[oh_tmpl],
         cluster_adsorbate_config=ca,
         rng=default_rng(0),
     )
@@ -119,7 +105,7 @@ def test_fragment_reposition_changes_relative_pose(monkeypatch) -> None:
 
 
 def test_fragment_reposition_does_not_move_core_on_surface() -> None:
-    slab = fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
+    slab = build_pt111_slab(size=(4, 4, 2), vacuum=6.0, pbc=(True, True, False))
     n_slab = len(slab)
     z_top = float(np.max(slab.positions[:, 2]))
     xy = np.mean(slab.positions[:, :2], axis=0)
@@ -142,57 +128,53 @@ def test_fragment_reposition_does_not_move_core_on_surface() -> None:
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    oh = oh_template()
     op = FragmentRepositionMutation(
-        build_blmin_from_zs(full.numbers, ratio=0.7),
+        blmin_for_atoms(full, ratio=0.7),
         n_top=5,
         system_type="surface_cluster_adsorbate",
         adsorbate_definition=ads_def,
-        fragment_templates=[oh],
+        fragment_templates=[oh_template()],
         rng=default_rng(3),
     )
     core_parent = full.positions[n_slab : n_slab + 3].copy()
-    for seed in range(40):
+    successes = 0
+    for seed in range(10):
         op.rng = default_rng(seed)
         out = op.mutate(full)
         if out is None:
             continue
+        successes += 1
         np.testing.assert_allclose(
             out.positions[n_slab : n_slab + 3], core_parent, atol=1e-12
         )
         assert not np.allclose(
             out.positions[n_slab + 3 :], full.positions[n_slab + 3 :]
         )
-        return
-    raise AssertionError("fragment_reposition did not succeed within 40 seeds")
+    assert successes >= 8, f"Low surface reposition rate: {successes}/10"
 
 
 def test_fragment_reposition_invalid_n_top_returns_none() -> None:
-    combined, oh_template = _pt3_oh_system()
+    combined, oh_tmpl = _pt3_oh_system()
     ads_def = AdsorbateDefinition(
         core_symbols=["Pt", "Pt", "Pt"],
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    blmin = build_blmin_from_zs(combined.numbers, ratio=0.7)
+    blmin = blmin_for_atoms(combined, ratio=0.7)
     for bad_n_top in (0, -1, len(combined) + 1):
         op = FragmentRepositionMutation(
             blmin,
             bad_n_top,
             system_type="gas_cluster_adsorbate",
             adsorbate_definition=ads_def,
-            fragment_templates=[oh_template],
+            fragment_templates=[oh_tmpl],
             rng=default_rng(0),
         )
         assert op.mutate(combined) is None
 
 
 def test_fragment_reposition_rejects_cross_fragment_bonding(monkeypatch) -> None:
-    core = Atoms(
-        "Pt3",
-        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.165, 0.0]],
-        pbc=False,
-    )
+    core = pt3_triangle()
     oh = Atoms("OH", positions=[[1.25, 0.7, 1.9], [1.25, 0.7, 2.86]], pbc=False)
     h_atom = Atoms("H", positions=[[0.0, 0.0, -1.7]], pbc=False)
     combined = core + oh + h_atom
@@ -207,9 +189,8 @@ def test_fragment_reposition_rejects_cross_fragment_bonding(monkeypatch) -> None
         adsorbate_symbols=["O", "H", "H"],
         adsorbate_fragment_lengths=[2, 1],
     )
-    blmin = build_blmin_from_zs(combined.numbers, ratio=0.7)
     op = FragmentRepositionMutation(
-        blmin,
+        blmin_for_atoms(combined, ratio=0.7),
         len(combined),
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads_def,
@@ -266,7 +247,7 @@ def test_fragment_reposition_succeeds_on_surface_adsorbate_graphite_omitted_leng
         adsorbate_fragment_lengths=[],
     )
     op = FragmentRepositionMutation(
-        build_blmin_from_zs(parent.numbers, ratio=0.7),
+        blmin_for_atoms(parent, ratio=0.7),
         n_top=part.n_mobile_slab + 2,
         system_type="surface_adsorbate",
         adsorbate_definition=ads_def,
@@ -275,11 +256,13 @@ def test_fragment_reposition_succeeds_on_surface_adsorbate_graphite_omitted_leng
     )
 
     slab_parent = parent.positions[:n_slab].copy()
-    for seed in range(25):
+    successes = 0
+    for seed in range(10):
         op.rng = default_rng(seed)
         out = op.mutate(parent)
         if out is None:
             continue
+        successes += 1
         np.testing.assert_allclose(out.positions[:n_slab], slab_parent, atol=1e-12)
         assert not np.allclose(out.positions[n_slab:], parent.positions[n_slab:])
         assert out.get_distance(n_slab, n_slab + 1, mic=True) == pytest.approx(
@@ -293,15 +276,11 @@ def test_fragment_reposition_succeeds_on_surface_adsorbate_graphite_omitted_leng
             adsorbate_definition=ads_def,
             validation=StructureValidationPolicy(n_slab_deposit=part.n_fixed),
         )
-        return
-    raise AssertionError(
-        "FragmentRepositionMutation did not succeed on graphite surface_adsorbate within 25 seeds"
-    )
+    assert successes >= 7, f"Low graphite surface_adsorbate rate: {successes}/10"
 
 
 def test_fragment_reposition_mutation_adsorbate_only_on_fixed_slab() -> None:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=10.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=10.0, pbc=(True, True, False))
     slab.set_constraint(FixAtoms(indices=list(range(len(slab)))))
     z_top = float(slab.positions[:, 2].max())
     ads = Atoms("CO", positions=[[0.0, 0.0, z_top + 1.85], [0.0, 0.0, z_top + 3.0]])
@@ -330,32 +309,22 @@ def test_fragment_reposition_mutation_adsorbate_only_on_fixed_slab() -> None:
     assert float(np.max(disp)) > 1e-2
 
 
-def test_fragment_reposition_forwards_layer_cluster_threshold(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("op_kind", ["reposition", "detach"])
+def test_fragment_mutations_forward_layer_threshold_and_height_min(
+    monkeypatch: pytest.MonkeyPatch, op_kind: str
 ) -> None:
-    """Custom layer_cluster_threshold_ang is forwarded to layer, cutoff, and deposit helpers."""
+    """Both FragmentRepositionMutation and FragmentDetachMutation forward threshold & adsorption_height_min."""
     import scgo.cluster_adsorbate._fragment_mutation as frag_mut_mod
 
-    cfg, part = prepare_slab_search_surface_config(
-        make_n_doped_graphite_surface_config(
-            slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
-        )
-    )
-    n_slab = len(cfg.slab)
-    z_top = float(np.max(cfg.slab.positions[:, 2]))
-    xy = cfg.slab.positions[part.n_fixed, :2]
-    parent = cfg.slab.copy() + Atoms(
-        "OH",
-        positions=[[xy[0], xy[1], z_top + 1.5], [xy[0], xy[1], z_top + 2.46]],
-        cell=cfg.slab.cell,
-        pbc=cfg.slab.pbc,
-    )
-    tags = np.zeros(len(parent), dtype=int)
-    tags[n_slab:] = 1
-    parent.set_tags(tags)
-    seen: dict[str, list[object]] = {"layer": [], "cutoff": [], "validate": []}
+    seen: dict[str, list[object]] = {
+        "layer": [],
+        "cutoff": [],
+        "height_min": [],
+        "validate": [],
+    }
+    layer_mod = reposition_mod if op_kind == "reposition" else detach_mod
     for key, mod, attr in (
-        ("layer", reposition_mod, "slab_surface_layer"),
+        ("layer", layer_mod, "slab_surface_layer"),
         ("cutoff", frag_mut_mod, "resolve_slab_stacking_cutoff"),
         ("validate", frag_mut_mod, "validate_supported_cluster_deposit"),
     ):
@@ -363,24 +332,89 @@ def test_fragment_reposition_forwards_layer_cluster_threshold(
 
         def _spy(*a, _k=key, _o=orig, **kw):
             seen[_k].append(kw.get("layer_cluster_threshold_ang"))
+            if _k == "cutoff":
+                seen["height_min"].append(kw.get("adsorption_height_min"))
             return _o(*a, **kw)
 
         monkeypatch.setattr(mod, attr, _spy)
-    op = FragmentRepositionMutation(
-        build_blmin_from_zs(parent.numbers, ratio=0.7),
-        n_top=part.n_mobile_slab + 2,
-        system_type="surface_adsorbate",
-        adsorbate_definition=AdsorbateDefinition(
-            core_symbols=[],
-            adsorbate_symbols=["O", "H"],
-            adsorbate_fragment_lengths=[2],
-        ),
-        fragment_templates=[oh_template()],
-        layer_cluster_threshold_ang=0.75,
-        rng=default_rng(1),
-    )
-    assert op.mutate(parent) is not None
-    assert all(vals == [0.75] for vals in seen.values())
+
+    if op_kind == "reposition":
+        cfg, part = prepare_slab_search_surface_config(
+            make_n_doped_graphite_surface_config(
+                slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
+            )
+        )
+        n_slab = len(cfg.slab)
+        z_top = float(np.max(cfg.slab.positions[:, 2]))
+        xy = cfg.slab.positions[part.n_fixed, :2]
+        parent = cfg.slab.copy() + Atoms(
+            "OH",
+            positions=[[xy[0], xy[1], z_top + 1.5], [xy[0], xy[1], z_top + 2.46]],
+            cell=cfg.slab.cell,
+            pbc=cfg.slab.pbc,
+        )
+        tags = np.zeros(len(parent), dtype=int)
+        tags[n_slab:] = 1
+        parent.set_tags(tags)
+        op: FragmentRepositionMutation | FragmentDetachMutation = (
+            FragmentRepositionMutation(
+                blmin_for_atoms(parent, ratio=0.7),
+                n_top=part.n_mobile_slab + 2,
+                system_type="surface_adsorbate",
+                adsorbate_definition=AdsorbateDefinition(
+                    core_symbols=[],
+                    adsorbate_symbols=["O", "H"],
+                    adsorbate_fragment_lengths=[2],
+                ),
+                fragment_templates=[oh_template()],
+                layer_cluster_threshold_ang=0.75,
+                adsorption_height_min=2.4,
+                rng=default_rng(1),
+            )
+        )
+        assert op.mutate(parent) is not None
+    else:
+        slab = build_pt111_slab(size=(6, 6, 2), vacuum=8.0, pbc=(True, True, False))
+        z_top = float(np.max(slab.positions[:, 2]))
+        xy = np.mean(slab.positions[:, :2], axis=0)
+        cz = z_top + 2.2
+        mobile = Atoms(
+            "Pt3OH",
+            positions=[
+                [xy[0], xy[1], cz],
+                [xy[0] + 2.6, xy[1], cz],
+                [xy[0] + 1.3, xy[1] + 2.25, cz],
+                [xy[0] + 1.3, xy[1] + 0.75, cz + 1.5],
+                [xy[0] + 1.3, xy[1] + 0.75, cz + 2.46],
+            ],
+            cell=slab.cell,
+            pbc=slab.pbc,
+        )
+        apply_mobile_core_ads_tags(mobile, n_slab=0, n_core=3, ads_fragment_lengths=[2])
+        parent = slab + mobile
+        op = FragmentDetachMutation(
+            blmin_for_atoms(parent, ratio=0.7),
+            n_top=5,
+            system_type="surface_cluster_adsorbate",
+            adsorbate_definition=AdsorbateDefinition(
+                core_symbols=["Pt", "Pt", "Pt"],
+                adsorbate_symbols=["O", "H"],
+                adsorbate_fragment_lengths=[2],
+            ),
+            fragment_templates=[oh_template()],
+            layer_cluster_threshold_ang=0.75,
+            adsorption_height_min=2.4,
+            rng=default_rng(0),
+        )
+        found = False
+        for s in range(10):
+            op.rng = default_rng(s)
+            if op.mutate(parent) is not None:
+                found = True
+                break
+        assert found
+    assert all(0.75 in vals for k, vals in seen.items() if k != "height_min")
+    assert 2.4 in seen["height_min"]
 
 
 def test_fragment_reposition_2layer_mos2_passes_full_slab_to_stacking_cutoff() -> None:
@@ -431,7 +465,7 @@ def test_fragment_reposition_2layer_mos2_passes_full_slab_to_stacking_cutoff() -
         fragment_bond_axis=[0, 1],
     )
     op = FragmentRepositionMutation(
-        build_blmin_from_zs(parent.numbers, ratio=0.7),
+        blmin_for_atoms(parent, ratio=0.7),
         n_top=part.n_mobile_slab + 2,
         system_type="surface_adsorbate",
         adsorbate_definition=ads_def,
@@ -439,12 +473,13 @@ def test_fragment_reposition_2layer_mos2_passes_full_slab_to_stacking_cutoff() -
         layer_cluster_threshold_ang=2.5,
         rng=default_rng(0),
     )
-    for seed in range(25):
+    successes = 0
+    for seed in range(10):
         op.rng = default_rng(seed)
         out = op.mutate(parent)
         if out is not None:
             assert out.get_distance(n_slab, n_slab + 1, mic=True) == pytest.approx(
                 1.15, abs=1e-6
             )
-            return
-    raise AssertionError("FragmentRepositionMutation failed on 2-layer MoS2")
+            successes += 1
+    assert successes >= 6, f"Low 2-layer MoS2 reposition rate: {successes}/10"

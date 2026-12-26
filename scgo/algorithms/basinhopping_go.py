@@ -31,10 +31,11 @@ from scgo.algorithms.search_context import (
     is_failed_relaxation,
     kill_candidate_if_present,
     open_search_db,
-    resolve_auto_relax_budget,
+    resolve_auto_search_budgets,
     resolve_exact_point_group,
+    resolve_frozen_core_template,
     resolve_run_uniqueness_comparator,
-    resolve_validation_n_slab_deposit,
+    resolve_surface_search_partition,
     setup_diversity_scorer,
     sort_minima_by_fitness,
     validate_and_resolve_run_context,
@@ -48,6 +49,7 @@ from scgo.ase_ga_patches.mutations._projection import (
     DEFAULT_LOCAL_RELIEF_MARGIN,
     DEFAULT_SOFT_RELIEF_MAX_STEPS,
     project_steric_and_connectivity,
+    seat_positions_onto_slab,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
@@ -65,16 +67,16 @@ from scgo.constants import (
 )
 from scgo.database import setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
-from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
     build_blmin_from_zs,
     mean_covalent_bond_length,
 )
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
+from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
-from scgo.surface.partition import resolve_slab_search_partition
 from scgo.symmetry.constraints import (
     attach_point_group_constraint,
     strip_point_group_constraints,
@@ -94,7 +96,6 @@ from scgo.system_types import (
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
     SystemType,
-    get_system_policy,
     resolve_physical_mic,
     resolve_structure_mic,
     validate_cluster_adsorbate_targeting,
@@ -125,13 +126,23 @@ from scgo.utils.validation import (
     validate_calculator_attached,
     validate_in_choices,
     validate_in_range,
-    validate_integer,
     validate_positive,
 )
 
 logger = get_logger(__name__)
 
 _BH_MAX_ADSORBATE_MOVE_FRACTION: float = 0.25
+_BH_DR_INIT_BOND_FRAC: float = 0.25
+_BH_DR_MIN_BOND_FRAC: float = 0.08
+_BH_DR_MAX_BOND_FRAC: float = 0.65
+_BH_DR_SHRINK_FACTOR: float = 0.90
+_BH_RM_LR_SCALE: float = 0.25
+_BH_RM_LR_OFFSET: float = 4.0
+_BH_TARGET_SAME_BASIN: float = 0.45
+_BH_AUTO_TEMP_INIT: float = 0.25
+_BH_UPHILL_EMA_DECAY: float = 0.80
+_BH_UPHILL_TEMP_SCALE: float = 1.25
+_BH_AUTO_TEMP_MAX: float = 5.0
 
 
 def _move_atoms(
@@ -149,32 +160,9 @@ def _move_atoms(
     adsorbate_move_fraction: float | None = None,
     forces: np.ndarray | None = None,
 ) -> tuple[Atoms, str]:
-    """Apply a random displacement to a subset of atoms.
+    """Apply a random displacement to a subset of atoms (or rigid tag groups).
 
-    Args:
-        atoms: The ASE Atoms object to apply displacement to.
-        dr: The maximum displacement distance for each atom during the random
-            move step (in Angstrom). Used for core / non-adsorbate atoms.
-        move_fraction: The fraction of atoms to move during each perturbation step.
-            Used for core / non-adsorbate atoms.
-        move_strategy: The strategy for selecting atoms to move ('random',
-            'highest_force', 'lowest_force').
-        rng: Optional numpy random number generator for reproducibility.
-        movable_indices: Indices that may be displaced.
-        move_by_tag_groups: Move whole tag groups together when True.
-        recenter_com: If True (default), restore the pre-move center of mass
-            after the displacement. Set False for surface systems so the slab
-            registry is preserved.
-        adsorbate_movable_indices: Subset of movable indices treated as adsorbate
-            (receive ``adsorbate_dr`` / ``adsorbate_move_fraction`` when set).
-        adsorbate_dr: Displacement scale for adsorbate atoms/groups. When None,
-            all movable atoms use ``dr``.
-        adsorbate_move_fraction: Move fraction for adsorbate atoms/groups. When
-            None, all movable atoms use ``move_fraction``.
-
-    Returns:
-        A tuple (Atoms, description) where description lists moved atoms
-        in 1-indexed form.
+    Returns ``(moved_atoms, description)`` with 1-indexed moved atom indices.
     """
     atoms_new = copy_atoms(atoms)
     strip_parent_db_tags(atoms_new)
@@ -308,9 +296,11 @@ def _move_atoms(
     if not indices_to_move:
         return atoms_new, "Moved_atoms: none"
 
-    atoms_new.set_positions(positions + disp)
+    pos = positions + disp
     if recenter_com:
-        atoms_new.translate(cm - atoms_new.get_center_of_mass())
+        masses = atoms_new.get_masses()
+        pos += cm - (masses @ pos) / float(np.sum(masses))
+    atoms_new.set_positions(pos, apply_constraint=False)
 
     moved_indices_str = ",".join(str(i + 1) for i in sorted(indices_to_move))
     # Bracket the index list so ASE DB does not reject a bare numeric
@@ -372,100 +362,26 @@ def bh_go(
 ) -> list[tuple[float, Atoms]]:
     """Basin Hopping global optimization for a single trial.
 
-    Args:
-        atoms: Initial Atoms object representing the cluster. Calculator must be attached.
-        output_dir: Directory where ASE database for the run will be stored.
-        niter: Total number of Basin Hopping iterations.
-        fmax: Maximum force criterion for convergence in local relaxations (eV/Å).
-        niter_local_relaxation: Maximum steps allowed for each local relaxation.
-        optimizer: ASE optimizer class (e.g., BFGS) for local relaxations.
-        rng: Random number generator (numpy.random.Generator). Required.
-        dr: Maximum displacement distance for each atom during random move step (Å),
-            or ``"auto"`` (default) for covalent-bond-scaled Robbins-Monro adaptation.
-        move_fraction: Fraction of atoms to move during each perturbation step.
-        move_strategy: Strategy for selecting atoms to move ('random', 'highest_force', 'lowest_force').
-        temperature: Metropolis energy scale (eV) for accepting uphill fitness
-            moves, or ``"auto"`` (default) for adaptive uphill EMA scaling.
-        write_timing_json: Optional ``timing.json`` (see ``timing_output_dir``).
-            Set in ``optimizer_params['bh']`` inside ``params``/``go_params``.
-        detailed_timing: Per-iteration split rows in JSON when ``write_timing_json``
-            is set.
-        timing_output_dir: Directory for ``timing.json`` (defaults to ``output_dir``
-            when ``run_trials`` is not used).
-        timing_collector: Optional list appended with the timing payload after the
-            run (always, independent of ``write_timing_json``).
-        deduplicate: If True (default), filter to structurally unique minima.
-        energy_tolerance: Energy difference (eV) below which structures are considered duplicates.
-        comparator_tol: Tolerance for interatomic distance comparator.
-        comparator_pair_cor_max: Maximum pair correlation for comparator.
-        comparator_n_top: Optional override of trailing mobile-atom count.
-        verbosity: Verbosity level (0=quiet, 1=normal, 2=debug, 3=trace). Default 1.
-        run_id: Optional run ID for tracking.
-        clean: If True, remove an existing database in the output directory.
-        fitness_strategy: Fitness strategy. One of: "low_energy", "high_energy", "diversity".
-            Default "low_energy".
-        diversity_reference_db: Glob pattern for reference structure databases.
-            Required when fitness_strategy="diversity".
-        diversity_max_references: Maximum number of reference structures to load.
-        diversity_update_interval: Iterations between reference updates.
-
-    Returns:
-        List of (energy, Atoms) tuples for local minima found. If deduplicate=True (default),
-        filtered to structurally unique minima, sorted by fitness (highest first) for
-        non-low_energy strategies, or by energy (lowest first) for low_energy.
-
-    Raises:
-        SCGOValidationError: If atoms is not an ASE Atoms object, niter is not a
-            positive integer, no calculator is attached, or any other parameter
-            is invalid.
+    Returns a list of ``(energy, Atoms)`` local minima (deduplicated when
+    ``deduplicate=True``, sorted by fitness for non-``low_energy`` strategies).
     """
     validate_atoms(atoms)
     calculator = validate_calculator_attached(atoms, "basin hopping")
     atoms = copy_atoms(atoms)
     atoms.calc = calculator
     validate_positive("fmax", fmax, strict=True)
-    if is_auto_sentinel(niter, include_none=False) or is_auto_sentinel(
-        niter_local_relaxation, include_none=False
-    ):
-        policy_auto = get_system_policy(system_type)
-        eff_n_slab_auto = (
-            n_slab
-            if n_slab > 0
-            else (len(surface_config.slab) if surface_config is not None else 0)
-        )
-        if policy_auto.slab_is_search_target and not policy_auto.has_adsorbate:
-            raw_deposit_comp: list[str] = []
-        elif policy_auto.uses_surface:
-            raw_deposit_comp = list(atoms.get_chemical_symbols()[eff_n_slab_auto:])
-        else:
-            raw_deposit_comp = list(atoms.get_chemical_symbols())
-        if is_auto_sentinel(niter, include_none=False):
-            from scgo.utils.search_budget import bh_auto_budget
-
-            niter = bh_auto_budget(
-                raw_deposit_comp,
-                system_type=system_type,
-                surface_config=surface_config,
-                adsorbate_definition=adsorbate_definition,
-            )
-        niter_local_relaxation = resolve_auto_relax_budget(
-            niter_local_relaxation,
-            composition=raw_deposit_comp or list(atoms.get_chemical_symbols()),
-            system_type=system_type,
-            fmax=float(fmax),
-            surface_config=surface_config,
-            adsorbate_definition=adsorbate_definition,
-        )
-    else:
-        niter_local_relaxation = resolve_auto_relax_budget(
-            niter_local_relaxation,
-            composition=(),
-            system_type=system_type,
-            fmax=float(fmax),
-        )
-    validate_integer("niter", niter)
-    niter = int(niter)
-    validate_positive("niter", niter, strict=True)
+    all_symbols = list(atoms.get_chemical_symbols())
+    niter, niter_local_relaxation, _ = resolve_auto_search_budgets(
+        algorithm="bh",
+        niter=niter,
+        niter_local_relaxation=niter_local_relaxation,
+        composition=all_symbols,
+        system_type=system_type,
+        fmax=float(fmax),
+        surface_config=surface_config,
+        adsorbate_definition=adsorbate_definition,
+        n_slab=n_slab,
+    )
     dr_is_auto = is_auto_sentinel(dr)
     if not dr_is_auto:
         validate_positive("dr", dr, strict=True)  # type: ignore[arg-type]
@@ -491,39 +407,27 @@ def bh_go(
     fitness_strategy = run_ctx.fitness_strategy
     surface_mode = policy.uses_surface
 
-    movable_indices = list(range(len(atoms)))
-    n_fixed_slab: int | None = None
-    if surface_mode:
-        if policy.slab_is_search_target:
-            if surface_config is None:
-                raise SCGOValidationError(
-                    f"system_type={system_type!r} requires surface_config."
-                )
-            n_slab = len(surface_config.slab)
-            part = resolve_slab_search_partition(surface_config)
-            movable_indices = list(range(part.n_fixed, len(atoms)))
-            n_fixed_slab = part.n_fixed
-        else:
-            if n_slab <= 0:
-                if surface_config is None:
-                    raise SCGOValidationError(
-                        "Surface system type requires n_slab > 0 or surface_config."
-                    )
-                n_slab = len(surface_config.slab)
-            movable_indices = list(range(n_slab, len(atoms)))
-        if not movable_indices:
-            raise SCGOValidationError(
-                "Surface system has no movable atoms for basin hopping."
-            )
-    n_slab_deposit = resolve_validation_n_slab_deposit(
-        system_type, surface_config=surface_config, n_fixed=n_fixed_slab
+    part_plan = resolve_surface_search_partition(
+        system_type=system_type,
+        policy=policy,
+        surface_config=surface_config,
+        composition=(),
+        adsorbate_definition=adsorbate_definition,
+        n_slab=n_slab,
+        atoms=atoms,
     )
-
-    all_symbols = list(atoms.get_chemical_symbols())
-    mobile_composition = [all_symbols[i] for i in movable_indices]
-    deposit_composition = (
-        all_symbols[n_slab:] if surface_mode and n_slab > 0 else list(all_symbols)
-    )
+    n_slab = part_plan.n_slab
+    n_slab_deposit = part_plan.n_slab_deposit
+    movable_indices = list(range(part_plan.n_fixed, len(atoms)))
+    if surface_mode and not movable_indices:
+        raise SCGOValidationError(
+            "Surface system has no movable atoms for basin hopping."
+        )
+    # Preserve full mobile span for uniqueness/diversity comparator before
+    # freeze_core_geometry narrows movable_indices to adsorbate atoms (matches ga_go).
+    n_top_uniqueness = len(movable_indices)
+    mobile_composition = part_plan.search_composition
+    deposit_composition = part_plan.deposit_composition
     maybe_apply_mobile_core_ads_tags(
         atoms,
         n_slab if surface_mode else 0,
@@ -539,34 +443,15 @@ def bh_go(
         param_prefix="go",
     )
     if freeze_core_geometry:
-        from scgo.cluster_adsorbate.constraints import resolve_reference_core_atoms
-
-        if adsorbate_definition is None or not adsorbate_definition.core_symbols:
-            raise SCGOValidationError(
-                "freeze_core_geometry=True requires an adsorbate_definition with core_symbols."
-            )
-        n_core_bh = len(adsorbate_definition.core_symbols)
         eff_slab_bh = n_slab if surface_mode else 0
-        target_core_pos: np.ndarray | None = None
-        if reference_core is not None:
-            core_bh = resolve_reference_core_atoms(
-                reference_core,
-                core_symbols=adsorbate_definition.core_symbols,
-                slab_ref=(
-                    surface_config.slab
-                    if (surface_mode and surface_config is not None)
-                    else None
-                ),
-            )
-            target_core_pos = core_bh.get_positions()
-        elif n_core_bh >= 2:
-            bare_core_bh = atoms[: eff_slab_bh + n_core_bh].copy()
+
+        def _relax_bare_core_bh(core_syms: list[str]) -> tuple[float, Atoms]:
+            n_c = len(core_syms)
+            bare = atoms[: eff_slab_bh + n_c].copy()
             if surface_mode and surface_config is not None and eff_slab_bh > 0:
-                attach_slab_constraints_from_surface_config(
-                    bare_core_bh, surface_config
-                )
-            e_bare_core = perform_local_relaxation(
-                bare_core_bh,
+                attach_slab_constraints_from_surface_config(bare, surface_config)
+            energy = perform_local_relaxation(
+                bare,
                 calculator,
                 optimizer,
                 fmax,
@@ -577,19 +462,27 @@ def bh_go(
                 preserve_frame=True,
                 assign_penalty_on_non_finite=False,
             )
-            if is_failed_relaxation(e_bare_core, bare_core_bh):
-                raise SCGORuntimeError(
-                    "freeze_core_geometry=True failed to relax bare core template "
-                    f"(energy={e_bare_core!r})."
-                )
-            target_core_pos = bare_core_bh.get_positions()[
-                eff_slab_bh : eff_slab_bh + n_core_bh
-            ]
-        if target_core_pos is not None:
+            return energy, bare[eff_slab_bh : eff_slab_bh + n_c]
+
+        core_template = resolve_frozen_core_template(
+            reference_core=reference_core,
+            adsorbate_definition=adsorbate_definition,
+            surface_mode=surface_mode,
+            slab_ref=surface_config.slab if surface_config is not None else None,
+            relax_bare_core=_relax_bare_core_bh,
+            skip_single_atom_relax=True,
+        )
+        n_core_bh = (
+            len(adsorbate_definition.core_symbols)
+            if adsorbate_definition is not None
+            else 0
+        )
+        if core_template is not None:
             orig_pos_bh = atoms.get_positions()
             pos_bh = orig_pos_bh.copy()
-            use_mic_shift = bool(surface_mode) and bool(np.any(atoms.pbc))
-            pos_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = target_core_pos
+            pos_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = (
+                core_template.get_positions()
+            )
             core_mask_bh = np.zeros(len(atoms), dtype=bool)
             core_mask_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = True
             frag_mask_bh = np.zeros(len(atoms), dtype=bool)
@@ -601,7 +494,7 @@ def bh_go(
                 core_mask_bh,
                 cell=atoms.cell,
                 pbc=atoms.pbc,
-                use_mic=use_mic_shift,
+                use_mic=bool(surface_mode) and bool(np.any(atoms.pbc)),
                 fragment_mask=frag_mask_bh,
             )
             atoms.set_positions(pos_bh, apply_constraint=False)
@@ -674,9 +567,10 @@ def bh_go(
     physical_mic = resolve_physical_mic(system_type, surface_config)
 
     d_cov_bh = mean_covalent_bond_length(mobile_composition)
-    dr_base = 0.25 * d_cov_bh if dr_is_auto else float(dr)
-    dr_min_bound, dr_max_bound = 0.08 * d_cov_bh, 0.65 * d_cov_bh
-    temp_val = 0.25 if temp_is_auto else float(temperature)
+    dr_base = _BH_DR_INIT_BOND_FRAC * d_cov_bh if dr_is_auto else float(dr)
+    dr_min_bound = _BH_DR_MIN_BOND_FRAC * d_cov_bh
+    dr_max_bound = _BH_DR_MAX_BOND_FRAC * d_cov_bh
+    temp_val = _BH_AUTO_TEMP_INIT if temp_is_auto else float(temperature)
     auto_temp_min = 1e-3 if fitness_strategy == FitnessStrategy.DIVERSITY else 0.02
     uphill_ema: float | None = None
     resolved_energy_tol = resolve_energy_tolerance(
@@ -716,7 +610,7 @@ def bh_go(
 
     # Match GA/GO: mobile-only n_top and comparator_use_mic (not surface_mode alone).
     effective_n_top = (
-        int(comparator_n_top) if comparator_n_top is not None else len(movable_indices)
+        int(comparator_n_top) if comparator_n_top is not None else n_top_uniqueness
     )
     comparator, geometry, uniqueness_blocks = resolve_run_uniqueness_comparator(
         system_type=system_type,
@@ -814,6 +708,24 @@ def bh_go(
         bh_keep_ads_rigid = bool(
             freeze_adsorbate_internal_geometry or adsorbate_definition is not None
         )
+        bh_surface_normal_axis = (
+            int(surface_config.surface_normal_axis) if surface_config is not None else 2
+        )
+        bh_all_nums = a_current.get_atomic_numbers()
+        bh_mob_nums = bh_all_nums[n_frozen_prefix:]
+        bh_req_matrix = (
+            blmin_matrix(bh_mob_nums, blmin) if len(bh_mob_nums) > 0 else None
+        )
+        bh_slab_req_full = (
+            blmin_matrix(bh_mob_nums, blmin, bh_all_nums[:n_frozen_prefix])
+            if n_frozen_prefix > 0 and len(bh_mob_nums) > 0
+            else None
+        )
+        bh_req_cross_mov = (
+            bh_slab_req_full[bh_local_mov_mask]
+            if bh_slab_req_full is not None and bool(np.any(bh_local_mov_mask))
+            else None
+        )
 
         def _project_bh_geometry(candidate: Atoms) -> None:
             """Project clashing/disconnected BH candidate onto feasible steric manifold in-place."""
@@ -840,33 +752,66 @@ def bh_go(
                     not policy.uses_surface and not freeze_core_geometry
                 ),
                 connectivity_factor=connectivity_factor,
-                surface_normal_axis=(
-                    int(surface_config.surface_normal_axis)
-                    if surface_config is not None
-                    else 2
-                ),
+                surface_normal_axis=bh_surface_normal_axis,
                 max_steps=DEFAULT_SOFT_RELIEF_MAX_STEPS,
                 margin=DEFAULT_LOCAL_RELIEF_MARGIN,
                 rng=rng,
+                req_matrix=bh_req_matrix,
+                req_cross_mov=bh_req_cross_mov,
             )
+            if (
+                surface_mode
+                and not policy.slab_is_search_target
+                and slab_prefix is not None
+            ):
+                proj_mob = seat_positions_onto_slab(
+                    proj_mob,
+                    num_all[n_frozen_prefix:],
+                    slab_prefix,
+                    blmin,
+                    connectivity_factor=connectivity_factor,
+                    surface_normal_axis=bh_surface_normal_axis,
+                    movable_mask=bh_local_mov_mask,
+                    slab_req_matrix=bh_slab_req_full,
+                )
             pos_all[n_frozen_prefix:] = proj_mob
             candidate.set_positions(pos_all, apply_constraint=False)
+
+        def _prepare_and_relax_bh(structure: Atoms) -> float:
+            try:
+                return perform_local_relaxation(
+                    structure,
+                    calculator,
+                    optimizer,
+                    fmax,
+                    niter_local_relaxation,
+                    center_after_relax=not surface_mode and not freeze_core_geometry,
+                    surface_mode=surface_mode,
+                    n_slab=n_slab,
+                    preserve_frame=freeze_core_geometry,
+                    assign_penalty_on_non_finite=False,
+                )
+            finally:
+                _strip_exact_pg(structure)
+
+        def _prep_relax_frame(structure: Atoms) -> Atoms:
+            return prepare_atoms_for_local_relax(
+                structure,
+                surface_mode=surface_mode,
+                surface_config=surface_config,
+                n_slab=(n_slab if surface_mode else 0),
+                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+                freeze_core_geometry=freeze_core_geometry,
+                adsorbate_definition=adsorbate_definition,
+                adsorbate_fragment_templates=adsorbate_fragment_template,
+            )
 
         if fails_fast_geometric_prefilter(
             a_current, blmin, n_slab=n_frozen_prefix, use_mic=physical_mic
         ):
             _project_bh_geometry(a_current)
 
-        a_current = prepare_atoms_for_local_relax(
-            a_current,
-            surface_mode=surface_mode,
-            surface_config=surface_config,
-            n_slab=(n_slab if surface_mode else 0),
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            freeze_core_geometry=freeze_core_geometry,
-            adsorbate_definition=adsorbate_definition,
-            adsorbate_fragment_templates=adsorbate_fragment_template,
-        )
+        a_current = _prep_relax_frame(a_current)
         if not _attach_exact_pg(a_current):
             kill_candidate_if_present(da, a_current)
             logger.warning(
@@ -876,21 +821,7 @@ def bh_go(
             _finish_bh_timing()
             return collect_run_minima(da, run_id=run_id, ga_eligible_default=True)
         t_rel0 = perf_counter()
-        try:
-            e_current = perform_local_relaxation(
-                a_current,
-                calculator,
-                optimizer,
-                fmax,
-                niter_local_relaxation,
-                center_after_relax=not surface_mode and not freeze_core_geometry,
-                surface_mode=surface_mode,
-                n_slab=n_slab,
-                preserve_frame=freeze_core_geometry,
-                assign_penalty_on_non_finite=False,
-            )
-        finally:
-            _strip_exact_pg(a_current)
+        e_current = _prepare_and_relax_bh(a_current)
         profile_timings["initial_local_relaxation_s"] = perf_counter() - t_rel0
         if is_failed_relaxation(e_current, a_current):
             kill_candidate_if_present(da, a_current)
@@ -1048,7 +979,7 @@ def bh_go(
             if dr_is_auto:
                 dr_base = float(
                     np.clip(
-                        dr_base * 0.90,
+                        dr_base * _BH_DR_SHRINK_FACTOR,
                         dr_min_bound,
                         dr_max_bound,
                     )
@@ -1079,6 +1010,22 @@ def bh_go(
                     verbosity=verbosity,
                 )
 
+        def _reject_trial(
+            cand: Atoms | None = None,
+            msg: str | None = None,
+            *msg_args: Any,
+            warn: bool = False,
+        ) -> None:
+            profile_counters["rejected_invalid"] += 1
+            _shrink_dr()
+            if cand is not None:
+                kill_candidate_if_present(da, cand)
+            if msg is not None:
+                if warn:
+                    logger.warning(msg, *msg_args)
+                else:
+                    log_debug_v(logger, msg, *msg_args, verbosity=verbosity)
+
         def _run_bh_iteration(iteration: int) -> None:
             nonlocal a_current, e_current, fitness_current, current_forces
             nonlocal dr_base, temp_val, uphill_ema
@@ -1093,9 +1040,7 @@ def bh_go(
             if use_rep_moves:
                 moved = _symmetry_move(a_current, move_dr, move_frac)
                 if moved is None:
-                    profile_counters["rejected_invalid"] += 1
-                    _shrink_dr()
-                    return
+                    return _reject_trial()
                 cand_trial, desc = moved
             else:
                 cand_trial, desc = _standard_move(
@@ -1104,56 +1049,30 @@ def bh_go(
                 _project_bh_geometry(cand_trial)
                 preserved_trial = _preserve_trial(cand_trial)
                 if preserved_trial is None:
-                    profile_counters["rejected_invalid"] += 1
-                    _shrink_dr()
-                    return
+                    return _reject_trial()
                 cand_trial = preserved_trial
             strip_parent_db_tags(cand_trial)
-            a_trial = prepare_atoms_for_local_relax(
-                cand_trial,
-                surface_mode=surface_mode,
-                surface_config=surface_config,
-                n_slab=(n_slab if surface_mode else 0),
-                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                freeze_core_geometry=freeze_core_geometry,
-                adsorbate_definition=adsorbate_definition,
-                adsorbate_fragment_templates=adsorbate_fragment_template,
-            )
+            a_trial = _prep_relax_frame(cand_trial)
             if run_id is not None:
                 set_tags(a_trial, run_id=run_id)
             if fails_fast_geometric_prefilter(
-                a_trial,
-                blmin,
-                n_slab=n_frozen_prefix,
-                use_mic=physical_mic,
+                a_trial, blmin, n_slab=n_frozen_prefix, use_mic=physical_mic
             ):
-                profile_counters["rejected_invalid"] += 1
-                _shrink_dr()
-                return
+                return _reject_trial()
             invalid_pre = _structure_error(a_trial, rewrite_point_group=True)
             if invalid_pre is not None:
-                profile_counters["rejected_invalid"] += 1
-                _shrink_dr()
-                log_debug_v(
-                    logger,
+                return _reject_trial(
+                    None,
                     "Iteration %d: rejecting pre-relax trial structure (%s)",
                     iteration,
                     invalid_pre,
-                    verbosity=verbosity,
                 )
-                return
-
             if not _attach_exact_pg(a_trial):
-                profile_counters["rejected_invalid"] += 1
-                _shrink_dr()
-                log_debug_v(
-                    logger,
-                    "Iteration %d: rejecting trial (cannot attach point-group "
-                    "projection)",
+                return _reject_trial(
+                    None,
+                    "Iteration %d: rejecting trial (cannot attach point-group projection)",
                     iteration,
-                    verbosity=verbosity,
                 )
-                return
 
             # PointGroupProjection cannot serialize to ASE DB; hold it across insert.
             saved_pg_constraints = (
@@ -1162,12 +1081,9 @@ def bh_go(
             if exact_pg is not None:
                 _strip_exact_pg(a_trial)
 
-            def _insert_trial_unrelaxed(_t: Atoms = a_trial, _d: str = desc) -> Any:
-                return da.add_unrelaxed_candidate(_t, description=_d)
-
             t_ins0 = perf_counter()
             database_retry(
-                _insert_trial_unrelaxed,
+                lambda: da.add_unrelaxed_candidate(a_trial, description=desc),
                 config=PRESET_HPC,
             )
             dt_ins = perf_counter() - t_ins0
@@ -1176,49 +1092,25 @@ def bh_go(
                 a_trial.set_constraint(saved_pg_constraints)
 
             t_rel0 = perf_counter()
-            try:
-                e_trial = perform_local_relaxation(
-                    a_trial,
-                    calculator,
-                    optimizer,
-                    fmax,
-                    niter_local_relaxation,
-                    center_after_relax=not surface_mode and not freeze_core_geometry,
-                    surface_mode=surface_mode,
-                    n_slab=n_slab,
-                    preserve_frame=freeze_core_geometry,
-                    assign_penalty_on_non_finite=False,
-                )
-            finally:
-                _strip_exact_pg(a_trial)
+            e_trial = _prepare_and_relax_bh(a_trial)
             dt_rel = perf_counter() - t_rel0
             accumulate_timing(profile_timings, "offspring_local_relaxation_s", dt_rel)
             if is_failed_relaxation(e_trial, a_trial):
-                profile_counters["rejected_invalid"] += 1
-                _shrink_dr()
-                kill_candidate_if_present(da, a_trial)
-                logger.warning(
-                    "Iteration %d: rejecting trial with failed/non-finite relaxation "
-                    "output (energy=%r)",
+                return _reject_trial(
+                    a_trial,
+                    "Iteration %d: rejecting trial with failed/non-finite relaxation output (energy=%r)",
                     iteration,
                     e_trial,
+                    warn=True,
                 )
-                return
             invalid = _structure_error(a_trial, rewrite_point_group=False)
             if invalid is not None:
-                # A single invalid trial must not abort the whole run: count it as
-                # rejected and continue with the next move.
-                profile_counters["rejected_invalid"] += 1
-                _shrink_dr()
-                kill_candidate_if_present(da, a_trial)
-                log_debug_v(
-                    logger,
+                return _reject_trial(
+                    a_trial,
                     "Iteration %d: rejecting invalid trial structure (%s)",
                     iteration,
                     invalid,
-                    verbosity=verbosity,
                 )
-                return
             # Don't inherit ga_eligible=False from an invalid initial seed.
             set_tags(
                 a_trial,
@@ -1252,11 +1144,15 @@ def bh_go(
                 same_basin = abs(
                     e_trial - e_current
                 ) <= resolved_energy_tol and comparator.looks_like(a_trial, a_current)
-                rm_lr = 0.25 / ((iteration + 4.0) ** 0.5)
+                rm_lr = _BH_RM_LR_SCALE / ((iteration + _BH_RM_LR_OFFSET) ** 0.5)
                 # same_basin=1 -> increase dr; same_basin=0 -> decrease dr toward 45% same-basin
                 dr_base = float(
                     np.clip(
-                        dr_base * np.exp(rm_lr * ((1.0 if same_basin else 0.0) - 0.45)),
+                        dr_base
+                        * np.exp(
+                            rm_lr
+                            * ((1.0 if same_basin else 0.0) - _BH_TARGET_SAME_BASIN)
+                        ),
                         dr_min_bound,
                         dr_max_bound,
                     )
@@ -1282,10 +1178,17 @@ def bh_go(
                     uphill_ema = (
                         uphill_mag
                         if uphill_ema is None
-                        else 0.80 * uphill_ema + 0.20 * uphill_mag
+                        else _BH_UPHILL_EMA_DECAY * uphill_ema
+                        + (1.0 - _BH_UPHILL_EMA_DECAY) * uphill_mag
                     )
                     # Target ~45% uphill Metropolis acceptance: T = |dE| / (-ln 0.45)
-                    temp_val = float(np.clip(1.25 * uphill_ema, auto_temp_min, 5.0))
+                    temp_val = float(
+                        np.clip(
+                            _BH_UPHILL_TEMP_SCALE * uphill_ema,
+                            auto_temp_min,
+                            _BH_AUTO_TEMP_MAX,
+                        )
+                    )
                 if temp_val > 0.0:
                     acceptance_prob = float(
                         np.exp(np.clip(fitness_diff / temp_val, -100.0, 0.0))
@@ -1349,7 +1252,11 @@ def bh_go(
         )
 
         sort_minima_by_fitness(
-            result_minima, fitness_strategy, logger, verbosity=verbosity
+            result_minima,
+            fitness_strategy,
+            logger,
+            verbosity=verbosity,
+            diversity_scorer=diversity_scorer,
         )
 
         _finish_bh_timing()

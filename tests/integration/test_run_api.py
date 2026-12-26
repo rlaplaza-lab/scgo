@@ -45,7 +45,6 @@ from tests.helpers import (
 )
 from tests.helpers import (
     capture_logger_records,
-    emt_ts_search_kwargs,
     make_pt111_surface_config,
 )
 
@@ -53,13 +52,75 @@ CORE_LOGGER_NAME = "scgo.minima_search.core"
 DB_TAG_TARGET = "scgo.minima_search.core.mark_final_minima_in_db"
 
 
+def _emt_ts_kwargs(
+    system_type: SystemType, *, surface_config: SurfaceSystemConfig | None = None
+) -> dict[str, Any]:
+    return {
+        **get_ts_search_params(
+            system_type=system_type,
+            surface_config=surface_config,
+            calculator="EMT",
+            calculator_kwargs={},
+        ),
+        "use_parallel_neb": False,
+        "use_torchsim": False,
+    }
+
+
 def _emt_ts_gasc() -> dict[str, Any]:
-    return emt_ts_search_kwargs("gas_cluster")
+    return _emt_ts_kwargs("gas_cluster")
 
 
 def _emt_ts_surf_ads(surface_config: SurfaceSystemConfig) -> dict[str, Any]:
-    return emt_ts_search_kwargs(
-        "surface_cluster_adsorbate", surface_config=surface_config
+    return _emt_ts_kwargs("surface_cluster_adsorbate", surface_config=surface_config)
+
+
+@pytest.fixture
+def capture_call(monkeypatch: pytest.MonkeyPatch) -> Callable[..., dict[str, Any]]:
+    """Stub a runner target and capture its last call arguments."""
+
+    def _install(
+        target: str,
+        *,
+        return_value: Any = None,
+        capture_args: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        captured: dict[str, Any] = {}
+
+        def _stub(*args: Any, **kwargs: Any) -> Any:
+            captured.clear()
+            captured.update(zip(capture_args, args, strict=False))
+            captured.update(kwargs)
+            return [] if return_value is None else return_value
+
+        monkeypatch.setattr(target, _stub)
+        return captured
+
+    return _install
+
+
+def _prep_campaign(
+    compositions: list[Any],
+    *,
+    system_type: SystemType,
+    params: dict[str, Any] | None = None,
+    seed: int = 1,
+    output_dir: Path | None = None,
+    surface_config: SurfaceSystemConfig | None = None,
+    adsorbates: Any = None,
+) -> Any:
+    return _prepare_run_go_campaign_context(
+        compositions,
+        params=params,
+        seed=seed,
+        verbosity=0,
+        run_id=None,
+        clean=False,
+        output_dir=output_dir,
+        calculator_for_global_optimization=None,
+        surface_config=surface_config,
+        system_type=system_type,
+        adsorbates=adsorbates,
     )
 
 
@@ -161,16 +222,11 @@ def test_run_campaign_invalid_inputs(
     ],
 )
 def test_run_go_system_type_matrix(
-    monkeypatch: pytest.MonkeyPatch, system_type: SystemType
+    capture_call: Callable[..., dict[str, Any]], system_type: SystemType
 ) -> None:
-    captured: dict[str, Any] = {}
-
-    def _fake_trials(composition: list[str], *args: Any, **kwargs: Any) -> list[Any]:
-        captured["params"] = kwargs["params"]
-        captured["composition"] = composition
-        return []
-
-    monkeypatch.setattr("scgo.runner_go._run_go_trials", _fake_trials)
+    captured = capture_call(
+        "scgo.runner_go._run_go_trials", capture_args=("composition",)
+    )
     policy = get_system_policy(system_type)
     if policy.slab_is_search_target:
         composition: str | list[str] = []
@@ -223,16 +279,10 @@ def test_system_policy_surface_neb_defaults() -> None:
 
 
 def test_run_go_partial_params_backfills_preset_defaults(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    capture_call: Callable[..., dict[str, Any]], tmp_path: Path
 ) -> None:
     """Partial ``params`` overrides are merged onto the preset defaults."""
-    captured: dict[str, Any] = {}
-
-    def _fake_run_trials(**kwargs: Any) -> list[Any]:
-        captured.update(kwargs)
-        return []
-
-    monkeypatch.setattr("scgo.runner_go.run_trials", _fake_run_trials)
+    captured = capture_call("scgo.runner_go.run_trials")
 
     minima = run_go(
         ["Pt", "Pt", "Pt", "Pt"],
@@ -257,16 +307,12 @@ def test_run_go_partial_params_backfills_preset_defaults(
 
 
 def test_run_go_partial_params_without_calculator_key_is_not_a_key_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    capture_call: Callable[..., dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """A partial ``params`` dict without ``calculator`` must never raise ``KeyError``."""
-    captured: dict[str, Any] = {}
-
-    def _fake_run_trials(**kwargs: Any) -> list[Any]:
-        captured.update(kwargs)
-        return []
-
-    monkeypatch.setattr("scgo.runner_go.run_trials", _fake_run_trials)
+    captured = capture_call("scgo.runner_go.run_trials")
     monkeypatch.setattr("scgo.runner_go.get_calculator_class", lambda name: EMT)
 
     minima = run_go(
@@ -334,15 +380,11 @@ def test_run_go_requires_adsorbates_for_adsorbate_system_types() -> None:
 
 
 def test_run_go_accepts_valid_adsorbates_input(
-    monkeypatch: pytest.MonkeyPatch,
+    capture_call: Callable[..., dict[str, Any]],
 ) -> None:
-    captured: dict[str, Any] = {}
-
-    def _fake_trials(composition: list[str], *args: Any, **kwargs: Any) -> list[Any]:
-        captured["composition"] = composition
-        return []
-
-    monkeypatch.setattr("scgo.runner_go._run_go_trials", _fake_trials)
+    captured = capture_call(
+        "scgo.runner_go._run_go_trials", capture_args=("composition",)
+    )
     run_go(
         ["Pt", "Pt", "Pt", "Pt", "Pt"],
         params=None,
@@ -353,18 +395,13 @@ def test_run_go_accepts_valid_adsorbates_input(
     assert captured["composition"] == ["Pt", "Pt", "Pt", "Pt", "Pt", "O", "H"]
 
 
-def test_run_go_campaign_normalizes_items(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: list[list[str]] = []
-
-    def _fake_campaign(
-        compositions: list[list[str]], *args: Any, **kwargs: Any
-    ) -> dict[str, Any]:
-        captured.extend(compositions)
-        return {}
-
-    monkeypatch.setattr(
+def test_run_go_campaign_normalizes_items(
+    capture_call: Callable[..., dict[str, Any]],
+) -> None:
+    captured = capture_call(
         "scgo.runner_go._run_go_campaign_compositions",
-        _fake_campaign,
+        return_value={},
+        capture_args=("compositions",),
     )
     run_go_campaign(
         [Atoms("Au2"), "Pt", ["Cu", "Cu"]],
@@ -372,7 +409,7 @@ def test_run_go_campaign_normalizes_items(monkeypatch: pytest.MonkeyPatch) -> No
         verbosity=0,
         system_type="gas_cluster",
     )
-    assert captured == [["Au", "Au"], ["Pt"], ["Cu", "Cu"]]
+    assert captured["compositions"] == [["Au", "Au"], ["Pt"], ["Cu", "Cu"]]
 
 
 @pytest.mark.parametrize(
@@ -409,18 +446,12 @@ def test_run_go_campaign_reconciles_wrong_preset_core(
         "adsorbate_fragment_template": _adsorbates_oh(n=1)[0],
     }
     parsed = parse_composition_arg(formula)
-    context = _prepare_run_go_campaign_context(
+    context = _prep_campaign(
         [parsed if use_surface else formula],
         params=params,
         seed=42,
-        verbosity=0,
-        run_id=None,
-        clean=False,
-        output_dir=None,
-        calculator_for_global_optimization=None,
         surface_config=_surface_cfg() if use_surface else None,
         system_type=system_type,
-        adsorbates=None,
     )
     assert get_composition_counts(context.compositions[0]) == get_composition_counts(
         parsed
@@ -437,16 +468,8 @@ def test_run_go_campaign_reconciles_wrong_preset_core(
 def test_run_go_campaign_resolves_adsorbate_per_composition() -> None:
     """Mixed-core adsorbate campaigns keep a distinct definition per composition."""
     oh = _adsorbates_oh(n=1)[0]
-    context = _prepare_run_go_campaign_context(
+    context = _prep_campaign(
         [["Pt", "Pt", "Pt"], ["Pt"] * 5],
-        params=None,
-        seed=1,
-        verbosity=0,
-        run_id=None,
-        clean=False,
-        output_dir=None,
-        calculator_for_global_optimization=None,
-        surface_config=None,
         system_type="gas_cluster_adsorbate",
         adsorbates=oh,
     )
@@ -487,18 +510,12 @@ def test_run_go_with_supplied_calculator_skips_mace_factory_lookup(
 
 
 def test_run_go_campaign_preserves_user_params_provenance(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    capture_call: Callable[..., dict[str, Any]], tmp_path: Path
 ) -> None:
     """run_go_campaign forwards raw caller params (not surface-injected copy) as _user_params."""
-    captured: dict[str, Any] = {}
-
-    def _fake_campaign(
-        compositions: list[list[str]], *args: Any, **kwargs: Any
-    ) -> dict[str, Any]:
-        captured.update(kwargs)
-        return {}
-
-    monkeypatch.setattr("scgo.runner_go._run_go_campaign_compositions", _fake_campaign)
+    captured = capture_call(
+        "scgo.runner_go._run_go_campaign_compositions", return_value={}
+    )
     cfg = _surface_cfg()
     run_go_campaign(
         [["Pt", "Pt"]],
@@ -518,25 +535,17 @@ def test_run_go_campaign_reuses_supplied_calculator(
 ) -> None:
     """A caller-supplied calculator is passed to every composition and never built."""
     captured_calcs: list[object] = []
-
-    def fake_trials(
-        composition: list[str],
-        system_type: str,
-        params: dict[str, Any],
-        **kwargs: Any,
-    ) -> list[Any]:
-        captured_calcs.append(kwargs["calculator_for_global_optimization"])
-        return []
-
     sentinel = MagicMock()
 
-    def _factory_called(name: str) -> Any:
-        raise AssertionError(
-            "get_calculator_class must not be called when a calc is supplied"
-        )
+    def _record(*_a: Any, **kw: Any) -> list[Any]:
+        captured_calcs.append(kw["calculator_for_global_optimization"])
+        return []
 
-    monkeypatch.setattr("scgo.runner_go._run_go_trials", fake_trials)
-    monkeypatch.setattr("scgo.runner_go.get_calculator_class", _factory_called)
+    monkeypatch.setattr("scgo.runner_go._run_go_trials", _record)
+    monkeypatch.setattr(
+        "scgo.runner_go.get_calculator_class",
+        lambda _n: (_ for _ in ()).throw(AssertionError("unexpected factory call")),
+    )
     results = run_go_campaign(
         [["Pt", "Pt"], ["Au", "Au"]],
         params=get_testing_params(),
@@ -563,16 +572,11 @@ def test_run_go_campaign_default_builds_one_calculator(
         built.append(cls)
         return cls
 
-    def fake_trials(
-        composition: list[str],
-        system_type: str,
-        params: dict[str, Any],
-        **kwargs: Any,
-    ) -> list[Any]:
-        captured_calcs.append(kwargs["calculator_for_global_optimization"])
+    def _record(*_a: Any, **kw: Any) -> list[Any]:
+        captured_calcs.append(kw["calculator_for_global_optimization"])
         return []
 
-    monkeypatch.setattr("scgo.runner_go._run_go_trials", fake_trials)
+    monkeypatch.setattr("scgo.runner_go._run_go_trials", _record)
     monkeypatch.setattr("scgo.runner_go.get_calculator_class", counting_factory)
     run_go_campaign(
         [["Pt", "Pt"], ["Au", "Au"]],
@@ -584,7 +588,6 @@ def test_run_go_campaign_default_builds_one_calculator(
         clean=True,
     )
     assert len(built) == 1
-    # Both compositions received the single constructed instance (cls(**kwargs)).
     assert captured_calcs == [built[0].return_value, built[0].return_value]
 
 
@@ -608,14 +611,10 @@ def test_run_ts_search_requires_adsorbates_for_adsorbate_system_types() -> None:
         )
 
 
-def test_run_ts_search_passes_system_type(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    def _fake(composition: list[str], **kwargs: Any) -> list[Any]:
-        captured["kwargs"] = kwargs
-        return []
-
-    monkeypatch.setattr("scgo.runner_ts._ts_search", _fake)
+def test_run_ts_search_passes_system_type(
+    capture_call: Callable[..., dict[str, Any]],
+) -> None:
+    captured = capture_call("scgo.runner_ts._ts_search")
     cfg = _surface_cfg()
     run_ts_search(
         ["Pt", "Pt", "Pt", "Pt", "Pt"],
@@ -625,7 +624,7 @@ def test_run_ts_search_passes_system_type(monkeypatch: pytest.MonkeyPatch) -> No
         system_type="surface_cluster_adsorbate",
         adsorbates=_adsorbates_oh(n=2),
     )
-    assert captured["kwargs"]["system_type"] == "surface_cluster_adsorbate"
+    assert captured["system_type"] == "surface_cluster_adsorbate"
 
 
 def test_run_ts_campaign_derives_distinct_per_composition_seeds(
@@ -653,61 +652,34 @@ def test_run_ts_campaign_derives_distinct_per_composition_seeds(
 
 
 def test_run_go_ts_campaign_accepts_params_only_surface_config(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    capture_call: Callable[..., dict[str, Any]], tmp_path: Path
 ) -> None:
     """Campaign APIs resolve top-level surface_config like single-run APIs."""
     cfg = _surface_cfg()
-    calls: list[dict[str, Any]] = []
-
-    def _fake_pipeline(
-        composition: list[str], system_type: str, **kwargs: Any
-    ) -> dict[str, Any]:
-        calls.append({"composition": list(composition), "system_type": system_type})
-        return {"formula": "x", "ts_total_count": 0, "ts_success_count": 0}
-
-    monkeypatch.setattr("scgo.runner_ts._run_go_ts_pipeline", _fake_pipeline)
-    ts_params = {
-        **get_ts_search_params(
-            system_type="surface_cluster",
-            surface_config=cfg,
-            calculator="EMT",
-            calculator_kwargs={},
-        ),
-        "use_parallel_neb": False,
-        "use_torchsim": False,
-    }
+    captured = capture_call(
+        "scgo.runner_ts._run_go_ts_pipeline",
+        return_value={"formula": "x", "ts_total_count": 0, "ts_success_count": 0},
+        capture_args=("composition", "system_type"),
+    )
     run_go_ts_campaign(
         [["Pt", "Pt"]],
         go_params={"surface_config": cfg, "optimizer_params": {"ga": {}}},
-        ts_params=ts_params,
+        ts_params=_emt_ts_kwargs("surface_cluster", surface_config=cfg),
         output_dir=tmp_path / "camp",
         verbosity=0,
         system_type="surface_cluster",
         log_summary=False,
     )
-    assert len(calls) == 1
-    assert calls[0]["system_type"] == "surface_cluster"
+    assert captured["composition"] == ["Pt", "Pt"]
+    assert captured["system_type"] == "surface_cluster"
 
 
 def test_run_go_campaign_allows_empty_surface_composition(tmp_path: Path) -> None:
-    cfg = make_pt111_surface_config(
-        size=(2, 2, 2),
-        pbc=True,
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
-    )
-    ctx = _prepare_run_go_campaign_context(
+    ctx = _prep_campaign(
         [[]],
-        params={"surface_config": cfg},
-        seed=1,
-        verbosity=0,
-        run_id=None,
-        clean=False,
+        params={"surface_config": _slab_search_cfg()},
         output_dir=tmp_path / "camp",
-        calculator_for_global_optimization=None,
-        surface_config=None,
         system_type="surface",
-        adsorbates=None,
     )
     assert ctx.compositions == [[]]
     assert ctx.system_type == "surface"
@@ -755,18 +727,12 @@ def test_run_go_ts_campaign_paths(
 
 
 def test_run_go_ts_emt_defaults_disable_torchsim_and_parallel_neb(
-    monkeypatch: pytest.MonkeyPatch,
+    capture_call: Callable[..., dict[str, Any]],
 ) -> None:
     """run_go_ts(..., go_params={'calculator': 'EMT'}, ts_params=None) disables TorchSim/parallel NEB."""
-    captured: dict[str, Any] = {}
-
-    def _fake_pipeline(
-        composition: list[str], system_type: str, **kwargs: Any
-    ) -> dict[str, Any]:
-        captured["ts_kwargs"] = kwargs["ts_kwargs"]
-        return {"ts_results": []}
-
-    monkeypatch.setattr("scgo.runner_ts._run_go_ts_pipeline", _fake_pipeline)
+    captured = capture_call(
+        "scgo.runner_ts._run_go_ts_pipeline", return_value={"ts_results": []}
+    )
     run_go_ts(
         "Pt2",
         go_params={"calculator": "EMT"},
@@ -780,18 +746,11 @@ def test_run_go_ts_emt_defaults_disable_torchsim_and_parallel_neb(
 
 
 def test_run_go_ts_uses_default_go_and_ts_presets_when_missing(
-    monkeypatch: pytest.MonkeyPatch,
+    capture_call: Callable[..., dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    captured: dict[str, Any] = {}
-
-    def _fake_pipeline(
-        composition: list[str], system_type: str, **kwargs: Any
-    ) -> dict[str, Any]:
-        captured["go_params"] = kwargs["go_params"]
-        captured["ts_kwargs"] = kwargs["ts_kwargs"]
-        return {"ts_results": []}
-
-    monkeypatch.setattr("scgo.runner_ts._run_go_ts_pipeline", _fake_pipeline)
+    captured = capture_call(
+        "scgo.runner_ts._run_go_ts_pipeline", return_value={"ts_results": []}
+    )
     monkeypatch.setattr(
         "scgo.utils.torchsim_policy._require_torchsim_mace", lambda: None
     )
@@ -950,17 +909,11 @@ def test_run_go_ts_rejects_mismatched_run_surface_config(mismatch_side: str) -> 
 
 
 def test_run_go_ts_accepts_run_surface_config_without_go_top_level(
-    monkeypatch: pytest.MonkeyPatch,
+    capture_call: Callable[..., dict[str, Any]],
 ) -> None:
-    captured: dict[str, Any] = {}
-
-    def _fake_pipeline(
-        composition: list[str], system_type: str, **kwargs: Any
-    ) -> dict[str, Any]:
-        captured["go_params"] = kwargs["go_params"]
-        return {"ts_results": []}
-
-    monkeypatch.setattr("scgo.runner_ts._run_go_ts_pipeline", _fake_pipeline)
+    captured = capture_call(
+        "scgo.runner_ts._run_go_ts_pipeline", return_value={"ts_results": []}
+    )
     cfg = _surface_cfg()
     run_go_ts(
         ["Pt", "Pt", "Pt", "Pt", "Pt"],
@@ -1090,9 +1043,8 @@ def test_run_go_ts_campaign_isolates_per_composition_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """F16/T6: a failing composition in run_go_ts_campaign does not abort others."""
-    from scgo.runner_ts import run_go_ts_campaign
 
-    def _fake_pipeline(composition, system_type, **kwargs):
+    def _fake_pipeline(composition: list[str], _system_type: str, **_kw: Any) -> Any:
         if list(composition) == ["Pt", "Pt"]:
             raise RuntimeError("simulated TS failure")
         return {"ts_total_count": 1, "ts_success_count": 1}
@@ -1102,11 +1054,7 @@ def test_run_go_ts_campaign_isolates_per_composition_failure(
     results = run_go_ts_campaign(
         [["Pt", "Pt"], ["Au", "Au"]],
         go_params={"calculator": "EMT"},
-        ts_params={
-            "calculator": "EMT",
-            "use_torchsim": False,
-            "use_parallel_neb": False,
-        },
+        ts_params=_emt_ts_gasc(),
         system_type="gas_cluster",
         verbosity=0,
         output_dir=tmp_path,
@@ -1114,3 +1062,78 @@ def test_run_go_ts_campaign_isolates_per_composition_failure(
 
     assert results["Pt2"] == {}
     assert results["Au2"] == {"ts_total_count": 1, "ts_success_count": 1}
+
+
+def test_run_go_trials_releases_owned_calc_before_gpu_gc_and_logs_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Owned calculator is dropped before release_gpu_memory; params['seed'] is logged."""
+    import gc
+    import weakref
+
+    from scgo.runner_go import _run_go_trials
+
+    calc_refs: list[weakref.ref[Any]] = []
+    alive_at_release: list[bool] = []
+    logged_seeds: list[Any] = []
+
+    class _OwnedCalc(EMT):
+        pass
+
+    def _fake_cls(_name: str) -> type:
+        def _build(**_kw: Any) -> _OwnedCalc:
+            inst = _OwnedCalc()
+            calc_refs.append(weakref.ref(inst))
+            return inst
+
+        return _build  # type: ignore[return-value]
+
+    def _spy_log(**kw: Any) -> None:
+        logged_seeds.append(kw["params"].get("seed"))
+
+    def _spy_release(*_a: Any, **_kw: Any) -> None:
+        gc.collect()
+        alive_at_release.append(calc_refs[0]() is not None)
+
+    monkeypatch.setattr("scgo.runner_go.get_calculator_class", _fake_cls)
+    monkeypatch.setattr("scgo.runner_go.log_configuration", _spy_log)
+    monkeypatch.setattr("scgo.runner_go.run_trials", lambda **_kw: [])
+    monkeypatch.setattr("scgo.runner_go.release_gpu_memory", _spy_release)
+
+    _run_go_trials(
+        ["Pt", "Pt"],
+        "gas_cluster",
+        params={"calculator": "EMT"},
+        seed=77,
+        verbosity=0,
+        output_dir=tmp_path,
+    )
+    assert logged_seeds == [77]
+    assert alive_at_release == [False]
+
+
+def test_run_go_campaign_validates_items_before_building_calculator(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Duplicate path keys / invalid compositions fail before instantiating MLIP calculator."""
+
+    def _fail_if_called(_name: str) -> Any:
+        raise AssertionError("calculator must not be constructed before validation")
+
+    monkeypatch.setattr("scgo.runner_go.get_calculator_class", _fail_if_called)
+    with pytest.raises(SCGOValidationError, match="Duplicate campaign path_key"):
+        _run_go_campaign_compositions(
+            [["Pt", "Pt"], ["Pt", "Pt"]],
+            "gas_cluster",
+            params={"calculator": "MACE"},
+            output_dir=tmp_path,
+            verbosity=0,
+        )
+    with pytest.raises(SCGOValidationError):
+        _run_go_campaign_compositions(
+            [[]],
+            "gas_cluster",
+            params={"calculator": "MACE"},
+            output_dir=tmp_path,
+            verbosity=0,
+        )

@@ -8,17 +8,11 @@ from pathlib import Path
 import pytest
 from ase import Atoms
 
-from scgo.database.discovery import discover_db_files
+from scgo.database.discovery import _filter_by_composition, discover_db_files
 from scgo.database.registry import get_registry
 from scgo.exceptions import SCGOValidationError
-from scgo.metadata.db_stamp import stamp_db
+from tests.database.conftest import touch_scgo_db as _touch_scgo_db
 from tests.helpers import write_minima_db
-
-
-def _touch_scgo_db(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"")
-    stamp_db(path)
 
 
 def _create_relaxed_scgo_db(
@@ -240,3 +234,17 @@ def test_discover_db_files_matches_registry_with_fnmatch_filename(tmp_path):
         require_scgo=True,
     )
     assert {p.resolve() for p in found_glob} == {ga_db.resolve(), bh_db.resolve()}
+
+
+def test_filter_by_composition_handles_missing_and_non_sqlite_files(
+    tmp_path: Path,
+) -> None:
+    """Read-only composition probe skips missing and non-SQLite files gracefully."""
+    valid = _create_relaxed_scgo_db(tmp_path / "run_ok", "Pt2")
+    missing = tmp_path / "run_missing" / "ga_go.db"
+    corrupt = tmp_path / "run_corrupt" / "ga_go.db"
+    corrupt.parent.mkdir(parents=True)
+    corrupt.write_bytes(b"not a sqlite database")
+
+    kept = _filter_by_composition(tmp_path, [valid, missing, corrupt], ["Pt", "Pt"])
+    assert [p.resolve() for p in kept] == [valid.resolve()]

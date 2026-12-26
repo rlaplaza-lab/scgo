@@ -33,29 +33,7 @@ __all__ = ["FlatteningMutation"]
 
 class FlatteningMutation(MutationOperator):
     descriptor = "FlatteningMutation"
-    """A mutation that flattens the nanoparticle by projecting the coordinates
-    onto a plane derived from the structure geometry (outward slab
-    direction, principal axes, and random fill).
-    Offsets along the plane normal are compressed to a target thickness and then
-    pushed back out only as far as needed to satisfy the blmin.
-
-    Parameters
-    ----------
-    blmin: Dictionary defining the minimum allowed
-        distance between atoms.
-
-    n_top: Number of atoms the GA optimizes.
-
-    thickness_factor: Factor to multiply with the average blmin to determine
-        the target thickness of the flattened structure.
-
-    test_dist_to_slab: Whether also the distances to the slab
-        should be checked to satisfy the blmin.
-
-    rng: Random number generator
-        Must be an instance of ``np.random.Generator`` or ``None``.
-
-    """
+    """Compress offsets along a candidate plane normal and restore steric clearance."""
 
     def __init__(
         self,

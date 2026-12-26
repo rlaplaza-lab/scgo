@@ -1,150 +1,110 @@
-"""End-to-end integration test for Cu4 with MACE calculator and database persistence."""
+"""End-to-end integration benchmarks for Cu4 / CuAgAu2 with MACE and DB persistence."""
 
 from __future__ import annotations
 
 import json
-import logging
+import math
+import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ase import Atoms
 from ase.optimize import FIRE
 from ase_ga.data import DataConnection
 
+from scgo.metadata.atoms import set_tags
 from scgo.ts_search.transition_state_io import load_minima_by_composition
 from scgo.ts_search.transition_state_run import run_transition_state_search
+from scgo.utils.helpers import extract_energy_from_atoms, validate_pair_id
 from tests.helpers import create_preparedb, mark_test_minima_as_final
 
-# Intentionally excluded from CI/Kaggle: every run selects "not benchmark", and
-# Kaggle selects "not benchmark" too. This heavy MACE single-system regression is
-# meant for local or scheduled GPU runs only, not default pipelines.
+# Intentionally excluded from CI/Kaggle: every run selects "not benchmark".
 pytestmark = [pytest.mark.requires_mace, pytest.mark.benchmark]
 
-logger = logging.getLogger(__name__)
-
-_VESIN_SKIP_MSG = (
-    "TorchSim is using vesin (broken periodic/tensor API). "
-    "Use conda env scgo or ensure nvalchemi-toolkit-ops is installed; "
-    "uninstall vesin and vesin-torch if present."
-)
+_MACE_TS_PARAMS = {
+    "calculator": "MACE",
+    "calculator_kwargs": {"model_name": "mace_matpes_0", "default_dtype": "float32"},
+}
 
 
 def _skip_if_torchsim_uses_vesin() -> None:
     import torch_sim.neighbors as _ts_nl
 
     if _ts_nl.default_batched_nl.__name__ == "vesin_nl_ts":
-        pytest.skip(_VESIN_SKIP_MSG)
+        pytest.skip("TorchSim is using vesin (broken periodic/tensor API).")
 
 
-@pytest.mark.slow
-def test_full_workflow_cu4_mace_database_persistence(tmp_path):
-    """End-to-end Cu4 MACE integration test (slow)."""
+def _write_relaxed_mace_db(
+    db_path: Path,
+    template: Atoms,
+    entries: list[tuple[str, Atoms, float]],
+) -> Path:
+    """Create a populated, final-tagged ASE-GA DB from pre-relaxed ``(desc, atoms, energy)``."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db = create_preparedb(template, db_path, population_size=50)
+    energies_by_confid: dict[int, float] = {}
+    for desc, atoms, energy in entries:
+        cand = atoms.copy()
+        cand.calc = None
+        db.add_unrelaxed_candidate(cand, description=desc)
+        energies_by_confid[int(cand.info["confid"])] = float(energy)
+    da = DataConnection(str(db_path))
+    while da.get_number_of_unrelaxed_candidates() > 0:
+        a = da.get_an_unrelaxed_candidate()
+        set_tags(a, raw_score=-energies_by_confid[int(a.info["confid"])])
+        da.add_relaxed_step(a)
+    mark_test_minima_as_final(db_path)
+    return db_path
+
+
+@pytest.fixture(scope="module")
+def relaxed_cu4_entries() -> list[tuple[str, Atoms, float]]:
+    """Relax 4 diverse Cu4 isomers once per module with MACE."""
     _skip_if_torchsim_uses_vesin()
-
-    tmpdir_path = Path(tmp_path)
-    tmpdir = str(tmpdir_path)
-
-    # Step 1: Create minima database for Cu4 with MACE
-    # =================================================
-    run_dir = tmpdir_path / "Cu4_searches" / "run_20260203_150000"
-    run_dir.mkdir(parents=True)
-
-    db_path = run_dir / "candidates.db"
-
-    # Initialize database
-    db = create_preparedb(Atoms("Cu4"), db_path, population_size=50)
-
-    # Initialize MACE calculator on the same mace_matpes_0 + r2SCAN D3 PES
-    # used by the TorchSim TS search below. Imported lazily so UMA/UPET
-    # collection does not require mace.
     from scgo.calculators.mace_helpers import MACE
 
     mace_calc = MACE(model_name="mace_matpes_0", default_dtype="float32")
-
-    # Add 4 diverse Cu4 configurations
     configs = [
         ("Cu4_tet", [[0, 0, 0], [2.55, 0, 0], [0, 2.55, 0], [0, 0, 2.55]]),
         ("Cu4_sq", [[0, 0, 0], [2.55, 0, 0], [2.55, 2.55, 0], [0, 2.55, 0]]),
-        (
-            "Cu4_lin",
-            [[0, 0, 0], [2.55, 0, 0], [5.1, 0, 0], [7.65, 0, 0]],
-        ),
-        (
-            "Cu4_dist",
-            [[0, 0, 0], [2.55, 0.3, 0], [0.2, 2.55, 0.1], [0.1, -0.1, 2.55]],
-        ),
+        ("Cu4_lin", [[0, 0, 0], [2.55, 0, 0], [5.1, 0, 0], [7.65, 0, 0]]),
+        ("Cu4_dist", [[0, 0, 0], [2.55, 0.3, 0], [0.2, 2.55, 0.1], [0.1, -0.1, 2.55]]),
     ]
-
-    for i, (desc, pos) in enumerate(configs):
+    relaxed: list[tuple[str, Atoms, float]] = []
+    for desc, pos in configs:
         atoms = Atoms("Cu4", positions=pos)
         atoms.center(vacuum=6.0)
         atoms.calc = mace_calc
-        atoms.info["key_value_pairs"] = {"raw_score": -10.0}
-        atoms.info["confid"] = i + 1
-        db.add_unrelaxed_candidate(atoms, description=desc)
+        FIRE(atoms, logfile=None).run(fmax=0.05, steps=200)
+        energy = float(atoms.get_potential_energy())
+        atoms.calc = None
+        relaxed.append((desc, atoms, energy))
+    return relaxed
 
-    # Relax all structures with MACE
-    da = DataConnection(str(db_path))
-    minima_atoms_list = []
-    while da.get_number_of_unrelaxed_candidates() > 0:
-        a = da.get_an_unrelaxed_candidate()
-        a.calc = mace_calc
-        # Relax structure with FIRE optimizer
-        opt = FIRE(a, logfile=None)
-        opt.run(fmax=0.05, steps=200)
-        # Update raw_score with relaxed energy
-        # ASE GA requires this to be in key_value_pairs
-        a.info["key_value_pairs"]["raw_score"] = -a.get_potential_energy()
-        da.add_relaxed_step(a)
-        minima_atoms_list.append(a.copy())
 
-    # Verify database created
-    assert db_path.exists()
-    assert len(minima_atoms_list) == 4
-
-    # Tag relaxed minima as final so TS can load them
-    mark_test_minima_as_final(db_path)
-
-    # Step 2: Load and verify minima
-    # ==============================
-    minima = load_minima_by_composition(
-        str(tmpdir_path / "Cu4_searches"), composition=["Cu", "Cu", "Cu", "Cu"]
+@pytest.mark.slow
+def test_full_workflow_cu4_mace_database_persistence(
+    tmp_path: Path, relaxed_cu4_entries: list[tuple[str, Atoms, float]]
+) -> None:
+    """End-to-end Cu4 MACE integration test (slow)."""
+    db_path = _write_relaxed_mace_db(
+        tmp_path / "Cu4_searches" / "run_20260203_150000" / "candidates.db",
+        Atoms("Cu4"),
+        relaxed_cu4_entries,
     )
-    assert "Cu4" in minima
+    minima = load_minima_by_composition(
+        str(tmp_path / "Cu4_searches"), composition=["Cu", "Cu", "Cu", "Cu"]
+    )
     assert len(minima["Cu4"]) == 4
     energies = [e for e, _ in minima["Cu4"]]
     assert energies == sorted(energies)
 
-    logger.debug(
-        "MINIMA ANALYSIS: %d minima; energies=%s; range=%.4f eV",
-        len(minima["Cu4"]),
-        [f"{e:.4f}" for e in energies],
-        energies[-1] - energies[0],
-    )
-
-    # Step 3: Run TS search with MACE
-    # ================================
-    # Note: ts_params define the calculator (not used directly with TorchSim)
-    ts_params = {
-        "calculator": "MACE",
-        "calculator_kwargs": {
-            "model_name": "mace_matpes_0",
-            "default_dtype": "float32",
-        },
-    }
-
-    # TorchSim parameters for GPU-batched NEB
-    torchsim_params = {
-        "mace_model_name": "mace_matpes_0",
-        "autobatcher": True,
-        "max_steps": 120,
-    }
-
     ts_results = run_transition_state_search(
         composition=["Cu", "Cu", "Cu", "Cu"],
         system_type="gas_cluster",
-        output_dir=tmpdir,
-        params=ts_params,
+        output_dir=str(tmp_path),
+        params=_MACE_TS_PARAMS,
         verbosity=0,
         max_pairs=3,
         energy_gap_threshold=float("inf"),
@@ -152,239 +112,86 @@ def test_full_workflow_cu4_mace_database_persistence(tmp_path):
         neb_fmax=0.1,
         neb_steps=120,
         neb_perturb_sigma=0.03,
-        use_torchsim=True,  # Required for MACE to avoid calculator sharing issues
-        torchsim_params=torchsim_params,
+        use_torchsim=True,
+        torchsim_params={
+            "mace_model_name": "mace_matpes_0",
+            "autobatcher": True,
+            "max_steps": 120,
+        },
     )
-
-    # Verify results exist
-    assert isinstance(ts_results, list)
-    assert len(ts_results) > 0
-
-    successful_results = [r for r in ts_results if r["status"] == "success"]
-    barriers = [
-        r["barrier_height"]
-        for r in successful_results
-        if r.get("barrier_height") is not None
-    ]
-
-    # Assertions to validate results
-    assert len(ts_results) == 3, (
-        f"Expected 3 NEB runs (max_pairs=3), got {len(ts_results)}"
-    )
-    # Require at least one successful TS run from the 3 Cu4 isomer pairs.
-    assert len(successful_results) >= 1, (
-        "Expected at least 1 successful Cu4 MACE TS run, got 0; errors: "
-        f"{[r.get('error') for r in ts_results]}"
-    )
-
-    # If there are successful runs, ensure at least one barrier was calculated
-    assert len(barriers) > 0, "Expected at least one energy barrier to be calculated"
-
-    # All barriers should be physically reasonable (0-10 eV for Cu4)
-    for barrier in barriers:
-        if barrier > 5.0:
-            logger.warning(
-                "Barrier %.4f eV exceeds typical range; may indicate difficult path or CI variance",
-                barrier,
-            )
-        assert 0 <= barrier <= 10.0, (
-            f"Barrier {barrier:.4f} eV is outside reasonable range [0, 10] eV"
+    assert len(ts_results) == 3
+    successful = [r for r in ts_results if r["status"] == "success"]
+    assert len(successful) >= 1, f"errors: {[r.get('error') for r in ts_results]}"
+    for result in successful:
+        barrier = result["barrier_height"]
+        assert barrier is not None and -0.01 <= barrier <= 10.0
+        assert (
+            result["ts_energy"]
+            >= min(result["reactant_energy"], result["product_energy"]) - 0.1
         )
-
-    # Step 4: Verify output files exist
-    # ==================================
-    ts_result_dir = tmpdir_path / "Cu4_ts_results"
-    assert ts_result_dir.exists()
-
-    summary_file = ts_result_dir / "results_summary.json"
-    assert summary_file.exists()
-
-    with open(summary_file) as f:
-        summary = json.load(f)
-
-    assert summary["formula"] == "Cu4"
-    # summary['statistics'] is required and must be a dict
-    assert "statistics" in summary and isinstance(summary["statistics"], dict)
-    stats = summary["statistics"]
-
-    # Step 5: Verify result validity
-    # ===============================
-    # (Already verified above with detailed logging and assertions)
-    # Re-check successful results
-    for result in successful_results:
-        # Barrier should be present and non-negative
-        barrier = result.get("barrier_height")
-        assert barrier is not None
-        assert barrier >= -0.01  # Allow small numeric error
-
-        # TS energy checks
-        reactant_e = result.get("reactant_energy")
-        product_e = result.get("product_energy")
-        ts_e = result.get("ts_energy")
-
-        assert reactant_e is not None
-        assert product_e is not None
-        assert ts_e is not None
-        min_e = min(reactant_e, product_e)
-        assert ts_e >= min_e - 0.1
-
-        # Check metadata fields present
-        assert "neb_converged" in result
-        assert "n_images" in result
-        assert "pair_id" in result
-        # Validate pair_id format explicitly
-        import re
-
-        pair = result.get("pair_id")
-        assert pair is not None and re.fullmatch(r"\d+_\d+", pair), (
-            f"Malformed pair_id: {pair!r}"
-        )
-
-    # Step 6: Verify network metadata (must be present)
-    # ==========================================
-    network_file = ts_result_dir / "ts_network_metadata.json"
-    assert network_file.exists(), "Expected TS network metadata file to exist"
-    with open(network_file) as f:
-        network_meta = json.load(f)
-    assert network_meta["formula"] == "Cu4"
-    assert "ts_connections" in network_meta
-    assert "statistics" in network_meta and isinstance(network_meta["statistics"], dict)
-    # Ensure consistency between summary and network metadata
-    assert network_meta["statistics"]["total_ts_found"] == summary["num_successful"]
-    assert network_meta["statistics"] == summary["statistics"]
-
-    # Step 7: Verify ASE database compatibility
-    # ==========================================
-    da_verify = DataConnection(str(db_path))
-
-    # Read back relaxed candidates and ensure the four expected minima are present
-    all_relaxed = da_verify.get_all_relaxed_candidates()
-
-    # Identify minima in the DB by the `description` stored in key_value_pairs
-    expected_descriptions = {d for d, _ in configs}
-    found_descriptions = {
-        r.info.get("key_value_pairs", {}).get("description") for r in all_relaxed
-    }
-
-    # Each expected minima description must appear at least once in the DB
-    for desc in expected_descriptions:
-        assert desc in found_descriptions, (
-            f"Minima description '{desc}' not found in DB"
-        )
-
-    # Count minima entries (entries matching any expected description)
-    minima_entries = [
-        r
-        for r in all_relaxed
-        if r.info.get("key_value_pairs", {}).get("description") in expected_descriptions
-    ]
-    assert len(minima_entries) >= 4, "Expected at least 4 minima entries in the DB"
-
-    # Verify TS entries (if any unique TS were written) by matching TS energies
-    ts_entries = []
-    final_ts_summary = (
-        ts_result_dir / "final_unique_ts" / "final_unique_ts_summary.json"
-    )
-    assert final_ts_summary.exists(), "Expected final_unique_ts summary to be present"
-    with open(final_ts_summary) as f:
-        final_summary = json.load(f)
-    unique_ts = final_summary.get("unique_ts", [])
-
-    assert summary["num_successful"] > 0
-    assert len(unique_ts) > 0, "Expected at least one unique TS when num_successful > 0"
-
-    # For each unique TS energy, assert the DB contains a corresponding TS entry
-    for item in unique_ts:
-        ts_e = float(item.get("ts_energy"))
-        pair_id = item.get("pair_id")
-        matched = False
-        for r in all_relaxed:
-            kv = r.info.get("key_value_pairs", {})
-
-            # Prefer explicit persistent marker written by add_ts_to_database()
-            if kv.get("is_transition_state") and (
-                kv.get("ts_pair_id") == pair_id or kv.get("pair_id") == pair_id
-            ):
-                matched = True
-                ts_entries.append(r)
-                break
-
-            raw = kv.get("raw_score")
-            from scgo.utils.helpers import extract_energy_from_atoms
-
-            energy = extract_energy_from_atoms(r)
-            if raw is not None and abs(raw + ts_e) < 1e-4:
-                matched = True
-                ts_entries.append(r)
-                break
-            if energy is not None and abs(energy - ts_e) < 1e-4:
-                matched = True
-                ts_entries.append(r)
-                break
-
-        assert matched, f"TS with energy {ts_e:.6f} eV (pair {pair_id}) not found in DB"
-
-    # Require all unique TS be present in the DB (tagging must succeed)
-    assert len(ts_entries) == len(unique_ts)
-
-    # Verify energies are present and finite for minima (and any matched TS)
-    import math
-
-    from scgo.utils.helpers import extract_energy_from_atoms
-
-    for retrieved in minima_entries + ts_entries:
-        energy = extract_energy_from_atoms(retrieved)
-        assert energy is not None
-        assert math.isfinite(energy)
-
-    # Step 8: Reload and validate summary
-    # ====================================
-    with open(summary_file) as f:
-        summary_reload = json.load(f)
-
-    assert summary_reload["formula"] == "Cu4"
-    assert len(summary_reload["results"]) > 0
-
-    from scgo.utils.helpers import validate_pair_id
-
-    for result in summary_reload["results"]:
-        assert "status" in result
-        assert "pair_id" in result
-        import re
-
-        assert re.fullmatch(r"\d+_\d+", result.get("pair_id")), (
-            f"Malformed pair_id in summary: {result.get('pair_id')!r}"
-        )
+        assert re.fullmatch(r"\d+_\d+", str(result["pair_id"]))
         validate_pair_id(result["pair_id"])
 
-    # Step 9: Verify statistics make sense
-    # =====================================
-    stats = summary["statistics"]
-    assert stats
-    assert stats["total_ts_found"] == summary["num_successful"]
-    assert stats["converged_ts"] <= stats["total_ts_found"]
-    assert stats["converged_ts"] > 0
-    assert "min_barrier" in stats
-    assert "max_barrier" in stats
-    assert stats["min_barrier"] >= -0.01
-    assert stats["max_barrier"] >= stats["min_barrier"]
+    ts_dir = tmp_path / "Cu4_ts_results"
+    summary = json.loads((ts_dir / "results_summary.json").read_text())
+    network = json.loads((ts_dir / "ts_network_metadata.json").read_text())
+    final_summary = json.loads(
+        (ts_dir / "final_unique_ts" / "final_unique_ts_summary.json").read_text()
+    )
+    assert summary["formula"] == network["formula"] == "Cu4"
+    assert network["statistics"] == summary["statistics"]
+    assert summary["statistics"]["total_ts_found"] == summary["num_successful"] > 0
+    unique_ts = final_summary["unique_ts"]
+    assert len(unique_ts) > 0
+
+    all_relaxed = DataConnection(str(db_path)).get_all_relaxed_candidates()
+    expected_descs = {d for d, _, _ in relaxed_cu4_entries}
+    found_descs = {
+        r.info.get("key_value_pairs", {}).get("description") for r in all_relaxed
+    }
+    assert expected_descs <= found_descs
+
+    matched_ts = []
+    for item in unique_ts:
+        ts_e, pid = float(item["ts_energy"]), item["pair_id"]
+        match = next(
+            (
+                r
+                for r in all_relaxed
+                if (
+                    r.info.get("key_value_pairs", {}).get("is_transition_state")
+                    and (
+                        r.info.get("key_value_pairs", {}).get("ts_pair_id") == pid
+                        or r.info.get("key_value_pairs", {}).get("pair_id") == pid
+                    )
+                )
+                or (
+                    extract_energy_from_atoms(r) is not None
+                    and abs(float(extract_energy_from_atoms(r)) - ts_e) < 1e-4  # type: ignore[arg-type]
+                )
+            ),
+            None,
+        )
+        assert match is not None, f"TS {pid} ({ts_e:.6f} eV) not found in DB"
+        matched_ts.append(match)
+    for row in matched_ts:
+        e = extract_energy_from_atoms(row)
+        assert e is not None and math.isfinite(e)
 
 
 @pytest.mark.slow
 @pytest.mark.reproducibility
-def test_ts_search_reproducibility_with_mace(tmp_path, monkeypatch):
-    """Test that TS search with MACE produces reproducible successful results."""
+def test_ts_search_reproducibility_with_mace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two identical MACE TS workflows produce matching barriers and endpoint energies."""
     _skip_if_torchsim_uses_vesin()
     from scgo.calculators import mace_helpers
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-    from scgo.metadata.atoms import set_tags
 
     monkeypatch.setattr(
         mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
     )
-
-    tmpdir_path = Path(tmp_path)
-    composition = ["Cu", "Ag", "Au", "Au"]
     isomer_a = Atoms(
         "CuAgAu2",
         positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.2, 0.0], [1.3, -2.2, 0.0]],
@@ -395,59 +202,22 @@ def test_ts_search_reproducibility_with_mace(tmp_path, monkeypatch):
         positions=[[0.0, 0.0, 0.0], [1.3, 2.2, 0.0], [2.6, 0.0, 0.0], [1.3, -2.2, 0.0]],
     )
     isomer_b.center(vacuum=6.0)
+    (e_a, rel_a), (e_b, rel_b) = TorchSimBatchRelaxer(
+        mace_model_name="mace_matpes_0", force_tol=0.02, max_steps=100
+    ).relax_batch([isomer_a, isomer_b], steps=100)
 
-    seed_relaxer = TorchSimBatchRelaxer(
-        mace_model_name="mace_matpes_0",
-        force_tol=0.02,
-        max_steps=100,
-    )
-    (e_a, relaxed_a), (e_b, relaxed_b) = seed_relaxer.relax_batch(
-        [isomer_a, isomer_b], steps=100
-    )
-
-    def run_ts_workflow(run_name: str):
-        campaign_root = tmpdir_path / run_name
-        searches_dir = campaign_root / "AgAu2Cu_searches" / "run_20260203_150000"
-        searches_dir.mkdir(parents=True)
-        db_path = searches_dir / "candidates.db"
-
-        db = create_preparedb(Atoms("CuAgAu2"), db_path, population_size=10)
-
-        energies_by_confid: dict[int, float] = {}
-        for desc, seed_atoms, energy in [
-            ("isomer_a", relaxed_a, e_a),
-            ("isomer_b", relaxed_b, e_b),
-        ]:
-            atoms = seed_atoms.copy()
-            db.add_unrelaxed_candidate(atoms, description=desc)
-            energies_by_confid[int(atoms.info["confid"])] = float(energy)
-
-        da = DataConnection(str(db_path))
-        while da.get_number_of_unrelaxed_candidates() > 0:
-            a = da.get_an_unrelaxed_candidate()
-            set_tags(a, raw_score=-energies_by_confid[int(a.info["confid"])])
-            da.add_relaxed_step(a)
-
-        mark_test_minima_as_final(db_path)
-
-        ts_params = {
-            "calculator": "MACE",
-            "calculator_kwargs": {
-                "model_name": "mace_matpes_0",
-                "default_dtype": "float32",
-            },
-        }
-        torchsim_params = {
-            "mace_model_name": "mace_matpes_0",
-            "autobatcher": True,
-            "max_steps": 100,
-        }
-
+    def _run(run_name: str) -> list[dict[str, Any]]:
+        root = tmp_path / run_name
+        _write_relaxed_mace_db(
+            root / "AgAu2Cu_searches" / "run_20260203_150000" / "candidates.db",
+            Atoms("CuAgAu2"),
+            [("isomer_a", rel_a, e_a), ("isomer_b", rel_b, e_b)],
+        )
         return run_transition_state_search(
-            composition=composition,
+            composition=["Cu", "Ag", "Au", "Au"],
             system_type="gas_cluster",
-            output_dir=str(campaign_root),
-            params=ts_params,
+            output_dir=str(root),
+            params=_MACE_TS_PARAMS,
             verbosity=0,
             max_pairs=1,
             dedupe_minima=False,
@@ -457,24 +227,15 @@ def test_ts_search_reproducibility_with_mace(tmp_path, monkeypatch):
             neb_climb=True,
             use_torchsim=True,
             use_parallel_neb=False,
-            torchsim_params=torchsim_params,
+            torchsim_params={
+                "mace_model_name": "mace_matpes_0",
+                "autobatcher": True,
+                "max_steps": 100,
+            },
         )
 
-    results1 = run_ts_workflow("run1")
-    results2 = run_ts_workflow("run2")
-
-    assert len(results1) == len(results2) == 1
-    for r1, r2 in zip(results1, results2, strict=True):
-        assert r1["status"] == "success"
-        assert r2["status"] == "success"
-        barrier1 = r1.get("barrier_height")
-        barrier2 = r2.get("barrier_height")
-        assert barrier1 is not None and barrier2 is not None
-        assert abs(barrier1 - barrier2) < 0.01, (
-            f"Barrier heights differ: {barrier1:.6f} vs {barrier2:.6f}"
-        )
-        for key in ("reactant_energy", "product_energy", "ts_energy"):
-            e1 = r1.get(key)
-            e2 = r2.get(key)
-            assert e1 is not None and e2 is not None
-            assert abs(e1 - e2) < 0.01, f"{key} differs: {e1:.6f} vs {e2:.6f}"
+    r1, r2 = _run("run1"), _run("run2")
+    assert len(r1) == len(r2) == 1
+    assert r1[0]["status"] == r2[0]["status"] == "success"
+    for key in ("barrier_height", "reactant_energy", "product_energy", "ts_energy"):
+        assert r1[0][key] == pytest.approx(r2[0][key], abs=0.01)

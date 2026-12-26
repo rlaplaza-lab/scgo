@@ -189,3 +189,13 @@ def test_calculate_structure_similarity_with_blocks_skips_slicing() -> None:
     # terms must see the registry difference.
     assert mx > 0.1
     assert similar is False
+
+
+def test_uniqueness_settings_from_mapping_rejects_non_mapping_weights() -> None:
+    from scgo.exceptions import SCGOValidationError
+    from scgo.utils.comparators import uniqueness_settings_from_mapping
+
+    with pytest.raises(
+        SCGOValidationError, match="comparator_component_weights.*mapping"
+    ):
+        uniqueness_settings_from_mapping({"comparator_component_weights": "bad"})

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-
+import math
 from typing import Any
 
 import numpy as np
@@ -39,59 +39,7 @@ __all__ = ["RotationalMutation"]
 
 class RotationalMutation(MutationOperator):
     descriptor = "RotationalMutation"
-    """Mutates a candidate by rotating a random subset of the
-    multi-atom moieties in the structure (atoms with
-    the same tag are considered part of one such moiety).
-
-    The moieties to rotate are drawn at random, while the rotation axes
-    are derived from each moiety's geometry (topped up with random
-    directions). Tagged-moiety rotations span [min_angle, pi] via
-    ``_candidate_angles`` and are ranked by steric deficit. When no
-    eligible multi-atom tags remain (untagged gas clusters, or a whole-
-    mobile group), ``_twist_mobile`` uses a fixed descending angle ladder
-    ``[pi, 2.0, 1.0, 0.5, 0.2]`` independent of ``min_angle``, then lifts
-    the cap along the twist axis by the blmin gap.
-
-    Only performs whole-molecule rotations, no internal
-    rotations.
-
-    For more information, see also:
-
-      * `Zhu Q., Oganov A.R., Glass C.W., Stokes H.T,
-        Acta Cryst. (2012), B68, 215-226.`__
-
-        __ https://dx.doi.org/10.1107/S0108768112017466
-
-    Parameters
-    ----------
-    blmin: dict
-        The closest allowed interatomic distances on the form:
-        {(Z, Z*): dist, ...}, where Z and Z* are atomic numbers.
-
-    n_top: int or None
-        The number of atoms to optimize (None = include all).
-
-    fraction: float
-        Fraction of the eligible multi-atom moieties to be rotated,
-        rounded up.
-
-    tags: None or list of integers
-        Specifies, respectively, whether all moieties or only those
-        with matching tags are eligible for rotation.
-
-    min_angle: float
-        Minimal angle (in radians) for tagged-moiety rotations;
-        should lie in the interval [0, pi]. Ignored by the untagged
-        whole-mobile twist ladder.
-
-    test_dist_to_slab: boolean
-        Whether also the distances to the slab
-        should be checked to satisfy the blmin.
-
-    rng: Random number generator
-        Must be an instance of ``np.random.Generator`` or ``None``.
-
-    """
+    """Whole-moiety rotational mutation with untagged cap-twist fallback (Zhu et al., 2012)."""
 
     def __init__(
         self,
@@ -99,8 +47,7 @@ class RotationalMutation(MutationOperator):
         system_type: SystemType,
         n_top: int | None = None,
         fraction: float = 0.33,
-        tags: Any = None,
-        min_angle: float = 1.57,
+        min_angle: float = math.pi / 2.0,
         test_dist_to_slab: bool = True,
         target_tags: Any = None,
         use_tags: bool = False,
@@ -123,7 +70,6 @@ class RotationalMutation(MutationOperator):
             surface_normal_axis=surface_normal_axis,
         )
         self.fraction = fraction
-        self.tags = tags
         self.min_angle = min_angle
         self.max_inner_attempts = max_inner_attempts
 
@@ -180,25 +126,13 @@ class RotationalMutation(MutationOperator):
         }
         angles = self._candidate_angles()
         configs = []
-
-        for angle in angles:
-            config = {}
-            for tag in chosen_tags:
-                axes = axis_sets[tag]
-                if not axes:
-                    continue
-                config[tag] = (axes[0], angle)
-            if len(config) == len(chosen_tags):
-                configs.append(config)
-
-        for axis_index in range(1, 3):
+        for axis_index in range(3):
             for angle in angles:
-                config = {}
-                for tag in chosen_tags:
-                    axes = axis_sets[tag]
-                    if len(axes) <= axis_index:
-                        continue
-                    config[tag] = (axes[axis_index], angle)
+                config = {
+                    tag: (axis_sets[tag][axis_index], angle)
+                    for tag in chosen_tags
+                    if len(axis_sets[tag]) > axis_index
+                }
                 if len(config) == len(chosen_tags):
                     configs.append(config)
 
@@ -302,6 +236,46 @@ class RotationalMutation(MutationOperator):
             newpos[cap] = rotated + shift * axis
         return newpos
 
+    def _update_best_slab_clash(
+        self,
+        best_slab: tuple[float, np.ndarray] | None,
+        trial_pos: np.ndarray,
+        numbers: np.ndarray,
+        slab: Atoms,
+    ) -> tuple[float, np.ndarray] | None:
+        """Track the lowest-deficit slab-clashing trial for deferred slab-lift rescue."""
+        if not self._policy.uses_surface or len(slab) == 0:
+            return best_slab
+        score = float(
+            steric_deficit_two_sets(
+                trial_pos,
+                numbers,
+                slab.get_positions(),
+                slab.numbers,
+                self.blmin,
+                cell=slab.get_cell(),
+                pbc=slab.get_pbc(),
+            )[0]
+        )
+        if best_slab is None or score < best_slab[0]:
+            return (score, trial_pos.copy())
+        return best_slab
+
+    def _finish_or_lift_slab(
+        self,
+        ctx: _MutationContext,
+        best_slab: tuple[float, np.ndarray] | None,
+        movable_mask: np.ndarray,
+    ) -> Atoms | None:
+        if best_slab is None:
+            return None
+        return ctx.try_with_slab_lift(
+            best_slab[1],
+            movable_mask=movable_mask,
+            already_gathered=True,
+            count_attempt=True,
+        )
+
     def _twist_mobile(
         self, slab: Atoms, mobile: Atoms, *, already_unwrapped: bool = False
     ) -> Atoms | None:
@@ -349,10 +323,6 @@ class RotationalMutation(MutationOperator):
             unit_centers, center, slab, self.rng, n_normals
         )
         ctx = _MutationContext.from_operator(self, slab, work)
-        slab_pos = slab.get_positions() if len(slab) > 0 else None
-        slab_nums = slab.numbers if len(slab) > 0 else None
-        slab_cell = slab.get_cell() if len(slab) > 0 else None
-        slab_pbc = slab.get_pbc() if len(slab) > 0 else None
         self.last_attempt_count = 0
         best_slab: tuple[float, np.ndarray] | None = None
         all_indices = np.arange(len(positions), dtype=int)
@@ -394,35 +364,12 @@ class RotationalMutation(MutationOperator):
                     trial = work.copy()
                     trial.set_positions(trial_pos, apply_constraint=False)
                     return ctx.assemble_offspring(trial)
-                if (
-                    status != "slab_clash"
-                    or not self._policy.uses_surface
-                    or slab_pos is None
-                    or slab_nums is None
-                ):
-                    continue
-                score = float(
-                    steric_deficit_two_sets(
-                        trial_pos,
-                        numbers,
-                        slab_pos,
-                        slab_nums,
-                        self.blmin,
-                        cell=slab_cell,
-                        pbc=slab_pbc,
-                    )[0]
-                )
-                if best_slab is None or score < best_slab[0]:
-                    best_slab = (score, trial_pos.copy())
+                if status == "slab_clash":
+                    best_slab = self._update_best_slab_clash(
+                        best_slab, trial_pos, numbers, slab
+                    )
 
-        if best_slab is None:
-            return None
-        return ctx.try_with_slab_lift(
-            best_slab[1],
-            movable_mask=eligible_mask,
-            already_gathered=True,
-            count_attempt=True,
-        )
+        return self._finish_or_lift_slab(ctx, best_slab, eligible_mask)
 
     def mutate_twist(self, atoms: Atoms) -> Atoms | None:
         """Twist the mobile cluster even when multi-atom tags are present."""
@@ -446,12 +393,8 @@ class RotationalMutation(MutationOperator):
         if unique_tags is None:
             return None
 
-        eligible_tags = self.tags if self.tags is not None else unique_tags
-        # Filter eligible_tags to only include tags we're targeting
-        eligible_tags = [t for t in eligible_tags if t in unique_tags]
-
         indices = {}
-        for tag in eligible_tags:
+        for tag in unique_tags:
             hits = np.where(tags == tag)[0]
             if len(hits) > 1:
                 indices[tag] = hits
@@ -465,8 +408,6 @@ class RotationalMutation(MutationOperator):
             }
 
         if not indices:
-            if self.tags is not None:
-                return None
             if self.target_tags is not None and not (
                 self.split_core_tag and 0 in {int(t) for t in self.target_tags}
             ):
@@ -487,9 +428,6 @@ class RotationalMutation(MutationOperator):
             return None
 
         slab_pos = slab.get_positions() if len(slab) > 0 else None
-        slab_nums = slab.numbers if len(slab) > 0 else None
-        slab_cell = slab.get_cell() if len(slab) > 0 else None
-        slab_pbc = slab.get_pbc() if len(slab) > 0 else None
         use_mic_rot = bool(self._policy.uses_surface) and bool(np.any(mutant.pbc))
         cell = mutant.get_cell()
         pbc = mutant.get_pbc()
@@ -526,31 +464,9 @@ class RotationalMutation(MutationOperator):
             if status == "accepted":
                 mutant.set_positions(newpos, apply_constraint=False)
                 return ctx.assemble_offspring(mutant, center_gas=True)
-            if (
-                status == "slab_clash"
-                and self._policy.uses_surface
-                and slab_pos is not None
-                and slab_nums is not None
-            ):
-                score = float(
-                    steric_deficit_two_sets(
-                        newpos,
-                        numbers,
-                        slab_pos,
-                        slab_nums,
-                        self.blmin,
-                        cell=slab_cell,
-                        pbc=slab_pbc,
-                    )[0]
+            if status == "slab_clash":
+                best_slab = self._update_best_slab_clash(
+                    best_slab, newpos, numbers, slab
                 )
-                if best_slab is None or score < best_slab[0]:
-                    best_slab = (score, newpos.copy())
 
-        if best_slab is None:
-            return None
-        return ctx.try_with_slab_lift(
-            best_slab[1],
-            movable_mask=movable_mask,
-            already_gathered=True,
-            count_attempt=True,
-        )
+        return self._finish_or_lift_slab(ctx, best_slab, movable_mask)

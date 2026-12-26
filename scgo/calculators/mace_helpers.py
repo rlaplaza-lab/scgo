@@ -24,7 +24,6 @@ from scgo.calculators.dispersion import (
     add_r2scan_d3_hessian,
     make_r2scan_d3_model,
     r2scan_d3_energy_forces,
-    r2scan_d3_hessian,
     resolve_mace_dispersion_xc,
 )
 from scgo.calculators.inner_calculator import (
@@ -41,6 +40,7 @@ from scgo.exceptions import SCGOConfigurationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
+    missing_mlip_extra_msg,
     suppress_torch_force_no_weights_only_load_env,
 )
 
@@ -100,10 +100,7 @@ def torch_load_weights_only_false() -> Iterator[None]:
                     _TORCH_LOAD_ORIG = None
 
 
-_MISSING_MACE_MSG = (
-    "mace-torch is not installed. Install with: pip install 'scgo[mace]' "
-    "(do not combine with the [uma] or [upet] extras in the same environment)."
-)
+_MISSING_MACE_MSG = missing_mlip_extra_msg("mace-torch", "mace")
 
 # Defer importing ``mace``/``e3nn`` until ``MACE.__init__`` so importing
 # ``mace_helpers`` stays fast and works without ``[mace]``; keep module-level
@@ -291,8 +288,6 @@ class MACE(InnerDelegatingCalculator):
             clean,
             h_mace,
             reuse_f64_model=(self.default_dtype == "float64"),
-            make_model_fn=make_r2scan_d3_model,
-            hessian_fn=r2scan_d3_hessian,
         )
 
 
@@ -307,8 +302,6 @@ def try_extract_torchsim_model_from_mace_calculator(
     TorchSim wraps the module in ``MaceModel`` before use.
     """
     mace_calc = getattr(calculator, "_inner", None) or calculator
-    if mace_calc is None:
-        return None
     models = getattr(mace_calc, "models", None)
     if models:
         return models[0]

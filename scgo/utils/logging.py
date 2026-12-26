@@ -97,6 +97,8 @@ class _FileLockDebugFilter(logging.Filter):
 _filelock_handler: _InductorFileLockHandler | None = None
 _filelock_filter: _FileLockDebugFilter | None = None
 _OWNED_HANDLER_ATTR = "_scgo_owned_handler"
+_active_logging_state: tuple[int, str, bool] | None = None
+_active_owned_handler: logging.StreamHandler | None = None
 
 
 def get_logger(name: str) -> logging.Logger:
@@ -165,14 +167,26 @@ def configure_logging(
         hpc_mode: If True, suppresses more third-party logs (default when None,
             unless ``SCGO_LOCAL_DEV=1``). If False, only WARNING+ for most libs.
     """
+    global _active_logging_state, _active_owned_handler
     if hpc_mode is None:
         hpc_mode = os.environ.get("SCGO_LOCAL_DEV") != "1"
-    apply_scgo_runtime_warning_filters()
     verbosity = validate_verbosity(verbosity)
     resolved_format = resolve_log_format(format_string)
-
+    desired_state = (verbosity, resolved_format, bool(hpc_mode))
     level = VERBOSITY_LEVELS[verbosity]
     root_logger = logging.getLogger()
+
+    if (
+        _active_logging_state == desired_state
+        and root_logger.level == level
+        and _active_owned_handler is not None
+        and _active_owned_handler in root_logger.handlers
+        and _active_owned_handler.stream is sys.stdout
+        and _active_owned_handler.level == level
+    ):
+        return
+
+    apply_scgo_runtime_warning_filters()
     root_logger.setLevel(level)
 
     # Refresh owned console handler only; leave host/pytest handlers alone.
@@ -181,16 +195,16 @@ def configure_logging(
             handler.close()
             root_logger.removeHandler(handler)
 
-    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler: logging.StreamHandler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(level)
     setattr(console_handler, _OWNED_HANDLER_ATTR, True)
-
-    formatter = logging.Formatter(resolved_format)
-    console_handler.setFormatter(formatter)
+    console_handler.setFormatter(logging.Formatter(resolved_format))
     root_logger.addHandler(console_handler)
 
     _install_filelock_sink()
     _suppress_third_party_loggers(level, hpc_mode=hpc_mode)
+    _active_logging_state = desired_state
+    _active_owned_handler = console_handler
 
 
 def _install_filelock_sink() -> None:

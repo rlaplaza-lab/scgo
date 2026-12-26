@@ -187,6 +187,12 @@ def test_comma_composition_result_is_always_a_real_element() -> None:
         "pt0au",
         "AuPt0",
         "Pt3au",
+        "Pt,,Au",
+        "Pt,",
+        ",Pt",
+        "Pt02",
+        "pt02",
+        "Pt(CO)02",
     ],
 )
 def test_parse_composition_arg_rejects_invalid(formula: str) -> None:
@@ -205,6 +211,8 @@ def test_parse_composition_arg_rejects_invalid(formula: str) -> None:
         ("ho2ru9w2", "multiple elements"),
         ("", "Empty composition"),
         ("Pt0", "Zero atom count"),
+        ("Pt02", "Leading-zero atom count"),
+        ("Pt,,Au", "Empty comma-separated symbol"),
     ],
 )
 def test_parse_composition_arg_error_detail(
@@ -313,41 +321,26 @@ def test_prepare_algorithm_kwargs_preserves_niter_for_simple() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_initialize_params_drops_leaked_mace_dispersion_on_model_switch() -> None:
-    merged = initialize_params(
-        {
-            "calculator": "MACE",
-            "calculator_kwargs": {"model_name": "mace_mp_0b3"},
-        }
-    )
-    assert merged["calculator_kwargs"]["model_name"] == "mace_mp_0b3"
-    assert "dispersion_xc" not in merged["calculator_kwargs"]
+@pytest.mark.parametrize(
+    ("calc_kwargs", "expect_disp"),
+    [
+        ({"model_name": "mace_mp_0b3"}, None),
+        ({"model_name": "mace_mp_0b3", "dispersion_xc": "r2scan"}, "r2scan"),
+    ],
+)
+def test_initialize_params_mace_dispersion_normalization(
+    calc_kwargs: dict[str, Any], expect_disp: str | None
+) -> None:
+    merged = initialize_params({"calculator": "MACE", "calculator_kwargs": calc_kwargs})
+    assert merged["calculator_kwargs"].get("dispersion_xc") == expect_disp
 
-
-def test_initialize_params_preserves_explicit_mace_dispersion() -> None:
-    merged = initialize_params(
-        {
-            "calculator": "MACE",
-            "calculator_kwargs": {
-                "model_name": "mace_mp_0b3",
-                "dispersion_xc": "r2scan",
-            },
-        }
-    )
-    assert merged["calculator_kwargs"]["dispersion_xc"] == "r2scan"
-
-
-def test_initialize_ts_params_drops_leaked_mace_dispersion_on_model_switch() -> None:
     go_params = initialize_params(None)
-    assert go_params["calculator_kwargs"].get("dispersion_xc") == "r2scan"
-
     merged_ts = initialize_ts_params(
-        {"calculator_kwargs": {"model_name": "mace_mp_0b3"}},
+        {"calculator_kwargs": calc_kwargs},
         system_type="gas_cluster",
         go_params=go_params,
     )
-    assert merged_ts["calculator_kwargs"]["model_name"] == "mace_mp_0b3"
-    assert "dispersion_xc" not in merged_ts["calculator_kwargs"]
+    assert merged_ts["calculator_kwargs"].get("dispersion_xc") == expect_disp
 
 
 def test_prepare_algorithm_kwargs_preserves_per_algo_adsorbate_flags() -> None:

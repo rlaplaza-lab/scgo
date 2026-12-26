@@ -326,7 +326,7 @@ def test_oom_scaler_backoff_is_scoped_by_kind_and_respects_single_group_floor() 
     )
     relaxer._optimize_batcher = opt_b
     relaxer._static_batcher = stat_b
-    neb_vram = relaxer._get_neb_vram_state()
+    neb_vram = relaxer._neb_vram_state
     neb_vram.max_memory_scaler = 80.0
     neb_vram.min_group_scaler = 20.0
 
@@ -479,3 +479,62 @@ def test_upet_extra_input_fallback_raises_not_implemented_for_fd_fallback(
         SCGOConfigurationError, match="Could not extract MetatomicModel"
     ):
         calc_empty.get_hessian(atoms)
+
+
+def test_tracked_neb_model_caches_all_endpoints_and_fixbondlengths_handles_inactive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_TrackedNEBModel`` skips endpoint evals once cached; inactive bond forces are no-ops."""
+    import torch_sim as ts
+    from torch_sim.optimizers import OptimState
+
+    import scgo.calculators.torchsim_neb as ts_neb
+    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
+
+    monkeypatch.setattr(
+        ts_neb,
+        "apply_constrained_neb_forces",
+        lambda _state, _energy, raw_forces, **_kw: raw_forces,
+    )
+
+    calls: list[int] = []
+
+    class _CountingSpring(_SpringTorchSimModel):
+        def forward(self, state: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
+            calls.append(int(state.n_systems))
+            return super().forward(state, **kwargs)
+
+    band = [
+        Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0 + 0.1 * k]])
+        for k in range(3)
+    ]
+    st = ts.initialize_state(band, torch.device("cpu"), torch.float64)
+    st.group_idx = torch.zeros(3, dtype=torch.long)
+    st.system_extras["scgo_band_id"] = torch.zeros(3, dtype=torch.long)
+    st.system_extras["scgo_band_role"] = torch.tensor([-1, 0, 1], dtype=torch.long)
+
+    tracked = ts_neb._tracked_neb_model_cls()(
+        _CountingSpring(), n_bands=1, spring_constant=0.1, climb=False
+    )
+    assert tracked._all_endpoints_cached is False
+    out0 = tracked(st)
+    assert calls == [3]
+    assert tracked._all_endpoints_cached is True
+
+    opt_st = OptimState.from_state(
+        st, energy=out0["energy"], forces=out0["forces"], stress=None
+    )
+    tracked(opt_st)
+    # Only the 1 interior image is evaluated once endpoints are cached.
+    assert calls == [3, 1]
+
+    tracked.reset_step_tracking()
+    assert tracked._all_endpoints_cached is False
+
+    # All-fixed endpoints in TorchSimFixBondLengths.adjust_forces leave forces unchanged without sync.
+    st1 = ts.initialize_state([band[0]], torch.device("cpu"), torch.float64)
+    con = TorchSimFixBondLengths([[0, 1]], [1.0], fixed_atom_indices=[0, 1])
+    f = torch.tensor([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]], dtype=torch.float64)
+    f_orig = f.clone()
+    con.adjust_forces(st1, f)
+    assert torch.equal(f, f_orig)

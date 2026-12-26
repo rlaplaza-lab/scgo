@@ -22,6 +22,7 @@ from scgo.constants import DEFAULT_NEB_SPRING_CONSTANT
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
+from scgo.utils.validation import extract_fixatoms_indices
 
 logger = get_logger(__name__)
 
@@ -119,11 +120,13 @@ def _tracked_neb_model_cls() -> type[Any]:
             self._has_product = torch.zeros(
                 int(n_bands), dtype=torch.bool, device=self._device
             )
+            self._all_endpoints_cached = False
 
         def reset_step_tracking(self) -> None:
             self.band_steps.zero_()
             self._has_reactant.zero_()
             self._has_product.zero_()
+            self._all_endpoints_cached = False
 
         def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
             band_ids = state.system_extras.get("scgo_band_id")
@@ -135,12 +138,14 @@ def _tracked_neb_model_cls() -> type[Any]:
                 and band_roles is not None
             ):
                 interior_mask = band_roles == 0
-                can_reuse_endpoints = (
-                    interior_mask.any()
-                    & self._has_reactant[band_ids].all()
-                    & self._has_product[band_ids].all()
+                can_reuse_endpoints = self._all_endpoints_cached or bool(
+                    (
+                        interior_mask.any()
+                        & self._has_reactant[band_ids].all()
+                        & self._has_product[band_ids].all()
+                    ).item()
                 )
-                if bool(can_reuse_endpoints.item()):
+                if can_reuse_endpoints:
                     interior_sys_idx = torch.nonzero(
                         interior_mask, as_tuple=False
                     ).reshape(-1)
@@ -193,6 +198,10 @@ def _tracked_neb_model_cls() -> type[Any]:
                         e_flat[p_mask].detach().to(self._dtype)
                     )
                     self._has_product[p_ids] = True
+                    if not self._all_endpoints_cached and bool(
+                        (self._has_reactant.all() & self._has_product.all()).item()
+                    ):
+                        self._all_endpoints_cached = True
 
             forces = apply_constrained_neb_forces(
                 state,
@@ -224,11 +233,11 @@ def unwrap_periodic_neb_band(
     moiety_breaks_mic = bool(out[-1].info.get("scgo_moiety_breaks_mic"))
     unwrap_idx: list[int] | slice
     if moiety_breaks_mic:
-        if collect_fixatoms_fn is None:
-            from scgo.calculators.torchsim_helpers import collect_ase_fixatoms_indices
-
-            collect_fixatoms_fn = collect_ase_fixatoms_indices
-        unwrap_idx = collect_fixatoms_fn(out[0])
+        unwrap_idx = (
+            collect_fixatoms_fn(out[0])
+            if collect_fixatoms_fn is not None
+            else sorted(extract_fixatoms_indices(out[0]))
+        )
         if not unwrap_idx:
             return out
     else:
@@ -338,7 +347,7 @@ def run_neb_stage(
         probe_cap = min(probe_cap, explicit_atom_cap)
     probe_cap = max(probe_cap, max_band_atoms)
 
-    neb_vram = relaxer._get_neb_vram_state()
+    neb_vram = relaxer._neb_vram_state
     neb_batcher: Any
     if device_type == "cuda" and relaxer.autobatcher is not False:
         cached_scaler: float | None = None

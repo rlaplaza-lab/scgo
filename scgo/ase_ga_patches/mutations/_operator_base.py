@@ -231,6 +231,7 @@ class MutationOperator(OffspringCreator):
     surface_normal_axis: int
     last_attempt_count: int
     rng: np.random.Generator
+    allow_disconnected_mobile: bool = False
 
     def _init_operator(
         self,
@@ -278,11 +279,11 @@ class MutationOperator(OffspringCreator):
         )
 
 
-def _accept_connected_kwargs(operator: Any, slab: Atoms) -> dict[str, Any]:
+def _accept_connected_kwargs(operator: MutationOperator, slab: Atoms) -> dict[str, Any]:
     """Clash and connectivity arguments shared by the local operators."""
-    target_tags = getattr(operator, "target_tags", None)
-    is_periodic_sheet = bool(getattr(operator._policy, "slab_is_search_target", False))
-    split_zero = bool(getattr(operator, "split_core_tag", False)) and (
+    target_tags = operator.target_tags
+    is_periodic_sheet = bool(operator._policy.slab_is_search_target)
+    split_zero = operator.split_core_tag and (
         is_periodic_sheet or target_tags is None or 0 in {int(t) for t in target_tags}
     )
     return {
@@ -291,9 +292,7 @@ def _accept_connected_kwargs(operator: Any, slab: Atoms) -> dict[str, Any]:
         "test_dist_to_slab": operator.test_dist_to_slab,
         "use_tags": operator.use_tags,
         "use_mic": bool(operator._policy.uses_surface),
-        "check_connectivity": not bool(
-            getattr(operator, "allow_disconnected_mobile", False)
-        ),
+        "check_connectivity": not operator.allow_disconnected_mobile,
         "connectivity_factor": resolve_op_connectivity_factor(operator),
         "system_type": operator.system_type,
         "split_tag_zero": split_zero,

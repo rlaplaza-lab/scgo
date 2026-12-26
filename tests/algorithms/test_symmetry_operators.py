@@ -55,7 +55,7 @@ from scgo.symmetry.operators import (
 )
 from scgo.symmetry.policy import contains_required_point_group, normalize_point_group
 from scgo.symmetry.representatives import (
-    _match_reps_by_element_and_shell,
+    _match_and_align_finite_au,
     displace_core_representatives_along_free_axes,
 )
 from scgo.utils.mutation_weights import get_adaptive_mutation_config
@@ -1837,11 +1837,14 @@ def test_orbit_multiplicity_matching_and_swap_safety(
     """Representative matching requires identical orbit multiplicities to prevent swaps into lower orbits."""
     pos = np.array([[0.0, 0.0, 1.0], [2.0, 0.0, 0.0], [-2.0, 0.0, 0.0]])
     zs = [78, 78, 78]
-    assert _match_reps_by_element_and_shell(
-        pos, zs, [0, 1], pos, zs, [0, 1], mults_a=[1, 2], mults_b=[1, 2]
-    ) == [0, 1]
     assert (
-        _match_reps_by_element_and_shell(
+        _match_and_align_finite_au(
+            pos, zs, [0, 1], pos, zs, [0, 1], mults_a=[1, 2], mults_b=[1, 2]
+        )
+        is not None
+    )
+    assert (
+        _match_and_align_finite_au(
             pos, zs, [0, 1], pos, zs, [0, 1], mults_a=[1, 2], mults_b=[2, 2]
         )
         is None

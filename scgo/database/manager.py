@@ -140,11 +140,9 @@ class SCGODatabaseManager:
         Returns:
             List of Atoms objects sorted by energy (lowest first)
         """
+        formula = get_cluster_formula(composition) if composition else None
         cache_key = self._make_cache_key(
-            "ref_structs",
-            db_glob_pattern,
-            get_cluster_formula(composition) if composition else None,
-            max_structures,
+            "ref_structs", db_glob_pattern, formula, max_structures
         )
         matched_paths = discover_db_files(
             self.base_dir,
@@ -158,20 +156,13 @@ class SCGODatabaseManager:
             if not force_reload:
                 hit, cached = self._get_valid_cached(cache_key, fp)
                 if hit:
-                    if composition:
-                        formula = get_cluster_formula(composition)
-                        logger.debug(
-                            "Using cached reference structures for %s", formula
-                        )
-                    else:
-                        logger.debug("Using cached reference structures")
+                    logger.debug(
+                        "Using cached reference structures (%s)",
+                        formula or "all compositions",
+                    )
                     return [copy_atoms(a) for a in cached]
 
-        if composition:
-            formula = get_cluster_formula(composition)
-            logger.debug("Loading reference structures for %s", formula)
-        else:
-            logger.debug("Loading reference structures (all compositions)")
+        logger.debug("Loading reference structures (%s)", formula or "all compositions")
 
         structures = load_reference_structures(
             db_glob_pattern=str(self.base_dir / db_glob_pattern),

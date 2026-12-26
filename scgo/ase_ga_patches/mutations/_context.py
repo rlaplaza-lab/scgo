@@ -8,11 +8,12 @@ from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
+from scipy.sparse.csgraph import connected_components as _connected_components
 
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
     build_same_moiety_mask,
-    gather_atoms_by_tag,
+    gather_positions_by_tag,
     mobile_self_clash_arrays,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
@@ -163,27 +164,15 @@ class _MutationContext:
 
     def is_connected_pos(self, pos: np.ndarray) -> bool:
         """Fast array-first connectivity check using cached covalent bond matrix."""
-        n = len(pos)
-        if n < 2:
+        if len(pos) < 2:
             return True
         d_mat = _geom_pairwise_distances(
             pos, cell=self.cell, pbc=self.pbc, use_mic=self.use_mic
         )
-        adj = d_mat <= self.bond_thresh_matrix()
-        visited = [False] * n
-        visited[0] = True
-        stack = [0]
-        count = 1
-        while stack:
-            u = stack.pop()
-            for v in np.flatnonzero(adj[u]).tolist():
-                if not visited[v]:
-                    visited[v] = True
-                    count += 1
-                    if count == n:
-                        return True
-                    stack.append(v)
-        return count == n
+        n_comp, _ = _connected_components(
+            d_mat <= self.bond_thresh_matrix(), directed=False
+        )
+        return int(n_comp) == 1
 
     def parent_is_connected(self) -> bool:
         if self._parent_connected is None:
@@ -202,14 +191,13 @@ class _MutationContext:
             return False
         check_pos = pos
         if self.use_tags and not already_gathered and bool(np.any(self.pbc)):
-            cand = Atoms(
-                self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
-            )
-            gather_atoms_by_tag(
-                cand,
+            check_pos, _ = gather_positions_by_tag(
+                pos,
+                self.tags,
+                self.cell,
+                self.pbc,
                 skip_tag=0 if slab_is_search_target(self.system_type) else None,
             )
-            check_pos = cand.get_positions()
         return mobile_self_clash_arrays(
             self.num,
             check_pos,
@@ -371,33 +359,14 @@ def _disconnection_gap_arrays(
     use_mic: bool = False,
 ) -> float:
     """Array-first shortest gap between the largest component and any other fragment."""
-    n = len(positions)
-    if n < 2:
+    if len(positions) < 2:
         return 0.0
     d_mat = _geom_pairwise_distances(positions, cell=cell, pbc=pbc, use_mic=use_mic)
-    adj = d_mat <= bond_thresh
-    visited = [False] * n
-    groups: list[list[int]] = []
-    for start in range(n):
-        if visited[start]:
-            continue
-        visited[start] = True
-        comp = [start]
-        stack = [start]
-        while stack:
-            u = stack.pop()
-            for v in np.flatnonzero(adj[u]).tolist():
-                if not visited[v]:
-                    visited[v] = True
-                    comp.append(v)
-                    stack.append(v)
-        groups.append(comp)
-    if len(groups) <= 1:
+    n_comp, labels = _connected_components(d_mat <= bond_thresh, directed=False)
+    if int(n_comp) <= 1:
         return 0.0
-    groups.sort(key=len, reverse=True)
-    largest = groups[0]
-    other = [idx for grp in groups[1:] for idx in grp]
-    return float(np.min(d_mat[np.ix_(other, largest)]))
+    largest = labels == int(np.argmax(np.bincount(labels)))
+    return float(np.min(d_mat[np.ix_(~largest, largest)]))
 
 
 def _rescue_best_candidate(
@@ -465,7 +434,7 @@ def _rescue_best_candidate(
     if best_pos is None:
         return None
 
-    axis = int(getattr(ctx.operator, "surface_normal_axis", 2))
+    axis = int(ctx.operator.surface_normal_axis)
     eff_check_conn = (
         ctx.check_connectivity
         if check_connectivity_proj is None
@@ -497,6 +466,8 @@ def _rescue_best_candidate(
             use_mic=ctx.use_mic,
             connectivity_factor=ctx.cf,
             movable_mask=movable_mask,
+            use_tags=ctx.use_tags,
+            split_tag_zero=ctx.split_tag_zero,
         )
         reconnected.set_positions(
             _seat_if_needed(reconnected.get_positions()), apply_constraint=False
@@ -529,6 +500,7 @@ def _rescue_best_candidate(
         max_steps=max_steps,
         margin=margin,
         rng=ctx.operator.rng,
+        req_matrix=ctx.req_matrix() if ctx.blmin else None,
     )
     if surface_mode == "seat":
         repaired_pos = _seat_if_needed(repaired_pos)
@@ -589,5 +561,6 @@ def _try_swap_with_local_relief(
         max_steps=DEFAULT_LOCAL_RELIEF_MAX_STEPS,
         margin=DEFAULT_LOCAL_RELIEF_MARGIN,
         rng=ctx.operator.rng,
+        req_matrix=ctx.req_matrix() if ctx.blmin else None,
     )
     return ctx.accept_pos(relaxed_pos, already_gathered=already_gathered)

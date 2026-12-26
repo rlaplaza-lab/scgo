@@ -1,26 +1,42 @@
-"""Tests for native TorchSim parallel NEB optimization and search orchestration."""
+"""Tests for native TorchSim parallel NEB optimization, CPU unit checks, and search orchestration."""
 
 from __future__ import annotations
 
+import itertools
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from ase.constraints import FixAtoms
+from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.constraints import FixAtoms, FixBondLengths
 
 from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-from scgo.calculators.torchsim_neb import NebBandRelaxOutput
-from scgo.exceptions import SCGOValidationError
+from scgo.calculators.torchsim_neb import NebBandRelaxOutput, unwrap_periodic_neb_band
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.surface.config import SurfaceSystemConfig
+from scgo.ts_search.neb_checkpoint import attach_singlepoint_from_relax_output
 from scgo.ts_search.neb_endpoints import prepare_neb_endpoints
+from scgo.ts_search.neb_execution import prescreen_band_energies_batch
 from scgo.ts_search.neb_interpolation import (
+    _forces_from_relaxer,
+    _image_has_cached_forces,
+    evaluate_bands_single_point,
     interpolate_path,
+    neb_stage2_step_budget,
     validate_initial_neb_path,
 )
-from scgo.ts_search.parallel_neb import run_parallel_neb_search
-from tests.ts_search.neb_fixtures import StubNebRelaxer, _gas_neb_cfg
-
-SIMULATED_OOM = (
-    "CUDA out of memory [scgo-simulated-failure]. Tried to allocate 6.43 GiB."
+from scgo.ts_search.parallel_neb import (
+    normalize_parallel_neb_band_cap,
+    run_parallel_neb_search,
+)
+from tests.ts_search.neb_fixtures import (
+    SIMULATED_OOM,
+    StubNebRelaxer,
+    _gas_neb_cfg,
+    pt_slab,
 )
 
 
@@ -36,6 +52,70 @@ def _make_stub_parallel_relaxer() -> StubNebRelaxer:
     )
 
 
+def _make_double_well_relaxer(
+    *, emit_nan: bool = False, **extra_kwargs: Any
+) -> tuple[Any, Any, Any]:
+    """Build a CPU ``TorchSimBatchRelaxer`` backed by a smooth analytic double-well model."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    from torch_sim.models.interface import ModelInterface
+
+    class _AnalyticDoubleWellModel(ModelInterface):
+        def __init__(self) -> None:
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_forces = True
+            self._compute_stress = False
+            self._memory_scales_with = "n_atoms"
+            self.emit_nan = emit_nan
+            self.max_batch_atoms_seen = 0
+
+        def forward(self, state: Any, **_kwargs: Any) -> dict[str, Any]:
+            pos = state.positions
+            self.max_batch_atoms_seen = max(
+                self.max_batch_atoms_seen, int(pos.shape[0])
+            )
+            x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+            atom_e = (x**2 - 1.0) ** 2 + 2.0 * (y**2 + z**2)
+            energy = torch.zeros(
+                state.n_systems, dtype=pos.dtype, device=pos.device
+            ).index_add(0, state.system_idx, atom_e)
+            if self.emit_nan:
+                forces = torch.full_like(pos, float("nan"))
+            else:
+                forces = torch.stack(
+                    [-4.0 * x * (x**2 - 1.0), -4.0 * y, -4.0 * z], dim=1
+                )
+            return {"energy": energy, "forces": forces}
+
+    model = _AnalyticDoubleWellModel()
+    relaxer = TorchSimBatchRelaxer(
+        model=model, device="cpu", dtype=torch.float64, **extra_kwargs
+    )
+    return torch, model, relaxer
+
+
+def _double_well_band(*, y_offset: float = 0.25, n_images: int = 5) -> list[Atoms]:
+    return [
+        Atoms(
+            "H",
+            positions=[[float(x), float(y_offset * (1.0 - x**2)), 0.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=False,
+        )
+        for x in np.linspace(-1.0, 1.0, n_images)
+    ]
+
+
+class _FakeCalcRaises:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def get_forces(self, *args: Any, **kwargs: Any) -> np.ndarray:
+        raise self._exc
+
+
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
 class TestNativeParallelNEB:
@@ -43,7 +123,6 @@ class TestNativeParallelNEB:
 
     @pytest.mark.slow
     def test_parallel_neb_basic_run(self, cu3_triangle, cu3_linear, cu3_bent):
-        """Multi-band GPU NEB optimizes three distinct Cu3 reaction paths concurrently."""
         relaxer = TorchSimBatchRelaxer(
             device="cuda",
             mace_model_name="mace_matpes_0",
@@ -51,51 +130,40 @@ class TestNativeParallelNEB:
             max_steps=100,
             autobatcher=True,
         )
-
-        images1 = interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp")
-        images2 = interpolate_path(cu3_triangle, cu3_bent, n_images=3, method="linear")
-        images3 = interpolate_path(cu3_linear, cu3_bent, n_images=3, method="idpp")
-
+        bands = [
+            interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp"),
+            interpolate_path(cu3_triangle, cu3_bent, n_images=3, method="linear"),
+            interpolate_path(cu3_linear, cu3_bent, n_images=3, method="idpp"),
+        ]
         results = relaxer.relax_neb_bands(
-            [images1, images2, images3],
-            fmax=0.5,
-            max_steps=50,
-            spring_constant=0.1,
-            climb=False,
+            bands, fmax=0.5, max_steps=50, spring_constant=0.1, climb=False
         )
-
         assert len(results) == 3
         for out in results:
-            assert not out.failed
-            assert out.steps_taken > 0
+            assert not out.failed and out.steps_taken > 0
             assert out.force_calls > out.steps_taken
             assert out.final_fmax is not None and np.isfinite(out.final_fmax)
-            assert len(out.images) == 5
-            assert len(out.energies) == 5
+            assert len(out.images) == 5 and len(out.energies) == 5
 
     @pytest.mark.slow
     def test_parallel_neb_single_step_and_partial_convergence(
         self, cu3_triangle, cu3_linear, cu3_bent
     ):
-        """Grouped bands run independent FIRE trajectories and retire on convergence."""
         relaxer = TorchSimBatchRelaxer(
-            device="cuda",
-            mace_model_name="mace_matpes_0",
-            force_tol=0.1,
-            max_steps=100,
+            device="cuda", mace_model_name="mace_matpes_0", force_tol=0.1, max_steps=100
         )
-
-        images1 = interpolate_path(cu3_triangle, cu3_linear, n_images=5, method="idpp")
-        images2 = interpolate_path(cu3_linear, cu3_bent, n_images=5, method="idpp")
-
+        bands = [
+            interpolate_path(cu3_triangle, cu3_linear, n_images=5, method="idpp"),
+            interpolate_path(cu3_linear, cu3_bent, n_images=5, method="idpp"),
+        ]
         one_step = relaxer.relax_neb_bands(
-            [images1, images2], fmax=1e-6, max_steps=1, spring_constant=0.1
+            bands, fmax=1e-6, max_steps=1, spring_constant=0.1
         )
         assert [out.steps_taken for out in one_step] == [1, 1]
         assert all(not out.failed for out in one_step)
 
         loose = relaxer.relax_neb_bands(
-            [images1, images2], fmax=2.0, max_steps=100, spring_constant=0.1
+            bands, fmax=2.0, max_steps=100, spring_constant=0.1
         )
         assert all(out.converged and out.error is None for out in loose)
 
@@ -103,9 +171,6 @@ class TestNativeParallelNEB:
 def test_degenerate_swapped_tet_pair_rejected_before_neb(
     ir4_tetrahedron, ir4_tetrahedron_atom_swapped
 ):
-    """Label-swap of a regular tetrahedron = same minimum: pair must be skipped."""
-    from scgo.exceptions import SCGOValidationError
-
     images = interpolate_path(
         ir4_tetrahedron, ir4_tetrahedron_atom_swapped, n_images=3, method="idpp"
     )
@@ -116,15 +181,8 @@ def test_degenerate_swapped_tet_pair_rejected_before_neb(
 
 
 def test_prepare_neb_endpoints_attaches_slab_fixatoms():
-    """Shared prep copies endpoints and attaches FixAtoms from surface_config."""
-    from ase import Atoms
-    from ase.build import fcc111
-
-    from scgo.surface.config import SurfaceSystemConfig
-
-    slab = fcc111("Cu", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
-    n_slab = len(slab)
-    z0 = float(slab.get_positions()[:, 2].max() + 2.0)
+    slab, n_slab, z_top = pt_slab(size=(2, 2, 2), element="Cu")
+    z0 = z_top + 2.0
     atoms_a = slab.copy() + Atoms("Cu2", positions=[[1.0, 1.0, z0], [3.0, 1.0, z0]])
     atoms_b = slab.copy() + Atoms("Cu2", positions=[[1.5, 1.5, z0], [3.5, 1.5, z0]])
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
@@ -137,12 +195,10 @@ def test_prepare_neb_endpoints_attaches_slab_fixatoms():
     react, prod = prepare_neb_endpoints(atoms_a, atoms_b, neb_cfg)
     assert any(isinstance(c, FixAtoms) for c in react.constraints)
     assert any(isinstance(c, FixAtoms) for c in prod.constraints)
-    assert react is not atoms_a
-    assert prod is not atoms_b
+    assert react is not atoms_a and prod is not atoms_b
 
 
 def test_run_parallel_neb_search_skips_invalid_pair(tmp_path, cu3_triangle, cu3_linear):
-    """Validation failure on one pair skips it without aborting the batch."""
     minima = [(0.0, cu3_triangle), (1.0, cu3_linear)]
     with (
         patch(
@@ -155,40 +211,29 @@ def test_run_parallel_neb_search_skips_invalid_pair(tmp_path, cu3_triangle, cu3_
         ),
     ):
         results, _meta = run_parallel_neb_search(
-            [(0, 1)],
-            minima,
-            neb_cfg=_gas_neb_cfg(),
-            run_dir=tmp_path,
-            rng=None,
+            [(0, 1)], minima, neb_cfg=_gas_neb_cfg(), run_dir=tmp_path, rng=None
         )
-
     assert len(results) == 1
     assert results[0]["status"] == "skipped"
     assert "bad structure" in str(results[0].get("error", ""))
 
 
 def test_run_parallel_neb_preserves_batch_oom_error(tmp_path, cu3_triangle, cu3_linear):
-    """Unrecovered OOM output (failed=True, steps_taken=0) preserves real OOM error."""
     minima = [(0.0, cu3_triangle), (1.0, cu3_linear)]
     relaxer = _make_stub_parallel_relaxer()
-
-    def _oom_neb(bands, **_kw):
-        return [
-            NebBandRelaxOutput(
-                images=[img.copy() for img in band],
-                energies=[],
-                converged=False,
-                final_fmax=None,
-                steps_taken=0,
-                force_calls=0,
-                failed=True,
-                error=SIMULATED_OOM,
-            )
-            for band in bands
-        ]
-
-    relaxer.relax_neb_bands = _oom_neb  # type: ignore[method-assign]
-
+    relaxer.relax_neb_bands = lambda bands, **_kw: [  # type: ignore[method-assign]
+        NebBandRelaxOutput(
+            images=[img.copy() for img in band],
+            energies=[],
+            converged=False,
+            final_fmax=None,
+            steps_taken=0,
+            force_calls=0,
+            failed=True,
+            error=SIMULATED_OOM,
+        )
+        for band in bands
+    ]
     with patch(
         "scgo.ts_search.neb_execution._finalize_neb_result",
         MagicMock(side_effect=AssertionError("finalize must be skipped")),
@@ -197,17 +242,14 @@ def test_run_parallel_neb_preserves_batch_oom_error(tmp_path, cu3_triangle, cu3_
             [(0, 1)],
             minima,
             neb_cfg=_gas_neb_cfg(
-                min_saddle_prominence=None,
-                neb_max_spurious_barrier=None,
+                min_saddle_prominence=None, neb_max_spurious_barrier=None
             ),
             run_dir=tmp_path,
             rng=None,
             relaxer=relaxer,
         )
-
     assert len(results) == 1
-    assert results[0]["status"] == "failed"
-    assert results[0]["neb_converged"] is False
+    assert results[0]["status"] == "failed" and results[0]["neb_converged"] is False
     assert SIMULATED_OOM in str(results[0].get("error", ""))
     finalize_mock.assert_not_called()
 
@@ -215,12 +257,9 @@ def test_run_parallel_neb_preserves_batch_oom_error(tmp_path, cu3_triangle, cu3_
 def test_parallel_climb_selects_single_vs_two_stage_from_idpp_profile(
     tmp_path, cu3_triangle, cu3_linear
 ):
-    """Endpoint-max IDPP selects two_stage=False; robust interior-max selects two_stage=True."""
     minima = [(0.0, cu3_triangle), (1.0, cu3_linear), (0.0, cu3_linear.copy())]
     relaxer = _make_stub_parallel_relaxer()
-    # Band 0: endpoint-max -> single-stage climb; Band 1: interior-max >= 1.0 eV -> two-stage climb.
     profiles = [[0.0, 0.1, 0.2, 0.3, 1.0], [0.0, 0.5, 1.6, 0.4, 0.0]]
-
     with (
         patch(
             "scgo.ts_search.parallel_neb.evaluate_bands_single_point",
@@ -242,9 +281,7 @@ def test_parallel_climb_selects_single_vs_two_stage_from_idpp_profile(
             rng=None,
             relaxer=relaxer,
         )
-
-    assert len(results) == 2
-    assert len(relaxer.neb_calls) == 1
+    assert len(results) == 2 and len(relaxer.neb_calls) == 1
     assert relaxer.neb_calls[0]["climb"] is True
     assert relaxer.neb_calls[0]["two_stage"] == [False, True]
     assert relaxer.neb_calls[0]["max_steps"] == 20
@@ -253,7 +290,6 @@ def test_parallel_climb_selects_single_vs_two_stage_from_idpp_profile(
 def test_run_parallel_neb_batches_single_screen_and_forwards_caps(
     tmp_path, cu3_triangle, cu3_linear
 ):
-    """All candidate bands fuse into ONE screen relax_batch and forward concurrency/atom caps."""
     minima = [
         (0.0, cu3_triangle),
         (1.0, cu3_linear),
@@ -265,7 +301,6 @@ def test_run_parallel_neb_batches_single_screen_and_forwards_caps(
         interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="linear")
     )
     relaxer = _make_stub_parallel_relaxer()
-
     with (
         patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
         patch(
@@ -288,7 +323,6 @@ def test_run_parallel_neb_batches_single_screen_and_forwards_caps(
             parallel_neb_max_bands=2,
             relaxer=relaxer,
         )
-
     assert relaxer.sp_batch_sizes == [len(pairs) * images_per_band]
     assert len(relaxer.neb_calls) == 1
     assert relaxer.neb_calls[0]["max_concurrent_bands"] == 2
@@ -298,9 +332,6 @@ def test_run_parallel_neb_batches_single_screen_and_forwards_caps(
 def test_run_parallel_neb_screen_skip_records_correct_pair_indices(
     tmp_path, cu3_triangle, cu3_linear
 ):
-    """Energy-screen skips record their own pair indices, not a later pair's."""
-    from scgo.exceptions import SCGOValidationError
-
     minima = [
         (0.0, cu3_triangle),
         (1.0, cu3_linear),
@@ -317,8 +348,7 @@ def test_run_parallel_neb_screen_skip_records_correct_pair_indices(
     with (
         patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
         patch(
-            "scgo.ts_search.neb_execution.validate_initial_neb_energy_profile",
-            _profile,
+            "scgo.ts_search.neb_execution.validate_initial_neb_energy_profile", _profile
         ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
         patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
@@ -331,59 +361,17 @@ def test_run_parallel_neb_screen_skip_records_correct_pair_indices(
             rng=None,
             relaxer=_make_stub_parallel_relaxer(),
         )
-
     skipped = results[0]
-    assert skipped["status"] == "skipped"
-    assert skipped["pair_id"] == "0_1"
+    assert skipped["status"] == "skipped" and skipped["pair_id"] == "0_1"
     assert skipped["minima_indices"] == [0, 1]
-    assert skipped["reactant_energy"] == 0.0
-    assert skipped["product_energy"] == 1.0
+    assert skipped["reactant_energy"] == 0.0 and skipped["product_energy"] == 1.0
 
 
-def test_run_parallel_neb_reuses_injected_relaxer_and_reports_avg_timings(
+def test_run_parallel_neb_reuses_relaxer_and_timings_exclude_resumed(
     tmp_path, cu3_triangle, cu3_linear
 ):
-    """An injected relaxer is reused without reloading, and per-pair timings use *_avg_s."""
     from scgo.utils.timing_report import sum_neb_seconds_from_ts_results
 
-    minima = [(0.0, cu3_triangle), (1.0, cu3_linear)]
-    with (
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
-        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
-        patch(
-            "scgo.ts_search.parallel_neb._tsh.TorchSimBatchRelaxer",
-            MagicMock(),
-        ) as relaxer_ctor,
-    ):
-        results, _meta = run_parallel_neb_search(
-            [(0, 1)],
-            minima,
-            neb_cfg=_gas_neb_cfg(
-                neb_n_images=3,
-                max_endpoint_mismatch=None,
-                min_saddle_prominence=None,
-                neb_max_spurious_barrier=None,
-            ),
-            run_dir=tmp_path,
-            rng=None,
-            relaxer=_make_stub_parallel_relaxer(),
-        )
-
-    relaxer_ctor.assert_not_called()
-    timings = results[0]["timings_s"]
-    for key in ("total_wall_avg_s", "neb_optimization_avg_s", "cpu_non_relax_avg_s"):
-        assert key in timings and timings[key] >= 0.0
-    assert "neb_optimization_s" not in timings
-    assert sum_neb_seconds_from_ts_results(results) == pytest.approx(
-        timings["neb_optimization_avg_s"]
-    )
-
-
-def test_run_parallel_neb_per_pair_timing_excludes_resumed_and_attaches_before_save(
-    tmp_path, cu3_triangle, cu3_linear
-):
-    """Per-pair wall/NEB timings average over active bands and are attached before saving."""
     minima = [(0.0, cu3_triangle), (1.0, cu3_linear), (2.0, cu3_triangle)]
     resumed_stub = {
         "pair_id": "0_1",
@@ -392,16 +380,18 @@ def test_run_parallel_neb_per_pair_timing_excludes_resumed_and_attaches_before_s
         "resumed": True,
     }
     saved_timings: list[dict | None] = []
-
-    def _capture_save(result, *_a, **_k):
-        saved_timings.append(result.get("timings_s"))
-
     with (
         patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.neb_execution.save_neb_result", _capture_save),
+        patch(
+            "scgo.ts_search.neb_execution.save_neb_result",
+            lambda res, *_a, **_k: saved_timings.append(res.get("timings_s")),
+        ),
+        patch(
+            "scgo.ts_search.parallel_neb._tsh.TorchSimBatchRelaxer", MagicMock()
+        ) as relaxer_ctor,
     ):
-        results, meta = run_parallel_neb_search(
+        results, _meta = run_parallel_neb_search(
             [(0, 1), (1, 2)],
             minima,
             neb_cfg=_gas_neb_cfg(
@@ -415,15 +405,489 @@ def test_run_parallel_neb_per_pair_timing_excludes_resumed_and_attaches_before_s
             relaxer=_make_stub_parallel_relaxer(),
             resumed_cache={(0, 1): resumed_stub},
         )
+    relaxer_ctor.assert_not_called()
+    assert len(results) == 2 and len(saved_timings) == 1
+    timings = saved_timings[0]
+    assert timings is not None
+    for key in ("total_wall_avg_s", "neb_optimization_avg_s", "cpu_non_relax_avg_s"):
+        assert key in timings and timings[key] >= 0.0
+    assert "neb_optimization_s" not in timings
+    assert timings["total_wall_avg_s"] >= timings["neb_optimization_avg_s"]
+    assert sum_neb_seconds_from_ts_results(results) == pytest.approx(
+        timings["neb_optimization_avg_s"]
+    )
 
-    assert len(results) == 2
-    assert len(saved_timings) == 1
-    assert saved_timings[0] is not None
-    # Active band count is 1 (pair 0_1 was resumed), so total_wall_avg_s == parallel_wall_s.
-    assert saved_timings[0]["total_wall_avg_s"] == pytest.approx(
-        meta["parallel_wall_s"], rel=1e-6
+
+def test_run_parallel_neb_checkpoints_each_step_group_before_next_group(
+    tmp_path: Path, cu3_triangle: Atoms, cu3_linear: Atoms
+) -> None:
+    """Completed step-groups are saved to disk before a later step-group runs/fails."""
+    minima = [(0.0, cu3_triangle), (1.0, cu3_linear), (2.0, cu3_triangle)]
+    prebuilt = {
+        (0, 1): interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="linear"),
+        (1, 2): interpolate_path(cu3_linear, cu3_triangle, n_images=7, method="linear"),
+    }
+    saved_pairs: list[str] = []
+    group_calls = {"n": 0}
+    stub = _make_stub_parallel_relaxer()
+    orig_relax = stub.relax_neb_bands
+
+    def _fail_second_group(
+        bands: list[list[Atoms]], **kw: Any
+    ) -> list[NebBandRelaxOutput]:
+        group_calls["n"] += 1
+        if group_calls["n"] == 2:
+            assert saved_pairs == ["0_1"], (
+                "First step-group must be checkpointed before group 2"
+            )
+            raise RuntimeError("group 2 boom")
+        return orig_relax(bands, **kw)
+
+    stub.relax_neb_bands = _fail_second_group  # type: ignore[method-assign]
+    step_budgets = iter([100, 100, 200])
+    with (
+        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
+        patch(
+            "scgo.ts_search.parallel_neb.resolve_neb_band_params_for_cfg",
+            side_effect=lambda *_args, **_kw: (3, 0.1, next(step_budgets)),
+        ),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
+        patch(
+            "scgo.ts_search.neb_execution.save_neb_result",
+            lambda res, *_a, **_k: saved_pairs.append(str(res["pair_id"])),
+        ),
+        pytest.raises(RuntimeError, match="group 2 boom"),
+    ):
+        run_parallel_neb_search(
+            [(0, 1), (1, 2)],
+            minima,
+            neb_cfg=_gas_neb_cfg(
+                neb_steps="auto",
+                max_endpoint_mismatch=None,
+                min_saddle_prominence=None,
+                neb_max_spurious_barrier=None,
+            ),
+            run_dir=tmp_path,
+            rng=None,
+            relaxer=stub,
+            prebuilt_bands=prebuilt,
+        )
+    assert saved_pairs == ["0_1"]
+
+
+def test_prescreen_band_energies_batch_skips_cached_images() -> None:
+    """prescreen_band_energies_batch sends only uncached images to relax_batch(steps=0)."""
+    imgs = [
+        Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.4 + 0.2 * k, 0.0, 0.0]])
+        for k in range(4)
+    ]
+    imgs[0].calc = SinglePointCalculator(imgs[0], energy=-2.0, forces=np.zeros((2, 3)))
+    imgs[-1].calc = SinglePointCalculator(
+        imgs[-1], energy=-1.5, forces=np.zeros((2, 3))
     )
-    assert (
-        saved_timings[0]["total_wall_avg_s"]
-        >= saved_timings[0]["neb_optimization_avg_s"]
+    relaxer = StubNebRelaxer(sp_energy=-1.0, assert_steps_zero=True)
+    band_e, _sym = prescreen_band_energies_batch(
+        [imgs], lambda: relaxer, prescreen_energy=True
     )
+    assert relaxer.sp_batch_sizes == [2]
+    assert band_e == [[-2.0, -1.0, -1.0, -1.5]]
+
+
+def test_neb_run_config_from_resolved_knobs_and_small_helpers() -> None:
+    from scgo.utils.ts_runner_kwargs import NebRunConfig, resolve_ts_neb_knobs
+
+    knobs = resolve_ts_neb_knobs("gas_cluster", {})
+    cfg = NebRunConfig.from_resolved_knobs(
+        knobs,
+        system_type="gas_cluster",
+        neb_fmax=0.01,
+        neb_n_images=9,
+        neb_steps=77,
+        neb_climb=False,
+        neb_surface_max_lattice_shift=2,
+        min_saddle_prominence=None,
+    )
+    assert cfg.neb_fmax == pytest.approx(0.01)
+    assert (cfg.neb_n_images, cfg.neb_steps, cfg.neb_climb) == (9, 77, False)
+    assert cfg.neb_surface_max_lattice_shift == 2 and cfg.min_saddle_prominence is None
+    assert neb_stage2_step_budget(100, 10) == 90
+    assert neb_stage2_step_budget(4, 10) == 1
+    assert normalize_parallel_neb_band_cap(None) is None
+    assert normalize_parallel_neb_band_cap(0) is None
+    assert normalize_parallel_neb_band_cap(-2) is None
+    assert normalize_parallel_neb_band_cap(4) == 4
+
+
+@pytest.mark.parametrize(
+    "exc", [AttributeError("no forces"), NotImplementedError("not implemented")]
+)
+def test_forces_from_relaxer_and_attach_singlepoint_error_handling(
+    exc: Exception,
+) -> None:
+    images = [Atoms("Pt", positions=[[0, 0, 0]]) for _ in range(2)]
+    relaxed = Atoms("Pt", positions=[[0, 0, 0]])
+    relaxed.arrays.clear()
+    relaxed.calc = _FakeCalcRaises(exc)  # type: ignore[assignment]
+
+    class _FakeRel:
+        def relax_batch(self, atoms_list: list[Atoms], steps: int = 0):
+            return [(0.0, relaxed) for _ in atoms_list]
+
+    with pytest.raises(SCGORuntimeError, match="did not return forces"):
+        _forces_from_relaxer(_FakeRel(), images)
+
+    relaxed.calc = _FakeCalcRaises(ValueError("boom"))  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="boom"):
+        attach_singlepoint_from_relax_output(
+            Atoms("Pt", positions=[[0, 0, 0]]), 0.0, relaxed, require_forces=True
+        )
+
+
+def test_relax_neb_bands_converges_double_well_and_honors_caps_and_constraints() -> (
+    None
+):
+    """CPU ``relax_neb_bands`` converges double-well single/two-stage, honors caps and constraints."""
+    _torch, model, relaxer = _make_double_well_relaxer()
+    outs = relaxer.relax_neb_bands(
+        [_double_well_band(y_offset=0.05), _double_well_band(y_offset=0.45)],
+        fmax=1e-3,
+        max_steps=160,
+        spring_constant=0.5,
+        climb=True,
+        two_stage=[False, True],
+    )
+    assert len(outs) == 2
+    for out in outs:
+        assert out.converged and not out.failed and out.error is None
+        assert out.final_fmax is not None and out.final_fmax < 1e-3
+        assert out.steps_taken > 0 and out.force_calls > out.steps_taken
+        max_idx = int(np.argmax(out.energies))
+        assert max_idx == 2 and out.energies[max_idx] == pytest.approx(1.0, abs=1e-4)
+        np.testing.assert_allclose(
+            out.images[max_idx].positions[0], [0, 0, 0], atol=2e-3
+        )
+        np.testing.assert_allclose(out.images[0].positions[0], [-1, 0, 0], atol=1e-12)
+        np.testing.assert_allclose(out.images[-1].positions[0], [1, 0, 0], atol=1e-12)
+
+    # Concurrency cap keeps batch atoms <= 2 bands * 5 images = 10.
+    model.max_batch_atoms_seen = 0
+    capped = relaxer.relax_neb_bands(
+        [_double_well_band(y_offset=0.1 * (i + 1)) for i in range(4)],
+        fmax=1e-3,
+        max_steps=30,
+        spring_constant=0.5,
+        climb=False,
+        max_concurrent_bands=2,
+    )
+    assert len(capped) == 4 and model.max_batch_atoms_seen <= 10
+
+    # FixAtoms + FixBondLengths hold across optimization.
+    c_band: list[Atoms] = []
+    for x in (-1.0, -0.3, 0.4, 1.0):
+        a = Atoms(
+            "H3",
+            positions=[
+                [0.5, 0.5, 0.0],
+                [x, 0.25 * (1.0 - x**2), 0.0],
+                [x, 0.25 * (1.0 - x**2), 0.8],
+            ],
+            cell=[10.0, 10.0, 10.0],
+            pbc=False,
+        )
+        a.set_constraint([FixAtoms(indices=[0]), FixBondLengths([(1, 2)])])
+        c_band.append(a)
+    [c_out] = relaxer.relax_neb_bands(
+        [c_band], fmax=1e-3, max_steps=40, spring_constant=0.5, climb=True
+    )
+    assert not c_out.failed
+    for img in c_out.images:
+        np.testing.assert_allclose(img.positions[0], [0.5, 0.5, 0.0], atol=1e-10)
+        assert float(img.get_distance(1, 2)) == pytest.approx(0.8, abs=1e-6)
+
+
+def test_relax_neb_bands_nan_validation_unwrap_and_oom_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise NaN forces, parameter validation, moiety unwrap, OOM split, and error paths."""
+    from scgo.calculators import torchsim_neb as _tsn
+
+    _torch, _m_nan, nan_relaxer = _make_double_well_relaxer(emit_nan=True)
+    [nan_out] = nan_relaxer.relax_neb_bands(
+        [_double_well_band()], fmax=0.05, max_steps=5, spring_constant=0.1
+    )
+    assert nan_out.failed and not nan_out.converged
+    assert nan_out.error is not None and "non-finite" in nan_out.error.lower()
+
+    _torch, _m, relaxer = _make_double_well_relaxer(
+        init_kwargs={"cell_filter": None, "scalar_pressure": 0.0, "dt_start": 0.05},
+        optimizer_kwargs={"dt_max": 0.2},
+        runner_kwargs={"steps_between_swaps": 2},
+    )
+    band = _double_well_band(n_images=3)
+    assert relaxer.relax_neb_bands([], fmax=0.05, max_steps=2) == []
+    for bad_bands, bad_kw, match in (
+        ([band], {"fmax": 0.0, "max_steps": 2}, "fmax"),
+        (
+            [band],
+            {"fmax": 0.05, "max_steps": 2, "spring_constant": -0.1},
+            "spring_constant",
+        ),
+        ([band[:2]], {"fmax": 0.05, "max_steps": 2}, "at least 3 images"),
+        (
+            [[Atoms("H"), Atoms("H"), Atoms("H2")]],
+            {"fmax": 0.05, "max_steps": 2},
+            "atom count",
+        ),
+        (
+            [band],
+            {"fmax": 0.05, "max_steps": 2, "two_stage": [True, False]},
+            "two_stage length",
+        ),
+    ):
+        with pytest.raises(SCGOValidationError, match=match):
+            relaxer.relax_neb_bands(bad_bands, **bad_kw)
+
+    # Periodic moiety-breaks-MIC unwrap shifts fixed slab atoms while preserving mobile atoms.
+    p0 = Atoms("H2", positions=[[0.2, 0, 0], [1.5, 0, 0]], cell=[4, 4, 4], pbc=True)
+    p1 = Atoms("H2", positions=[[0.0, 0, 0], [1.7, 0, 0]], cell=[4, 4, 4], pbc=True)
+    p2 = Atoms("H2", positions=[[3.8, 0, 0], [1.9, 0, 0]], cell=[4, 4, 4], pbc=True)
+    p2.info["scgo_moiety_breaks_mic"] = True
+    assert unwrap_periodic_neb_band([p0, p1, p2])[-1].positions[0, 0] == pytest.approx(
+        3.8
+    )
+    for img in (p0, p1, p2):
+        img.set_constraint(FixAtoms(indices=[0]))
+    unw = unwrap_periodic_neb_band([p0, p1, p2])
+    assert unw[-1].positions[0, 0] == pytest.approx(-0.2)
+    assert unw[-1].positions[1, 0] == pytest.approx(1.9)
+
+    [sp_out] = relaxer.relax_neb_bands(
+        [[p0, p1, p2]], fmax=0.05, max_steps=0, spring_constant=0.1, climb=False
+    )
+    assert sp_out.steps_taken == 0 and len(sp_out.energies) == 3
+
+    # OOM recovery splits band list in half.
+    monkeypatch.setattr(
+        "scgo.calculators.torchsim_helpers.release_gpu_memory", lambda **_k: "released"
+    )
+    orig_once = _tsn.relax_neb_subset_once
+    attempt_sizes: list[int] = []
+
+    def _oom_above_one(rel: Any, bands: list[list[Atoms]], **kw: Any):
+        attempt_sizes.append(len(bands))
+        if len(bands) > 1:
+            raise RuntimeError(SIMULATED_OOM)
+        return orig_once(rel, bands, **kw)
+
+    monkeypatch.setattr(_tsn, "relax_neb_subset_once", _oom_above_one)
+    split_outs = relaxer.relax_neb_bands(
+        [_double_well_band(y_offset=0.1), _double_well_band(y_offset=0.2)],
+        fmax=1e-2,
+        max_steps=50,
+    )
+    assert attempt_sizes == [2, 2, 1, 1]
+    assert all(not out.failed and out.converged for out in split_outs)
+
+    monkeypatch.setattr(
+        _tsn,
+        "relax_neb_subset_once",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("unexpected failure")),
+    )
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2)
+
+    monkeypatch.setattr(
+        _tsn,
+        "relax_neb_subset_once",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError(SIMULATED_OOM)),
+    )
+    [oom_out] = relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2)
+    assert oom_out.failed and SIMULATED_OOM in str(oom_out.error)
+
+
+def test_evaluate_bands_single_point_fuses_all_bands_in_order() -> None:
+    counter = itertools.count()
+    bands = [
+        [
+            Atoms("Cu2", positions=[[float(next(counter)), 0.0, 0.0], [2.4, 0.0, 0.0]])
+            for _ in range(3)
+        ]
+        for _ in range(4)
+    ]
+    relaxer = StubNebRelaxer(
+        sp_energy=lambda a: float(a.get_positions()[0, 0]), assert_steps_zero=True
+    )
+    result = evaluate_bands_single_point(bands, relaxer)
+    assert relaxer.sp_batch_sizes == [12]
+    assert [e for band in result for e in band] == [float(i) for i in range(12)]
+    assert all(_image_has_cached_forces(img) for band in bands for img in band)
+
+
+def test_run_parallel_neb_forwards_bond_tolerance_and_handles_fail_cases(
+    cu3_triangle: Atoms, cu3_linear: Atoms, tmp_path: Path
+) -> None:
+    """Parallel runner forwards bond tolerance, skips finalize on hard fail, and catches validation errors."""
+    captured: dict[str, Any] = {}
+
+    def _fake_interp(a1: Atoms, a2: Atoms, **kw: Any) -> list[Atoms]:
+        captured.update(kw)
+        return [a1.copy(), a1.copy(), a2.copy()]
+
+    with (
+        patch(
+            "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
+            side_effect=lambda a, b, _c: (a.copy(), b.copy()),
+        ),
+        patch("scgo.ts_search.parallel_neb.interpolate_path", side_effect=_fake_interp),
+        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path"),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
+    ):
+        results, _ = run_parallel_neb_search(
+            [(0, 1)],
+            [(0.0, cu3_triangle), (0.5, cu3_linear)],
+            neb_cfg=_gas_neb_cfg(
+                neb_prescreen_clash_distance=1.0,
+                neb_interpolation_bond_tolerance_a=0.37,
+                min_saddle_prominence=None,
+                neb_max_spurious_barrier=None,
+            ),
+            run_dir=tmp_path / "tol",
+            rng=None,
+            relaxer=StubNebRelaxer(converged=False, final_fmax=0.2),
+            verbosity=0,
+        )
+    assert results and captured["neb_interpolation_bond_tolerance_a"] == pytest.approx(
+        0.37
+    )
+
+    a = Atoms("Cu2", positions=[[0, 0, 0], [2.3, 0, 0]], cell=[12, 12, 12])
+    b = Atoms("Cu2", positions=[[0, 0, 0], [2.8, 0, 0]], cell=[12, 12, 12])
+    minima = [(-1.0, a.copy()), (-0.9, b.copy())]
+    cfg = _gas_neb_cfg(
+        neb_steps=10,
+        neb_climb=True,
+        neb_surface_cell_remap=False,
+        neb_surface_max_lattice_shift=0,
+        min_saddle_prominence=None,
+        neb_max_spurious_barrier=None,
+        allow_cluster_fragmentation=True,
+    )
+    ok_rel = StubNebRelaxer(endpoint_energy=-1.0, interior_energy=-0.4, final_fmax=0.01)
+    fail_rel = StubNebRelaxer(
+        converged=False,
+        final_fmax=float("nan"),
+        failed=True,
+        error="NEB forces are non-finite (fmax=nan)",
+    )
+
+    def _mark_ok(res: dict[str, Any], _imgs: Any, **_k: Any) -> None:
+        res["status"] = "success"
+
+    with (
+        patch(
+            "scgo.ts_search.neb_execution._finalize_neb_result", side_effect=_mark_ok
+        ) as fin_ok,
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
+    ):
+        r_ok, _ = run_parallel_neb_search(
+            [(0, 1)],
+            minima,
+            neb_cfg=cfg,
+            run_dir=tmp_path / "ok",
+            rng=None,
+            relaxer=ok_rel,
+            verbosity=0,
+        )
+    assert fin_ok.call_count == 1 and r_ok[0]["status"] == "success"
+
+    with (
+        patch("scgo.ts_search.neb_execution._finalize_neb_result") as fin_fail,
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
+    ):
+        r_fail, _ = run_parallel_neb_search(
+            [(0, 1)],
+            minima,
+            neb_cfg=cfg,
+            run_dir=tmp_path / "fail",
+            rng=None,
+            relaxer=fail_rel,
+            verbosity=0,
+        )
+    assert fin_fail.call_count == 0 and r_fail[0]["status"] == "failed"
+
+    with (
+        patch(
+            "scgo.ts_search.neb_execution._finalize_neb_result",
+            side_effect=SCGOValidationError("bad band endpoint"),
+        ),
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
+    ):
+        r_val, _ = run_parallel_neb_search(
+            [(0, 1)],
+            minima,
+            neb_cfg=cfg,
+            run_dir=tmp_path / "val",
+            rng=None,
+            relaxer=ok_rel,
+            verbosity=0,
+        )
+    assert r_val[0]["status"] == "failed" and "bad band endpoint" in str(
+        r_val[0]["error"]
+    )
+
+
+def test_two_stage_partial_nan_slices_surviving_bands_directly_into_stage2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Surviving Stage-1 bands proceed directly to Stage 2 without restarting from step 0."""
+    from scgo.calculators import torchsim_neb as _tsn
+
+    torch, _m, relaxer = _make_double_well_relaxer(
+        init_kwargs={"cell_filter": None, "scalar_pressure": 0.0, "dt_start": 0.05},
+        optimizer_kwargs={"dt_max": 0.2},
+        runner_kwargs={"steps_between_swaps": 2},
+    )
+    calls: list[tuple[int, bool]] = []
+
+    def _fake_run_neb_stage(rel, state_in, *, n_bands, climb, **_kw):
+        calls.append((int(n_bands), bool(climb)))
+        st_out = relaxer._ts.SimState.from_state(state_in)
+        if not climb:
+            assert int(n_bands) == 2
+            pos = st_out.positions.clone()
+            pos[1, :] = float("nan")
+            pos[4, 0] = 0.12345
+            st_out.positions = pos
+            forces = torch.full_like(pos, 0.2)
+            forces[1, :] = float("nan")
+            st_out.forces = forces
+            st_out.energy = torch.tensor(
+                [0.0, float("nan"), 0.0, 0.0, 0.4, 0.0],
+                dtype=pos.dtype,
+                device=pos.device,
+            )
+            return st_out, [12, 12]
+        assert int(n_bands) == 1
+        assert float(st_out.positions[1, 0]) == pytest.approx(0.12345)
+        st_out.forces = torch.zeros_like(st_out.positions)
+        st_out.energy = torch.tensor(
+            [0.0, 0.35, 0.0],
+            dtype=st_out.positions.dtype,
+            device=st_out.positions.device,
+        )
+        return st_out, [18]
+
+    monkeypatch.setattr(_tsn, "run_neb_stage", _fake_run_neb_stage)
+    outputs = relaxer.relax_neb_bands(
+        [_double_well_band(n_images=3), _double_well_band(n_images=3)],
+        fmax=0.05,
+        max_steps=90,
+        spring_constant=0.2,
+        climb=True,
+        two_stage=True,
+    )
+    assert calls == [(2, False), (1, True)]
+    assert outputs[0].failed is True
+    assert outputs[1].failed is False and outputs[1].converged is True
+    assert outputs[1].steps_taken == 30

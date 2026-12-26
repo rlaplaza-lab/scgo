@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 from numpy.random import default_rng
 
 import scgo.cluster_adsorbate.detach as detach_mod
@@ -16,7 +15,6 @@ from scgo.algorithms.ga_operators import (
 from scgo.algorithms.partition_metadata import apply_mobile_core_ads_tags
 from scgo.ase_ga_patches.mutations._operator_base import resolve_op_connectivity_factor
 from scgo.cluster_adsorbate.detach import FragmentDetachMutation
-from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import AdsorbateDefinition, StructureValidationPolicy
 from scgo.utils.geometry_math import mic_displacement, unwrap_fragment_positions
@@ -25,7 +23,7 @@ from scgo.utils.mutation_weights import (
     calculate_system_type_weights,
     get_adaptive_mutation_config,
 )
-from tests.helpers import oh_template
+from tests.helpers import blmin_for_atoms, build_pt111_slab, oh_template
 
 
 def _ads() -> AdsorbateDefinition:
@@ -38,7 +36,7 @@ def _ads() -> AdsorbateDefinition:
 
 def _supported_oh(z_offset: float = 1.5) -> tuple[Atoms, int]:
     """Pt3 + OH on a small slab. ``z_offset`` is the O height above the cluster."""
-    slab = fcc111("Pt", size=(6, 6, 2), vacuum=8.0, orthogonal=True)
+    slab = build_pt111_slab(size=(6, 6, 2), vacuum=8.0, pbc=(True, True, False))
     n_slab = len(slab)
     z_top = float(np.max(slab.positions[:, 2]))
     xy = np.mean(slab.positions[:, :2], axis=0)
@@ -63,7 +61,7 @@ def _supported_oh(z_offset: float = 1.5) -> tuple[Atoms, int]:
 
 def _operator(full: Atoms, n_slab: int, seed: int = 0) -> FragmentDetachMutation:
     return FragmentDetachMutation(
-        build_blmin_from_zs(full.numbers, ratio=0.7),
+        blmin_for_atoms(full, ratio=0.7),
         n_top=len(full) - n_slab,
         system_type="surface_cluster_adsorbate",
         adsorbate_definition=_ads(),
@@ -74,21 +72,22 @@ def _operator(full: Atoms, n_slab: int, seed: int = 0) -> FragmentDetachMutation
 
 def test_fragment_detach_moves_bound_fragment_onto_slab() -> None:
     full, n_slab = _supported_oh()
-    template_bond = 0.96
     core_parent = full.positions[n_slab : n_slab + 3].copy()
     op = _operator(full, n_slab)
-    for seed in range(40):
+    successes = 0
+    checked_individual = False
+    for seed in range(10):
         op.rng = default_rng(seed)
         out = op.mutate(full)
         if out is None:
             continue
+        successes += 1
         np.testing.assert_allclose(
             out.positions[n_slab : n_slab + 3], core_parent, atol=1e-12
         )
-        bond = float(
+        assert float(
             np.linalg.norm(out.positions[n_slab + 4] - out.positions[n_slab + 3])
-        )
-        assert abs(bond - template_bond) < 1e-6
+        ) == pytest.approx(0.96, abs=1e-6)
         ok, msg = validate_supported_cluster_deposit(
             out,
             n_slab,
@@ -101,7 +100,7 @@ def test_fragment_detach_moves_bound_fragment_onto_slab() -> None:
             ),
         )
         assert ok, msg
-        rejected, _reject_msg = validate_supported_cluster_deposit(
+        rejected, _ = validate_supported_cluster_deposit(
             out,
             n_slab,
             surface_normal_axis=2,
@@ -113,11 +112,12 @@ def test_fragment_detach_moves_bound_fragment_onto_slab() -> None:
             ),
         )
         assert not rejected
-        op.rng = default_rng(seed)
-        child, _desc = op.get_new_individual([full])
-        assert child is not None
-        return
-    raise AssertionError("fragment_detach did not succeed within 40 seeds")
+        if not checked_individual:
+            op.rng = default_rng(seed)
+            child, _desc = op.get_new_individual([full])
+            assert child is not None
+            checked_individual = True
+    assert successes >= 6, f"Low fragment_detach success rate: {successes}/10"
 
 
 def test_fragment_detach_rejects_non_touching_and_clashing_placements(
@@ -194,8 +194,8 @@ def test_fragment_detach_returns_none_when_fragment_is_already_off() -> None:
 def test_fragment_detach_is_unregistered_without_the_flag() -> None:
     comp = ["Pt", "Pt", "Pt", "O", "H"]
     ads = _ads()
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    blmin = build_blmin_from_zs([78, 78, 8, 1], ratio=0.7)
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=6.0)
+    blmin = blmin_for_atoms(Atoms(comp), ratio=0.7)
     _ops, names = create_mutation_operators(
         comp,
         len(comp),
@@ -227,8 +227,8 @@ def test_fragment_detach_is_unregistered_without_the_flag() -> None:
 def test_fragment_detach_is_registered_and_weighted_when_flag_is_on() -> None:
     comp = ["Pt", "Pt", "Pt", "O", "H"]
     ads = _ads()
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    blmin = build_blmin_from_zs([78, 78, 8, 1], ratio=0.7)
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=6.0)
+    blmin = blmin_for_atoms(Atoms(comp), ratio=0.7)
     _ops, names = create_mutation_operators(
         comp,
         len(comp),
@@ -280,7 +280,7 @@ def test_filter_spillover_sites_handles_pbc_wrapped_core_and_large_fragment() ->
         slab_surface_layer,
     )
 
-    slab = fcc111("Pt", size=(8, 8, 2), vacuum=8.0, orthogonal=True)
+    slab = build_pt111_slab(size=(8, 8, 2), vacuum=8.0, pbc=(True, True, False))
     z_top = float(np.max(slab.positions[:, 2]))
     cell = slab.cell.array
     # Build a 3-atom core straddling the x=0/Lx periodic boundary.
@@ -342,54 +342,20 @@ def test_fragment_detach_accepts_omitted_fragment_lengths() -> None:
         adsorbate_fragment_lengths=[],
     )
     op = FragmentDetachMutation(
-        build_blmin_from_zs(full.numbers, ratio=0.7),
+        blmin_for_atoms(full, ratio=0.7),
         n_top=len(full) - n_slab,
         system_type="surface_cluster_adsorbate",
         adsorbate_definition=ads_def,
         fragment_templates=[oh_template()],
         rng=default_rng(0),
     )
-    for seed in range(40):
+    successes = 0
+    for seed in range(10):
         op.rng = default_rng(seed)
         out = op.mutate(full)
         if out is not None:
-            assert abs(out.get_distance(n_slab + 3, n_slab + 4) - 0.96) < 1e-6
-            return
-    raise AssertionError("fragment_detach with omitted lengths did not succeed")
-
-
-def test_fragment_detach_forwards_layer_cluster_threshold(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Custom layer_cluster_threshold_ang is forwarded by FragmentDetachMutation."""
-    import scgo.cluster_adsorbate._fragment_mutation as frag_mut_mod
-
-    full, n_slab = _supported_oh()
-    seen: dict[str, list[object]] = {"layer": [], "cutoff": [], "validate": []}
-    for key, mod, attr in (
-        ("layer", detach_mod, "slab_surface_layer"),
-        ("cutoff", frag_mut_mod, "resolve_slab_stacking_cutoff"),
-        ("validate", frag_mut_mod, "validate_supported_cluster_deposit"),
-    ):
-        orig = getattr(mod, attr)
-
-        def _spy(*a, _k=key, _o=orig, **kw):
-            seen[_k].append(kw.get("layer_cluster_threshold_ang"))
-            return _o(*a, **kw)
-
-        monkeypatch.setattr(mod, attr, _spy)
-    op = FragmentDetachMutation(
-        build_blmin_from_zs(full.numbers, ratio=0.7),
-        n_top=len(full) - n_slab,
-        system_type="surface_cluster_adsorbate",
-        adsorbate_definition=_ads(),
-        fragment_templates=[oh_template()],
-        layer_cluster_threshold_ang=0.75,
-        rng=default_rng(0),
-    )
-    for seed in range(40):
-        op.rng = default_rng(seed)
-        if op.mutate(full) is not None:
-            assert all(0.75 in vals for vals in seen.values())
-            return
-    raise AssertionError("fragment_detach did not succeed within 40 seeds")
+            assert out.get_distance(n_slab + 3, n_slab + 4) == pytest.approx(
+                0.96, abs=1e-6
+            )
+            successes += 1
+    assert successes >= 6, f"Low omitted-lengths detach rate: {successes}/10"

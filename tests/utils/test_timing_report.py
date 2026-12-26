@@ -126,6 +126,8 @@ def test_relax_seconds_from_timings_branches(kind: str, timings: dict, expected:
 def test_cpu_non_relax_uses_precomputed_when_present():
     timings = {"cpu_non_relax_s": 8.0, "total_wall_s": 20.0}
     assert cpu_non_relax_seconds_from_timings(timings) == 8.0
+    # Explicit relax_s overrides precomputed cpu_non_relax_s.
+    assert cpu_non_relax_seconds_from_timings(timings, relax_s=5.0) == 15.0
 
 
 def test_cpu_non_relax_infers_from_total_minus_relax():

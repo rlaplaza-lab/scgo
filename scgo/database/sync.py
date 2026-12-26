@@ -39,6 +39,8 @@ _NON_RETRYABLE_OS_ERRORS = (
 )
 
 _RETRY_RNG = random.Random()
+# Minimum jitter multiplier (half-jitter in [0.5, 1.0]) to decorrelate retries.
+_RETRY_JITTER_FLOOR: float = 0.5
 
 
 def _is_retryable_os_error(error: OSError) -> bool:
@@ -65,7 +67,7 @@ class RetryConfig:
 
     def get_delay(self, attempt: int) -> float:
         delay = min(self.initial_delay * (self.backoff_factor**attempt), self.max_delay)
-        return delay * _RETRY_RNG.uniform(0.5, 1.0)
+        return delay * _RETRY_RNG.uniform(_RETRY_JITTER_FLOOR, 1.0)
 
 
 PRESET_DEFAULT = RetryConfig()

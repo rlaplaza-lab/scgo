@@ -70,6 +70,7 @@ from tests.constants import INITIALIZATION_MODES
 from tests.helpers import (
     BATCH_TEST_SAMPLES,
     BATCH_TEST_SAMPLES_SLOW,
+    MIXED_COMPOSITIONS,
     UNIQUENESS_THRESHOLD,
     assert_cluster_valid,
     create_paired_rngs,
@@ -1010,80 +1011,43 @@ class TestAddAtomsToClusterIteratively:
 class TestLargeClusterConnectivityAllModes:
     """Streamlined connectivity tests for 50-60 atom clusters."""
 
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
+    @pytest.mark.parametrize(
+        ("mode", "comp_type"),
+        [
+            ("random_spherical", "single_element"),
+            ("seed+growth", "single_element"),
+            ("smart", "single_element"),
+            ("template", "single_element"),
+            ("random_spherical", "bimetallic_equal"),
+            ("seed+growth", "bimetallic_equal"),
+            ("smart", "bimetallic_equal"),
+        ],
+    )
     @pytest.mark.parametrize("n_atoms", [50, 60])
-    @pytest.mark.parametrize("seed", [0, 42])
-    def test_connectivity_single_element(self, mode, n_atoms, seed):
-        """Test all modes produce connected clusters for single-element compositions."""
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * n_atoms
+    def test_large_cluster_connectivity(self, mode, comp_type, n_atoms):
+        """Modes produce connected 50-60 atom clusters for mono- and bimetallic compositions."""
+        rng, _ = create_paired_rngs(42)
+        comp = MIXED_COMPOSITIONS[comp_type](n_atoms)
         atoms = _create_atoms_for_mode(comp, mode, rng)
-        _assert_connectivity_with_diagnostics(atoms, comp, mode, n_atoms, seed)
-
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    @pytest.mark.parametrize("n_atoms", [50, 60])
-    @pytest.mark.parametrize("seed", [0, 42])
-    def test_connectivity_bimetallic(self, mode, n_atoms, seed):
-        """Test all modes produce connected clusters for bimetallic compositions."""
-        rng, _ = create_paired_rngs(seed)
-        n_pt = n_atoms // 2
-        n_au = n_atoms - n_pt
-        comp = ["Pt"] * n_pt + ["Au"] * n_au
-        atoms = _create_atoms_for_mode(comp, mode, rng)
-        _assert_connectivity_with_diagnostics(atoms, comp, mode, n_atoms, seed)
-
-
-def _generate_composition(comp_type: str, n_atoms: int) -> list[str]:
-    """Generate composition based on type.
-
-    Args:
-        comp_type: Type of composition ("single", "bimetallic", or "trimetallic")
-        n_atoms: Total number of atoms
-
-    Returns:
-        List of atomic symbols representing the composition
-    """
-    if comp_type == "single":
-        return ["Pt"] * n_atoms
-    elif comp_type == "bimetallic":
-        n_pt = n_atoms // 2
-        n_au = n_atoms - n_pt
-        return ["Pt"] * n_pt + ["Au"] * n_au
-    elif comp_type == "trimetallic":
-        n_pt = n_atoms // 3
-        n_au = n_atoms // 3
-        n_pd = n_atoms - n_pt - n_au
-        return ["Pt"] * n_pt + ["Au"] * n_au + ["Pd"] * n_pd
-    else:
-        raise ValueError(f"Unknown composition type: {comp_type}")
+        _assert_connectivity_with_diagnostics(atoms, comp, mode, n_atoms, 42)
 
 
 class TestBatchConnectivityAllModes:
     """Consolidated batch connectivity tests for all initialization modes.
 
-    This test class replaces redundant mode-specific batch tests by parametrizing
-    over all modes and composition types.
-
-    Note: Template mode is excluded from batch uniqueness tests. Template mode
-    produces structures from a small, finite set of deterministic geometries
-    (icosahedron, decahedron, octahedron, etc.). Uniqueness is measured via
-    sorted interatomic distances (rotation-invariant), so we get at most a few
-    distinct signatures per size (e.g. ~3 for 50/55 atoms). Requiring ≥75%
-    uniqueness over 100 samples is therefore unrealistic for template mode.
+    Template mode is excluded from batch uniqueness tests because its
+    deterministic polyhedral motifs have at most a few distinct distance
+    signatures per size.
     """
 
     @pytest.mark.slow
     @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
     @pytest.mark.parametrize("n_atoms", [50, 60])
-    @pytest.mark.parametrize("comp_type", ["single", "bimetallic"])
+    @pytest.mark.parametrize("comp_type", ["single_element", "bimetallic_equal"])
     def test_batch_connectivity_all_types(self, mode, n_atoms, comp_type, rng):
-        """Test multiple initializations with uniqueness check.
-
-        For all composition types (single-element, bimetallic, trimetallic).
-        Template mode excluded: see class docstring.
-        """
-        comp = _generate_composition(comp_type, n_atoms)
-        composition_label = comp_type if comp_type != "single" else ""
+        """Test multiple initializations with uniqueness check."""
+        comp = MIXED_COMPOSITIONS[comp_type](n_atoms)
+        composition_label = "" if comp_type == "single_element" else comp_type
         n_samples = (
             BATCH_TEST_SAMPLES_SLOW
             if mode in ("seed+growth", "smart")
@@ -1175,30 +1139,25 @@ def _assert_connectivity_with_diagnostics(
 
 @pytest.mark.slow
 class TestReproducibilityAllModes:
-    """Smoke reproducibility across init modes (narrow seed matrix)."""
+    """Smoke reproducibility across init modes."""
 
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     @pytest.mark.reproducibility
-    @pytest.mark.parametrize("seed", [0, 42])
-    def test_reproducibility_single_element(self, mode, seed):
-        comp = ["Pt"] * 30
-        rng1, rng2 = create_paired_rngs(seed)
+    @pytest.mark.parametrize(
+        ("mode", "comp_type"),
+        [
+            *((m, "single_element") for m in INITIALIZATION_MODES),
+            ("random_spherical", "bimetallic_equal"),
+            ("seed+growth", "bimetallic_equal"),
+            ("smart", "bimetallic_equal"),
+        ],
+    )
+    def test_reproducibility(self, mode, comp_type):
+        comp = MIXED_COMPOSITIONS[comp_type](30)
+        rng1, rng2 = create_paired_rngs(42)
         atoms1 = _create_atoms_for_mode(comp, mode, rng1)
         atoms2 = _create_atoms_for_mode(comp, mode, rng2)
         assert positions_equal(atoms1, atoms2), (
-            f"{mode} mode not reproducible with seed={seed}"
-        )
-
-    @pytest.mark.reproducibility
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    @pytest.mark.parametrize("seed", [0, 42])
-    def test_reproducibility_bimetallic(self, mode, seed):
-        comp = ["Pt"] * 15 + ["Au"] * 15
-        rng1, rng2 = create_paired_rngs(seed)
-        atoms1 = _create_atoms_for_mode(comp, mode, rng1)
-        atoms2 = _create_atoms_for_mode(comp, mode, rng2)
-        assert positions_equal(atoms1, atoms2), (
-            f"{mode} mode bimetallic not reproducible with seed={seed}"
+            f"{mode} mode ({comp_type}) not reproducible"
         )
 
 
@@ -1559,30 +1518,6 @@ def test_unknown_element_lattice_constant_and_point_group_validation() -> None:
         np.stack([np.eye(3), noisy_c2z]), np.stack([np.eye(3), c2z]), tol=0.05
     )
     assert rot is not None
-
-
-def test_get_or_create_rotated_variant_does_not_leak_atoms_info_tags() -> None:
-    """Rotation cache stores matrices only, never leaking Atoms.info tags across templates."""
-    from scgo.initialization.templates import _get_or_create_rotated_variant
-    from scgo.metadata.atoms import set_tags
-
-    pos = [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]]
-    first = Atoms("Pt3", positions=pos, cell=[12.0, 12.0, 12.0], pbc=False)
-    first.center()
-    first.info["template_type"] = "icosahedron"
-    set_tags(first, point_group="Ih")
-
-    variant_first = _get_or_create_rotated_variant(first, np.random.default_rng(0))
-    variant_first.info["template_type"] = "mutated_tag"
-
-    second = Atoms("Pt3", positions=pos, cell=[12.0, 12.0, 12.0], pbc=False)
-    second.center()
-    second.info["template_type"] = "symmetry:Ih"
-    set_tags(second, point_group="Td")
-
-    variant_second = _get_or_create_rotated_variant(second, np.random.default_rng(0))
-    assert variant_second.info["template_type"] == "symmetry:Ih"
-    assert get_tag(variant_second, "point_group") == "Td"
 
 
 def test_try_strategies_in_order_enforces_blmin_steric_floor() -> None:

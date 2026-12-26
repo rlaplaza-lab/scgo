@@ -472,69 +472,48 @@ def test_run_ts_campaign_exc_info_respects_verbosity(
 # ---------------------------------------------------------------------------
 
 
-def test_campaign_accepts_params_inside_ts_kwargs(
+@pytest.mark.parametrize(
+    ("explicit_params", "ts_kwargs", "expected_calc"),
+    [
+        pytest.param(
+            None,
+            {"params": {"calculator": "EMT", "calculator_kwargs": {}}},
+            "EMT",
+            id="params_in_ts_kwargs",
+        ),
+        pytest.param(
+            {"calculator": "EMT", "calculator_kwargs": {}},
+            {"params": {"calculator": "MACE"}},
+            "EMT",
+            id="explicit_params_wins",
+        ),
+        pytest.param(
+            {"calculator": "EMT", "calculator_kwargs": {}},
+            {"system_type": "gas_cluster"},
+            "EMT",
+            id="system_type_in_ts_kwargs",
+        ),
+    ],
+)
+def test_campaign_ts_kwargs_precedence_and_immutability(
     captured_search: list[dict[str, Any]],
+    explicit_params: dict[str, Any] | None,
+    ts_kwargs: dict[str, Any],
+    expected_calc: str,
 ) -> None:
-    """``ts_kwargs['params']`` does not collide with the explicit ``params`` argument."""
+    """``ts_kwargs`` params/system_type are accepted without mutating caller dict."""
+    snapshot = dict(ts_kwargs)
+    call_kw: dict[str, Any] = {"verbosity": 0, "ts_kwargs": ts_kwargs}
+    if explicit_params is not None:
+        call_kw["params"] = explicit_params
     results = run_transition_state_campaign(
-        [["Pt", "Pt", "Pt"]],
-        "gas_cluster",
-        verbosity=0,
-        ts_kwargs={"params": {"calculator": "EMT", "calculator_kwargs": {}}},
+        [["Pt", "Pt", "Pt"]], "gas_cluster", **call_kw
     )
-
     assert results == {"Pt3": []}
     assert len(captured_search) == 1
-    assert captured_search[0]["params"] == {
-        "calculator": "EMT",
-        "calculator_kwargs": {},
-    }
-
-
-def test_campaign_explicit_params_wins_over_ts_kwargs(
-    captured_search: list[dict[str, Any]],
-) -> None:
-    run_transition_state_campaign(
-        [["Pt", "Pt", "Pt"]],
-        "gas_cluster",
-        params={"calculator": "EMT", "calculator_kwargs": {}},
-        verbosity=0,
-        ts_kwargs={"params": {"calculator": "MACE"}},
-    )
-
-    assert len(captured_search) == 1
-    assert captured_search[0]["params"]["calculator"] == "EMT"
-
-
-def test_campaign_accepts_system_type_inside_ts_kwargs(
-    captured_search: list[dict[str, Any]],
-) -> None:
-    run_transition_state_campaign(
-        [["Pt", "Pt", "Pt"]],
-        "gas_cluster",
-        params=_emt_ts_params(),
-        verbosity=0,
-        ts_kwargs={"system_type": "gas_cluster"},
-    )
-
-    assert len(captured_search) == 1
+    assert captured_search[0]["params"]["calculator"] == expected_calc
     assert captured_search[0]["system_type"] == "gas_cluster"
-
-
-def test_campaign_does_not_mutate_caller_ts_kwargs(
-    captured_search: list[dict[str, Any]],
-) -> None:
-    ts_kwargs = {"params": {"calculator": "EMT", "calculator_kwargs": {}}}
-
-    run_transition_state_campaign(
-        [["Pt", "Pt", "Pt"]],
-        "gas_cluster",
-        verbosity=0,
-        ts_kwargs=ts_kwargs,
-    )
-
-    assert len(captured_search) == 1
-    assert ts_kwargs == {"params": {"calculator": "EMT", "calculator_kwargs": {}}}
+    assert ts_kwargs == snapshot
 
 
 def test_run_ts_campaign_forwards_calculator_params(
@@ -784,4 +763,23 @@ def test_run_campaign_loop_raises_on_colliding_path_keys() -> None:
             campaign_name="test_campaign",
             verbosity=0,
             campaign_logger=logging.getLogger("test_campaign"),
+        )
+
+
+def test_resolve_go_and_ts_params_validate_config_and_kwargs_types() -> None:
+    from scgo.runner_params import _resolve_ts_params
+
+    with pytest.raises(SCGOValidationError, match="ClusterAdsorbateConfig"):
+        _resolve_go_params({"calculator": "EMT", "cluster_adsorbate_config": "bad"})
+    with pytest.raises(SCGOValidationError, match="calculator_kwargs.*mapping"):
+        _resolve_go_params({"calculator": "EMT", "calculator_kwargs": "bad"})
+    with pytest.raises(SCGOValidationError, match="ClusterAdsorbateConfig"):
+        _resolve_ts_params(
+            {"calculator": "EMT", "cluster_adsorbate_config": 123},
+            system_type="gas_cluster",
+        )
+    with pytest.raises(SCGOValidationError, match="calculator_kwargs.*mapping"):
+        _resolve_ts_params(
+            {"calculator": "EMT", "calculator_kwargs": [1, 2]},
+            system_type="gas_cluster",
         )

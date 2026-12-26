@@ -23,10 +23,14 @@ from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
+from scgo.utils.geometry_math import in_plane_mic_distance_sq
+from scgo.utils.validation import validate_int_bounds, validate_positive
 
 # Graphene in-plane lattice constant and graphite AB interlayer spacing (Å)
 GRAPHENE_LATTICE_A = 2.46
 GRAPHITE_INTERLAYER_DISTANCE = 3.35
+DEFAULT_DEFECT_BIAS_PROBABILITY = 0.5
+_GRAPHITE_PRESET_MAX_PLACEMENT_ATTEMPTS = 1000
 
 # HOPG 5×5 × 3-layer slab (150 C atoms; in-plane footprint matches HOPG_5-5_3-layers).
 HOPG_5X5_LAYERS = 3
@@ -63,12 +67,9 @@ def build_graphite_slab(
     ``vacuum`` is total extra padding along the surface normal (not per-side):
     ``cell_z = (layers - 1) * 3.35 + vacuum``, with the stack centered.
     """
-    if layers < 1:
-        raise SCGOValidationError(f"layers must be >= 1, got {layers}")
-    if repeat_xy < 1:
-        raise SCGOValidationError(f"repeat_xy must be >= 1, got {repeat_xy}")
-    if vacuum <= 0:
-        raise SCGOValidationError(f"vacuum must be > 0, got {vacuum}")
+    validate_int_bounds("layers", layers, min_val=1)
+    validate_int_bounds("repeat_xy", repeat_xy, min_val=1)
+    validate_positive("vacuum", vacuum, strict=True)
 
     prim = graphene(formula="C2", a=GRAPHENE_LATTICE_A, vacuum=0.0)
     prim_positions = prim.get_positions()
@@ -129,7 +130,7 @@ def _default_surface_system_config(
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=n_relax_top_slab_layers,
         comparator_use_mic=True,
-        max_placement_attempts=1000,
+        max_placement_attempts=_GRAPHITE_PRESET_MAX_PLACEMENT_ATTEMPTS,
         structure_connectivity_factor=structure_connectivity_factor,
         defect_bias_probability=defect_bias_probability,
     )
@@ -161,12 +162,9 @@ def build_graphene_slab(
     the vacuum axis — consistent with :func:`~scgo.surface.presets.build_graphite_slab` and the rest
     of the surface pipeline (deposition, constraints, comparators).
     """
-    if nx < 1:
-        raise SCGOValidationError(f"nx must be >= 1, got {nx}")
-    if ny < 1:
-        raise SCGOValidationError(f"ny must be >= 1, got {ny}")
-    if cell_height <= 0:
-        raise SCGOValidationError(f"cell_height must be > 0, got {cell_height}")
+    validate_int_bounds("nx", nx, min_val=1)
+    validate_int_bounds("ny", ny, min_val=1)
+    validate_positive("cell_height", cell_height, strict=True)
 
     slab = graphene(a=a, size=(nx, ny, 1), vacuum=0.0)
 
@@ -241,7 +239,9 @@ def make_graphene_surface_config(
 ) -> SurfaceSystemConfig:
     """Single-layer graphene (or monovacancy) preset for ``surface_cluster`` search."""
     if defect_bias_probability is None:
-        defect_bias_probability = 0.5 if monovacancy else 0.0
+        defect_bias_probability = (
+            DEFAULT_DEFECT_BIAS_PROBABILITY if monovacancy else 0.0
+        )
 
     if monovacancy:
         slab = build_monovacancy_graphene_slab(
@@ -277,13 +277,38 @@ def _classify_graphite_top_sublattice(
     n_per_layer = len(slab) // layers
     pos = slab.get_positions()
     lower = pos[(layers - 2) * n_per_layer : (layers - 1) * n_per_layer]
-    raw = (lower[None, :, :] - pos[top_atom_indices, None, :]).reshape(-1, 3)
-    deltas, _ = find_mic(raw, slab.cell, slab.pbc)
-    in_plane = [i for i in range(3) if i != surface_normal_axis]
-    d_xy = np.linalg.norm(deltas[:, in_plane], axis=1).reshape(
-        len(top_atom_indices), n_per_layer
+    d_xy_sq = in_plane_mic_distance_sq(
+        pos[top_atom_indices],
+        lower,
+        cell=slab.cell.array,
+        pbc=slab.get_pbc(),
+        surface_normal_axis=surface_normal_axis,
     )
-    return ["alpha" if d < 0.1 else "beta" for d in np.min(d_xy, axis=1)]
+    return ["alpha" if d_sq < 0.01 else "beta" for d_sq in np.min(d_xy_sq, axis=1)]
+
+
+def _sample_graphite_top_sites(
+    *,
+    layers: int,
+    vacuum: float,
+    repeat_xy: int,
+    count: int,
+    count_name: str,
+    seed: int,
+    strict_less: bool,
+) -> tuple[Atoms, list[int]]:
+    validate_int_bounds(count_name, count, min_val=1)
+    slab = build_graphite_slab(layers=layers, vacuum=vacuum, repeat_xy=repeat_xy)
+    top_idx = top_slab_layer_indices(np.asarray(slab.get_positions()), 2)
+    if (count >= len(top_idx)) if strict_less else (count > len(top_idx)):
+        op = "must be <" if strict_less else "exceeds"
+        raise SCGOValidationError(
+            f"{count_name}={count} {op} top-layer atom count {len(top_idx)}"
+        )
+    chosen = sorted(
+        np.random.default_rng(seed).choice(top_idx, size=count, replace=False).tolist()
+    )
+    return slab, [int(i) for i in chosen]
 
 
 def build_defected_graphite_slab(
@@ -295,23 +320,21 @@ def build_defected_graphite_slab(
     seed: int = 0,
 ) -> Atoms:
     """Build graphite with ``n_vacancies`` removed from the top layer."""
-    if n_vacancies < 1:
-        raise SCGOValidationError(f"n_vacancies must be >= 1, got {n_vacancies}")
-    slab = build_graphite_slab(layers=layers, vacuum=vacuum, repeat_xy=repeat_xy)
-    top_idx = top_slab_layer_indices(np.asarray(slab.get_positions()), 2)
-    if n_vacancies >= len(top_idx):
-        raise SCGOValidationError(
-            f"n_vacancies={n_vacancies} must be < top-layer atom count {len(top_idx)}"
-        )
-    rng = np.random.default_rng(seed)
-    remove = sorted(rng.choice(top_idx, size=n_vacancies, replace=False).tolist())
+    slab, remove = _sample_graphite_top_sites(
+        layers=layers,
+        vacuum=vacuum,
+        repeat_xy=repeat_xy,
+        count=n_vacancies,
+        count_name="n_vacancies",
+        seed=seed,
+        strict_less=True,
+    )
     remove_set = set(remove)
-    keep = [i for i in range(len(slab)) if i not in remove_set]
     positions = slab.get_positions()
     vacancy_positions = [positions[i].tolist() for i in remove]
-    out = slab[keep]
-    out.info["vacancy_removed_original_index_zero_based"] = int(remove[0])
-    out.info["vacancies_removed_original_indices_zero_based"] = [int(i) for i in remove]
+    out = slab[[i for i in range(len(slab)) if i not in remove_set]]
+    out.info["vacancy_removed_original_index_zero_based"] = remove[0]
+    out.info["vacancies_removed_original_indices_zero_based"] = remove
     out.info["vacancy_cartesian_angstrom"] = vacancy_positions[0]
     out.info["vacancies_cartesian_angstrom"] = vacancy_positions
     if layers >= 2:
@@ -330,22 +353,39 @@ def build_n_doped_graphite_slab(
     seed: int = 0,
 ) -> Atoms:
     """Build graphite with ``n_dopants`` top-layer C atoms substituted by N."""
-    if n_dopants < 1:
-        raise SCGOValidationError(f"n_dopants must be >= 1, got {n_dopants}")
-    slab = build_graphite_slab(layers=layers, vacuum=vacuum, repeat_xy=repeat_xy)
-    top_idx = top_slab_layer_indices(np.asarray(slab.get_positions()), 2)
-    if n_dopants > len(top_idx):
-        raise SCGOValidationError(
-            f"n_dopants={n_dopants} exceeds top-layer atom count {len(top_idx)}"
-        )
-    rng = np.random.default_rng(seed)
-    doped = rng.choice(top_idx, size=n_dopants, replace=False)
+    slab, doped = _sample_graphite_top_sites(
+        layers=layers,
+        vacuum=vacuum,
+        repeat_xy=repeat_xy,
+        count=n_dopants,
+        count_name="n_dopants",
+        seed=seed,
+        strict_less=False,
+    )
     symbols = slab.get_chemical_symbols()
     for i in doped:
-        symbols[int(i)] = "N"
+        symbols[i] = "N"
     out = slab.copy()
     out.set_chemical_symbols(symbols)
     return out
+
+
+def _graphite_surface_config(
+    slab: Atoms,
+    name: str,
+    *,
+    slab_layers: int,
+    structure_connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor,
+    defect_bias_probability: float = 0.0,
+) -> SurfaceSystemConfig:
+    return _default_surface_system_config(
+        slab,
+        name,
+        structure_connectivity_factor=structure_connectivity_factor,
+        defect_bias_probability=defect_bias_probability,
+        n_relax_top_slab_layers=None if slab_layers == 1 else 1,
+    )
 
 
 def make_graphite_surface_config(
@@ -360,11 +400,11 @@ def make_graphite_surface_config(
     slab = build_graphite_slab(
         layers=slab_layers, vacuum=vacuum, repeat_xy=slab_repeat_xy
     )
-    return _default_surface_system_config(
+    return _graphite_surface_config(
         slab,
         "graphite",
+        slab_layers=slab_layers,
         structure_connectivity_factor=structure_connectivity_factor,
-        n_relax_top_slab_layers=None if slab_layers == 1 else 1,
     )
 
 
@@ -380,9 +420,6 @@ def make_defected_graphite_surface_config(
     defect_bias_probability: float | None = None,
 ) -> SurfaceSystemConfig:
     """Defected graphite preset; default ``defect_bias_probability=0.5``."""
-    if defect_bias_probability is None:
-        defect_bias_probability = 0.5
-
     slab = build_defected_graphite_slab(
         layers=slab_layers,
         vacuum=vacuum,
@@ -390,20 +427,22 @@ def make_defected_graphite_surface_config(
         n_vacancies=n_vacancies,
         seed=seed,
     )
-    return _default_surface_system_config(
+    return _graphite_surface_config(
         slab,
         "defected_graphite",
+        slab_layers=slab_layers,
         structure_connectivity_factor=structure_connectivity_factor,
-        defect_bias_probability=defect_bias_probability,
-        n_relax_top_slab_layers=None if slab_layers == 1 else 1,
+        defect_bias_probability=(
+            DEFAULT_DEFECT_BIAS_PROBABILITY
+            if defect_bias_probability is None
+            else defect_bias_probability
+        ),
     )
 
 
 def build_hopg_5x5_graphite_slab(*, vacuum: float = HOPG_5X5_VACUUM) -> Atoms:
     """Build a 5×5 HOPG slab with three Bernal layers (150 C atoms)."""
-    return build_graphite_slab(
-        layers=HOPG_5X5_LAYERS, vacuum=vacuum, repeat_xy=HOPG_5X5_REPEAT_XY
-    )
+    return build_graphite_slab(vacuum=vacuum)
 
 
 def build_hopg_5x5_defected_graphite_slab(
@@ -411,11 +450,7 @@ def build_hopg_5x5_defected_graphite_slab(
 ) -> Atoms:
     """HOPG 5×5 graphite with top-layer vacancies removed."""
     return build_defected_graphite_slab(
-        layers=HOPG_5X5_LAYERS,
-        vacuum=vacuum,
-        repeat_xy=HOPG_5X5_REPEAT_XY,
-        n_vacancies=n_vacancies,
-        seed=seed,
+        vacuum=vacuum, n_vacancies=n_vacancies, seed=seed
     )
 
 
@@ -427,8 +462,6 @@ def make_hopg_5x5_graphite_surface_config(
 ) -> SurfaceSystemConfig:
     """Graphite preset using the HOPG 5×5 × 3-layer benchmark slab."""
     return make_graphite_surface_config(
-        slab_layers=HOPG_5X5_LAYERS,
-        slab_repeat_xy=HOPG_5X5_REPEAT_XY,
         vacuum=vacuum,
         structure_connectivity_factor=structure_connectivity_factor,
     )
@@ -445,8 +478,6 @@ def make_hopg_5x5_defected_graphite_surface_config(
 ) -> SurfaceSystemConfig:
     """Defected-graphite preset on the HOPG 5×5 × 3-layer benchmark slab."""
     return make_defected_graphite_surface_config(
-        slab_layers=HOPG_5X5_LAYERS,
-        slab_repeat_xy=HOPG_5X5_REPEAT_XY,
         vacuum=vacuum,
         n_vacancies=n_vacancies,
         seed=seed,
@@ -467,9 +498,6 @@ def make_n_doped_graphite_surface_config(
     defect_bias_probability: float | None = None,
 ) -> SurfaceSystemConfig:
     """N-doped graphite preset; default ``defect_bias_probability=0.5``."""
-    if defect_bias_probability is None:
-        defect_bias_probability = 0.5
-
     slab = build_n_doped_graphite_slab(
         layers=slab_layers,
         vacuum=vacuum,
@@ -477,16 +505,21 @@ def make_n_doped_graphite_surface_config(
         n_dopants=n_dopants,
         seed=seed,
     )
-    return _default_surface_system_config(
+    return _graphite_surface_config(
         slab,
         "n_doped_graphite",
+        slab_layers=slab_layers,
         structure_connectivity_factor=structure_connectivity_factor,
-        defect_bias_probability=defect_bias_probability,
-        n_relax_top_slab_layers=None if slab_layers == 1 else 1,
+        defect_bias_probability=(
+            DEFAULT_DEFECT_BIAS_PROBABILITY
+            if defect_bias_probability is None
+            else defect_bias_probability
+        ),
     )
 
 
 __all__ = [
+    "DEFAULT_DEFECT_BIAS_PROBABILITY",
     "DEFAULT_GRAPHITE_SLAB_LAYERS",
     "DEFAULT_GRAPHITE_SLAB_REPEAT_XY",
     "DEFAULT_GRAPHITE_SLAB_VACUUM",

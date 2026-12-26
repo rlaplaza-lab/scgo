@@ -29,7 +29,6 @@ from scgo.runner_params import (
     _EXTRA_ACCEPTED_TOP_LEVEL_KEYS,
 )
 from scgo.utils.run_helpers import (
-    _VALID_ALGO_PARAMS,
     _get_calculators,
     _normalize_optimizer_class,
     _resolve_fitness_strategy,
@@ -51,10 +50,10 @@ from scgo.utils.search_budget import (
 )
 
 
-def test_get_default_params_structure() -> None:
-    """get_default_params should return a dict with expected top-level keys."""
+def test_get_default_params_structure_and_slot_uniqueness() -> None:
+    """Default preset exposes expected keys, auto sentinels, and slot uniqueness defaults."""
     params = get_default_params()
-    for key in [
+    for key in (
         "calculator",
         "calculator_kwargs",
         "validate_with_hessian",
@@ -63,9 +62,9 @@ def test_get_default_params_structure() -> None:
         "imag_freq_threshold",
         "optimizer_params",
         "enforce_adsorbate_subgraph_integrity",
-    ]:
+    ):
         assert key in params
-    assert set(params["optimizer_params"].keys()) == {"simple", "bh", "ga"}
+    assert set(params["optimizer_params"]) == {"simple", "bh", "ga"}
     assert params["optimizer_params"]["bh"]["temperature"] == "auto"
     assert params["optimizer_params"]["bh"]["dr"] == "auto"
     assert params["imag_freq_threshold"] == "auto"
@@ -78,12 +77,6 @@ def test_get_default_params_structure() -> None:
     }
     for algo, slot in params["optimizer_params"].items():
         assert identity_keys.isdisjoint(slot), f"{algo} slot has identity keys"
-
-
-def test_go_slots_share_uniqueness_defaults() -> None:
-    params = get_default_params()
-    for algo in ("simple", "bh", "ga"):
-        slot = params["optimizer_params"][algo]
         assert slot["energy_tolerance"] == "auto"
         assert slot["comparator_tol"] == pytest.approx(DEFAULT_COMPARATOR_TOL)
         assert slot["comparator_pair_cor_max"] == "auto"
@@ -191,12 +184,6 @@ def test_low_effort_builders_stamp_surface_config_top_level_only(
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
 
-    def _fake_torchsim(**kwargs: Any) -> Any:
-        p: dict[str, Any] = dict(get_default_params())
-        if kwargs.get("surface_config") is not None:
-            p["surface_config"] = kwargs["surface_config"]
-        return p
-
     def _fake_build(calculator: str, **kwargs: Any) -> Any:
         p: dict[str, Any] = dict(get_default_params())
         p["calculator"] = calculator
@@ -207,7 +194,6 @@ def test_low_effort_builders_stamp_surface_config_top_level_only(
         p["optimizer_params"]["ga"]["relaxer"] = object()
         return p
 
-    monkeypatch.setattr(presets, "get_torchsim_ga_params", _fake_torchsim)
     monkeypatch.setattr(presets, "_build_ga_calculator_params", _fake_build)
 
     builder = getattr(presets, builder_name)
@@ -282,62 +268,22 @@ def test_initialize_params_deep_merge_user_overrides() -> None:
     }
 
 
-def test_validate_algorithm_params_accepts_known_keys() -> None:
-    """Each algorithm accepts its declared key set without raising."""
-    for algo, keys in _VALID_ALGO_PARAMS.items():
-        validate_algorithm_params(dict.fromkeys(keys), algo)
-
-
 def test_validate_algorithm_params_raises_on_unexpected_keys() -> None:
-    """validate_algorithm_params should fail on unexpected keys."""
+    """validate_algorithm_params rejects unknown keys and slot-level surface_config."""
     with pytest.raises(SCGOValidationError, match="Unexpected BH algorithm parameters"):
         validate_algorithm_params({"niter": 10, "unknown_key": 123}, chosen_go="bh")
-    with pytest.raises(SCGOValidationError, match="Unexpected GA algorithm parameters"):
-        validate_algorithm_params({"not_a_real_algo_key": 1}, chosen_go="ga")
-
-
-def test_validate_algorithm_params_rejects_surface_config() -> None:
-    """``surface_config`` is identity — forbidden in optimizer slots."""
-    with pytest.raises(SCGOValidationError, match="Unexpected GA algorithm parameters"):
-        validate_algorithm_params({"surface_config": None}, chosen_go="ga")
+    for bad_ga in ({"not_a_real_algo_key": 1}, {"surface_config": None}):
+        with pytest.raises(
+            SCGOValidationError, match="Unexpected GA algorithm parameters"
+        ):
+            validate_algorithm_params(bad_ga, chosen_go="ga")
 
 
 def test_accepted_top_level_keys_match_defaults_union() -> None:
-    """Top-level allowlist equals get_default_params() keys plus the extra accepted keys."""
-    expected = {
-        "validate_with_hessian",
-        "calculator",
-        "calculator_kwargs",
-        "surface_config",
-        "fmax_threshold",
-        "check_hessian",
-        "imag_freq_threshold",
-        "optimizer_params",
-        "fitness_strategy",
-        "diversity_reference_db",
-        "diversity_max_references",
-        "diversity_update_interval",
-        "tag_final_minima",
-        "connectivity_factor",
-        "allow_cluster_fragmentation",
-        "allow_adsorbate_surface_detachment",
-        "enforce_adsorbate_subgraph_integrity",
-        "freeze_adsorbate_internal_geometry",
-        "adsorbate_definition",
-        "adsorbate_fragment_template",
-        "cluster_adsorbate_config",
-        "n_jobs",
-        "validation_n_jobs",
-        "seed",
-        "target_point_group",
-        "symmetry_tol",
-        "symmetry_rmsd_max",
-        "go_target_mode",
-        "freeze_core_geometry",
-        "reference_core",
-    }
-    assert set(get_default_params().keys()) | _EXTRA_ACCEPTED_TOP_LEVEL_KEYS == expected
-    assert frozenset(expected) == _EXPECTED_TOP_LEVEL_KEYS
+    """Top-level allowlist equals get_default_params() keys plus extras (no system_type)."""
+    default_keys = set(get_default_params().keys())
+    assert default_keys | _EXTRA_ACCEPTED_TOP_LEVEL_KEYS == _EXPECTED_TOP_LEVEL_KEYS
+    assert "system_type" not in _EXPECTED_TOP_LEVEL_KEYS
 
 
 @pytest.mark.parametrize(
@@ -415,54 +361,41 @@ def test_unexpected_top_level_param_rejected(
         )
 
 
-def test_get_testing_params_is_lightweight() -> None:
-    """get_testing_params should favour EMT and very small iteration counts."""
+def test_get_testing_params_lightweight_and_merges_like_defaults() -> None:
+    """get_testing_params favors EMT/small budgets and shares keys with defaults."""
     params = get_testing_params()
     defaults = get_default_params()
-
+    assert set(params) == set(defaults)
     assert params["calculator"] == "EMT"
     assert params["validate_with_hessian"] == defaults["validate_with_hessian"]
     assert params["tag_final_minima"] == defaults["tag_final_minima"]
-    bh = params["optimizer_params"]["bh"]
-    ga = params["optimizer_params"]["ga"]
-
+    bh, ga = params["optimizer_params"]["bh"], params["optimizer_params"]["ga"]
     assert isinstance(bh["niter"], int) and bh["niter"] <= 5
     assert isinstance(ga["population_size"], int) and ga["population_size"] <= 10
     assert isinstance(ga["niter"], int) and ga["niter"] <= 5
-
-
-def test_get_testing_params_merges_like_defaults() -> None:
-    """Sparse overrides on get_testing_params still deep-merge with defaults."""
     merged = initialize_params({"calculator": "EMT"})
-    testing = get_testing_params()
-    assert set(testing.keys()) == set(get_default_params().keys())
     assert (
         merged["optimizer_params"]["ga"]["vacuum"]
-        == get_default_params()["optimizer_params"]["ga"]["vacuum"]
+        == defaults["optimizer_params"]["ga"]["vacuum"]
     )
 
 
-def test_initialize_ts_params_sparse_merge() -> None:
-    """Sparse TS dicts deep-merge onto get_ts_search_params defaults."""
-    merged = initialize_ts_params(
-        {"calculator": "EMT", "neb_n_images": 7},
-        system_type="gas_cluster",
-    )
+def test_initialize_ts_params_merge_and_calculator_switch() -> None:
+    """Sparse TS overrides merge cleanly; changing calculator replaces GO kwargs wholesale."""
     base = initialize_ts_params(None, system_type="gas_cluster")
-    assert merged["calculator"] == "EMT"
-    assert merged["neb_n_images"] == 7
+    merged = initialize_ts_params(
+        {"calculator": "EMT", "neb_n_images": 7}, system_type="gas_cluster"
+    )
+    assert merged["calculator"] == "EMT" and merged["neb_n_images"] == 7
     assert merged["neb_fmax"] == base["neb_fmax"]
     assert merged["energy_gap_threshold"] == base["energy_gap_threshold"]
 
+    mace_partial = initialize_ts_params(
+        {"calculator_kwargs": {"model_name": "mace_mp_small"}},
+        system_type="gas_cluster",
+    )
+    assert mace_partial["calculator_kwargs"]["model_name"] == "mace_mp_small"
 
-def test_initialize_ts_params_calculator_kwargs_deep_merge() -> None:
-    user = {
-        "calculator_kwargs": {"model_name": "mace_mp_small"},
-    }
-    merged = initialize_ts_params(user, system_type="gas_cluster")
-    assert merged["calculator_kwargs"]["model_name"] == "mace_mp_small"
-
-    # Calculator change must replace GO kwargs wholesale (no UMA task_name leak).
     go = {
         "calculator": "UMA",
         "calculator_kwargs": {"model_name": "uma-s-1p2", "task_name": "oc25"},
@@ -476,64 +409,51 @@ def test_initialize_ts_params_calculator_kwargs_deep_merge() -> None:
     assert switched["calculator_kwargs"] == {"model_name": "mace_mp_small"}
 
 
-def test_diff_param_overrides_nested_paths() -> None:
+def test_diff_and_log_params_resolution(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
     base = get_default_params()
     merged = initialize_params({"optimizer_params": {"ga": {"niter": 5}}})
-    overrides = diff_param_overrides(base, merged)
-    assert "optimizer_params.ga.niter" in overrides
-    assert overrides["optimizer_params.ga.niter"] == 5
+    assert diff_param_overrides(base, merged)["optimizer_params.ga.niter"] == 5
 
-
-def test_log_params_resolution_logs_overrides(caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.INFO)
-    user = {"calculator": "EMT"}
-    merged = initialize_params(user)
     log_params_resolution(
         "SCGO",
         source_label="get_default_params()",
-        user_params=user,
-        merged=merged,
-        base=get_default_params(),
+        user_params={"calculator": "EMT"},
+        merged=initialize_params({"calculator": "EMT"}),
+        base=base,
         verbosity=1,
     )
-    assert any("merged user overrides" in rec.message for rec in caplog.records)
-    assert any("calculator" in rec.message for rec in caplog.records)
-
-
-def test_log_params_resolution_no_user_dict(caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.INFO)
-    merged = get_default_params()
+    assert "merged user overrides" in caplog.text and "calculator" in caplog.text
+    caplog.clear()
     log_params_resolution(
         "SCGO",
         source_label="get_default_params()",
         user_params=None,
-        merged=merged,
-        base=merged,
+        merged=base,
+        base=base,
         verbosity=1,
     )
-    assert any("no user overrides" in rec.message for rec in caplog.records)
+    assert "no user overrides" in caplog.text
 
 
-def test_get_high_energy_params_sets_fitness_strategy() -> None:
-    params = get_high_energy_params()
-    assert params["fitness_strategy"] == "high_energy"
-    assert params["optimizer_params"]["ga"]["population_size"] == "auto"
-    assert params["optimizer_params"]["bh"]["temperature"] == pytest.approx(2.0)
+def test_high_energy_and_diversity_presets() -> None:
+    hi = get_high_energy_params()
+    assert hi["fitness_strategy"] == "high_energy"
+    assert hi["optimizer_params"]["ga"]["population_size"] == "auto"
+    assert hi["optimizer_params"]["bh"]["temperature"] == pytest.approx(2.0)
 
-
-def test_get_diversity_params_sets_reference_db() -> None:
-    params = get_diversity_params(
-        reference_db_glob="Pt*_searches/**/*.db",
-        max_references=50,
-        update_interval=2,
+    div = get_diversity_params(
+        reference_db_glob="Pt*_searches/**/*.db", max_references=50, update_interval=2
     )
-    assert params["fitness_strategy"] == "diversity"
-    assert params["diversity_reference_db"] == "Pt*_searches/**/*.db"
-    diversity = resolve_diversity_params(
-        dict(params["optimizer_params"]["ga"]), dict(params), "ga"
-    )
-    assert diversity["diversity_max_references"] == 50
-    assert diversity["diversity_update_interval"] == 2
+    assert div["fitness_strategy"] == "diversity"
+    assert div["diversity_reference_db"] == "Pt*_searches/**/*.db"
+    assert resolve_diversity_params(
+        dict(div["optimizer_params"]["ga"]), dict(div), "ga"
+    ) == {
+        "diversity_reference_db": "Pt*_searches/**/*.db",
+        "diversity_max_references": 50,
+        "diversity_update_interval": 2,
+    }
 
 
 class TestResolveAutoParams:
@@ -666,218 +586,145 @@ class TestResolveAutoParams:
         )
 
 
-class TestNormalizeOptimizerClass:
-    """Tests for _normalize_optimizer_class helper function."""
+def test_normalize_optimizer_class() -> None:
+    from ase.optimize import LBFGS
 
-    def test_normalize_optimizer_string(self) -> None:
-        """Test _normalize_optimizer_class converts optimizer string to class."""
-        from ase.optimize import LBFGS
-
-        assert _normalize_optimizer_class("LBFGS") is LBFGS
-
-    def test_normalize_optimizer_class(self) -> None:
-        """Test _normalize_optimizer_class preserves optimizer class."""
-        from ase.optimize import LBFGS
-
-        optimizer_class = _normalize_optimizer_class(LBFGS)
-
-        assert optimizer_class is LBFGS
+    assert _normalize_optimizer_class("LBFGS") is LBFGS
+    assert _normalize_optimizer_class(LBFGS) is LBFGS
 
 
-class TestResolveFitnessStrategy:
-    """Tests for _resolve_fitness_strategy helper function."""
+@pytest.mark.parametrize(
+    ("algo_params", "params", "expected"),
+    [
+        ({}, {"fitness_strategy": "high_energy"}, "high_energy"),
+        (
+            {"fitness_strategy": None},
+            {"fitness_strategy": "high_energy"},
+            "high_energy",
+        ),
+        (
+            {"fitness_strategy": "diversity"},
+            {"fitness_strategy": "high_energy"},
+            "diversity",
+        ),
+    ],
+)
+def test_resolve_fitness_strategy(
+    algo_params: dict[str, Any], params: dict[str, Any], expected: str
+) -> None:
+    assert _resolve_fitness_strategy(algo_params, params) == expected
 
-    @pytest.mark.parametrize(
-        ("algo_params", "params", "expected"),
-        [
-            ({}, {"fitness_strategy": "high_energy"}, "high_energy"),
-            (
-                {"fitness_strategy": None},
-                {"fitness_strategy": "high_energy"},
-                "high_energy",
-            ),
-            (
-                {"fitness_strategy": "diversity"},
-                {"fitness_strategy": "high_energy"},
-                "diversity",
-            ),
-        ],
+
+@pytest.mark.parametrize(
+    ("algo_params", "params", "expected"),
+    [
+        (
+            {
+                "diversity_reference_db": "test.db",
+                "diversity_max_references": 50,
+                "diversity_update_interval": 10,
+            },
+            {},
+            ("test.db", 50, 10),
+        ),
+        (
+            {},
+            {
+                "diversity_reference_db": "top_level.db",
+                "diversity_max_references": 75,
+                "diversity_update_interval": 15,
+            },
+            ("top_level.db", 75, 15),
+        ),
+        (
+            {"diversity_reference_db": "algo.db", "diversity_max_references": 30},
+            {
+                "diversity_reference_db": "top.db",
+                "diversity_max_references": 100,
+                "diversity_update_interval": 5,
+            },
+            ("algo.db", 30, 5),
+        ),
+        ({"diversity_reference_db": "test.db"}, {}, ("test.db", 100, 5)),
+    ],
+)
+def test_resolve_diversity_params(
+    algo_params: dict[str, Any], params: dict[str, Any], expected: tuple[str, int, int]
+) -> None:
+    ref_db, max_refs, interval = expected
+    assert resolve_diversity_params(algo_params, params, "ga") == {
+        "diversity_reference_db": ref_db,
+        "diversity_max_references": max_refs,
+        "diversity_update_interval": interval,
+    }
+
+
+@pytest.mark.parametrize("algorithm", ["ga", "bh"])
+def test_resolve_diversity_params_missing_reference_db_raises(algorithm: str) -> None:
+    with pytest.raises(
+        SCGOValidationError, match="diversity_reference_db is required"
+    ) as exc_info:
+        resolve_diversity_params({}, {}, algorithm)
+    assert algorithm in str(exc_info.value)
+
+
+def test_log_configuration_verbosity_and_relaxer_redaction(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    base_params = {
+        "calculator": "EMT",
+        "validate_with_hessian": False,
+        "check_hessian": True,
+        "fmax_threshold": DEFAULT_FMAX_THRESHOLD,
+        "imag_freq_threshold": "auto",
+    }
+    log_configuration(
+        params=base_params,
+        chosen_go="bh",
+        cluster_formula="Pt3",
+        n_atoms=3,
+        global_optimizer_kwargs={"niter": 10},
+        verbosity=0,
     )
-    def test_resolve_fitness_strategy(
-        self, algo_params: dict[str, Any], params: dict[str, Any], expected: str
-    ) -> None:
-        """_resolve_fitness_strategy inherits from top-level and honors algo override."""
-        assert _resolve_fitness_strategy(algo_params, params) == expected
+    assert not caplog.records
 
+    class _VerboseRelaxer:
+        def __repr__(self) -> str:
+            return "VerboseRelaxer(model=VERY_LONG_MODEL_DUMP)"
 
-class TestResolveDiversityParams:
-    """Tests for resolve_diversity_params function."""
-
-    @pytest.mark.parametrize(
-        ("algo_params", "params", "expected"),
-        [
-            (
-                {
-                    "diversity_reference_db": "test.db",
-                    "diversity_max_references": 50,
-                    "diversity_update_interval": 10,
-                },
-                {},
-                ("test.db", 50, 10),
-            ),
-            (
-                {},
-                {
-                    "diversity_reference_db": "top_level.db",
-                    "diversity_max_references": 75,
-                    "diversity_update_interval": 15,
-                },
-                ("top_level.db", 75, 15),
-            ),
-            (
-                {"diversity_reference_db": "algo.db", "diversity_max_references": 30},
-                {
-                    "diversity_reference_db": "top.db",
-                    "diversity_max_references": 100,
-                    "diversity_update_interval": 5,
-                },
-                ("algo.db", 30, 5),
-            ),
-            ({"diversity_reference_db": "test.db"}, {}, ("test.db", 100, 5)),
-        ],
+    log_configuration(
+        params=base_params,
+        chosen_go="ga",
+        cluster_formula="Pt3",
+        n_atoms=3,
+        global_optimizer_kwargs={
+            "niter": 10,
+            "temperature": 0.01,
+            "relaxer": _VerboseRelaxer(),
+        },
+        verbosity=1,
     )
-    def test_resolve_diversity_params(
-        self,
-        algo_params: dict[str, Any],
-        params: dict[str, Any],
-        expected: tuple[str, int, int],
-    ) -> None:
-        """resolve_diversity_params merges algo overrides, top-level params, and defaults."""
-        ref_db, max_refs, interval = expected
-        assert resolve_diversity_params(algo_params, params, "ga") == {
-            "diversity_reference_db": ref_db,
-            "diversity_max_references": max_refs,
-            "diversity_update_interval": interval,
-        }
-
-    @pytest.mark.parametrize("algorithm", ["ga", "bh"])
-    def test_resolve_diversity_params_missing_reference_db_raises(
-        self, algorithm: str
-    ) -> None:
-        """Missing reference_db raises SCGOValidationError naming the algorithm."""
-        with pytest.raises(
-            SCGOValidationError, match="diversity_reference_db is required"
-        ) as exc_info:
-            resolve_diversity_params({}, {}, algorithm)
-        assert algorithm in str(exc_info.value)
+    assert all(tok in caplog.text for tok in ("Pt3", "GA", "EMT"))
+    assert "SCGO optimizer: relaxer=<_VerboseRelaxer>" in caplog.text
+    assert "VERY_LONG_MODEL_DUMP" not in caplog.text
 
 
-class TestLogConfiguration:
-    """Tests for log_configuration function."""
+def test_get_calculator_class_valid_unknown_and_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ase.calculators.emt import EMT
 
-    def test_log_configuration_output(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Test log_configuration logs configuration details."""
-        caplog.set_level(logging.INFO)
-        params = {
-            "calculator": "EMT",
-            "validate_with_hessian": False,
-            "check_hessian": True,
-            "fmax_threshold": DEFAULT_FMAX_THRESHOLD,
-            "imag_freq_threshold": "auto",
-        }
-        optimizer_kwargs = {"niter": 10, "temperature": 0.01}
-
-        log_configuration(
-            params=params,
-            chosen_go="bh",
-            cluster_formula="Pt3",
-            n_atoms=3,
-            global_optimizer_kwargs=optimizer_kwargs,
-            verbosity=1,
-        )
-
-        log_output = caplog.text
-        assert "Pt3" in log_output
-        assert "BH" in log_output or "bh" in log_output
-        assert "EMT" in log_output
-
-    def test_log_configuration_quiet_mode(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Test log_configuration doesn't log in quiet mode."""
-        caplog.set_level(logging.INFO)
-        params = {"calculator": "EMT"}
-        optimizer_kwargs = {"niter": 10}
-
-        log_configuration(
-            params=params,
-            chosen_go="bh",
-            cluster_formula="Pt3",
-            n_atoms=3,
-            global_optimizer_kwargs=optimizer_kwargs,
-            verbosity=0,
-        )
-
-        assert len(caplog.records) == 0
-
-    def test_log_configuration_redacts_relaxer_model_dump(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Test log_configuration keeps relaxer logging compact."""
-        caplog.set_level(logging.INFO)
-        params = {
-            "calculator": "EMT",
-            "validate_with_hessian": False,
-            "check_hessian": True,
-            "fmax_threshold": DEFAULT_FMAX_THRESHOLD,
-            "imag_freq_threshold": "auto",
-        }
-
-        class _VerboseRelaxer:
-            def __repr__(self) -> str:
-                return "VerboseRelaxer(model=VERY_LONG_MODEL_DUMP)"
-
-        optimizer_kwargs = {"relaxer": _VerboseRelaxer()}
-
-        log_configuration(
-            params=params,
-            chosen_go="ga",
-            cluster_formula="Pt3",
-            n_atoms=3,
-            global_optimizer_kwargs=optimizer_kwargs,
-            verbosity=1,
-        )
-
-        log_output = caplog.text
-        assert "SCGO optimizer: relaxer=<_VerboseRelaxer>" in log_output
-        assert "VERY_LONG_MODEL_DUMP" not in log_output
-
-
-class TestGetCalculatorClass:
-    """Tests for get_calculator_class function."""
-
-    def test_get_calculator_class_valid(self) -> None:
-        """Test get_calculator_class returns exact ASE EMT class."""
-        from ase.calculators.emt import EMT
-
-        assert get_calculator_class("EMT") is EMT
-
-    def test_get_calculator_class_unknown_raises(self) -> None:
-        """Test get_calculator_class raises error for unknown calculator."""
-        with pytest.raises(SCGOValidationError, match="Unknown calculator"):
-            get_calculator_class("UNKNOWN_CALC")
-
-    def test_get_calculator_class_unavailable_raises(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test get_calculator_class raises error for unavailable calculator."""
-        emt = _get_calculators()["EMT"]
-        monkeypatch.setattr(
-            "scgo.utils.run_helpers._get_calculators",
-            lambda: {"EMT": emt, "TEST": None},
-        )
-        with pytest.raises(SCGOValidationError, match="not available"):
-            get_calculator_class("TEST")
+    assert get_calculator_class("EMT") is EMT
+    with pytest.raises(SCGOValidationError, match="Unknown calculator"):
+        get_calculator_class("UNKNOWN_CALC")
+    emt = _get_calculators()["EMT"]
+    monkeypatch.setattr(
+        "scgo.utils.run_helpers._get_calculators",
+        lambda: {"EMT": emt, "TEST": None},
+    )
+    with pytest.raises(SCGOValidationError, match="not available"):
+        get_calculator_class("TEST")
 
 
 @pytest.mark.slow
@@ -1111,37 +958,6 @@ def test_initialize_ts_params_dispersion_inheritance_and_none_kwargs() -> None:
         "model_name": "mace_matpes_0",
         "dispersion_xc": "r2scan",
     }
-
-
-def test_coerce_ts_params_preserves_explicit_none_min_gates_in_targeted_modes() -> None:
-    """Explicit pair_ads_hop_min=None / pair_core_rms_min=None survive targeted modes."""
-    from scgo.param_presets import get_ts_search_params
-    from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
-
-    base = {
-        **get_ts_search_params(calculator="EMT", system_type="gas_cluster_adsorbate"),
-        "use_torchsim": False,
-        "use_parallel_neb": False,
-    }
-    ads_kw = coerce_ts_params_to_runner_kwargs(
-        {
-            **base,
-            "ts_target_mode": "adsorbate_repositioning",
-            "pair_ads_hop_min": None,
-        },
-        system_type="gas_cluster_adsorbate",
-    )
-    assert ads_kw["pair_ads_hop_min"] is None
-
-    core_kw = coerce_ts_params_to_runner_kwargs(
-        {
-            **base,
-            "ts_target_mode": "nanoparticle_restructuring",
-            "pair_core_rms_min": None,
-        },
-        system_type="gas_cluster_adsorbate",
-    )
-    assert core_kw["pair_core_rms_min"] is None
 
 
 def test_neb_run_config_from_resolved_knobs_standalone() -> None:

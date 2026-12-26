@@ -60,48 +60,16 @@ class SystemPolicy:
 
 
 SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
-    "gas_cluster": SystemPolicy(
-        system_type="gas_cluster",
-        uses_surface=False,
-        has_adsorbate=False,
-        slab_is_search_target=False,
-        needs_supported_deposit_validation=False,
-    ),
-    "surface_cluster": SystemPolicy(
-        system_type="surface_cluster",
-        uses_surface=True,
-        has_adsorbate=False,
-        slab_is_search_target=False,
-        needs_supported_deposit_validation=True,
-    ),
+    "gas_cluster": SystemPolicy("gas_cluster", False, False, False, False),
+    "surface_cluster": SystemPolicy("surface_cluster", True, False, False, True),
     "gas_cluster_adsorbate": SystemPolicy(
-        system_type="gas_cluster_adsorbate",
-        uses_surface=False,
-        has_adsorbate=True,
-        slab_is_search_target=False,
-        needs_supported_deposit_validation=False,
+        "gas_cluster_adsorbate", False, True, False, False
     ),
     "surface_cluster_adsorbate": SystemPolicy(
-        system_type="surface_cluster_adsorbate",
-        uses_surface=True,
-        has_adsorbate=True,
-        slab_is_search_target=False,
-        needs_supported_deposit_validation=True,
+        "surface_cluster_adsorbate", True, True, False, True
     ),
-    "surface": SystemPolicy(
-        system_type="surface",
-        uses_surface=True,
-        has_adsorbate=False,
-        slab_is_search_target=True,
-        needs_supported_deposit_validation=False,
-    ),
-    "surface_adsorbate": SystemPolicy(
-        system_type="surface_adsorbate",
-        uses_surface=True,
-        has_adsorbate=True,
-        slab_is_search_target=True,
-        needs_supported_deposit_validation=True,
-    ),
+    "surface": SystemPolicy("surface", True, False, True, False),
+    "surface_adsorbate": SystemPolicy("surface_adsorbate", True, True, True, True),
 }
 
 

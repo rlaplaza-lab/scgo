@@ -103,14 +103,14 @@ class TestVerbosityLevels:
                 if getattr(h, "_scgo_owned_handler", False)
             ]
             assert len(owned) == 1
-            configure_logging(1, hpc_mode=True)  # refreshes owned; keeps foreign
+            configure_logging(1, hpc_mode=True)  # fast no-op reuses owned handler
             assert foreign in root_logger.handlers
             owned_after = [
                 h
                 for h in root_logger.handlers
                 if getattr(h, "_scgo_owned_handler", False)
             ]
-            assert len(owned_after) == 1
+            assert owned_after == owned
         finally:
             root_logger.removeHandler(foreign)
 

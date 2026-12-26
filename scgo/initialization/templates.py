@@ -50,11 +50,8 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
 )
 from scgo.utils.cache import get_global_cache
-from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
-    random_rotation_matrix,
     random_unit_vector,
-    rotate_positions_about_point,
     triu_indices_cached,
 )
 from scgo.utils.helpers import get_composition_counts
@@ -100,22 +97,6 @@ from .random_spherical import grow_from_seed
 logger: Logger = get_logger(__name__)
 
 _VALID_TEMPLATE_TYPES_CACHE_NS = "valid_template_types"
-
-
-def _get_or_create_rotated_variant(
-    selected: Atoms,
-    rng: np.random.Generator,
-) -> Atoms:
-    """Return an SO(3)-rotated clone of ``selected``."""
-    rot = random_rotation_matrix(rng)
-    rotated = copy_atoms(selected)
-    rotated.set_positions(
-        rotate_positions_about_point(
-            selected.get_positions(), selected.get_center_of_mass(), rot
-        )
-    )
-    return rotated
-
 
 ICOSAHEDRON_SHELL_TO_ATOMS: dict[int, int] = {
     shells: count for count, shells in ICO_SIZE_TO_SHELLS.items() if shells <= 5
@@ -236,11 +217,6 @@ _ICOSAHEDRON_PARAM_TABLE: tuple[tuple[int, int], ...] = tuple(
     (count, noshells) for noshells, count in ICOSAHEDRON_SHELL_TO_ATOMS.items()
 )
 
-
-def _find_icosahedron_shells(n_atoms: int) -> int | None:
-    return _find_nearest_table_param(_ICOSAHEDRON_PARAM_TABLE, n_atoms)
-
-
 # Static exact atom-count tables for ASE Decahedron (p=1..5, q=1..5, r=0..1,
 # excluding degenerate 1D (p=1, r=0) rods with count >= 2) and Octahedron
 # (shared via OCTA_SIZE_TO_PARAMS) avoiding ~200 ms cold-start ASE construction.
@@ -296,14 +272,6 @@ _DECAHEDRON_PARAM_TABLE: tuple[tuple[int, tuple[int, int, int]], ...] = (
 _OCTAHEDRON_PARAM_TABLE: tuple[tuple[int, tuple[int, int]], ...] = tuple(
     OCTA_SIZE_TO_PARAMS.items()
 )
-
-
-def _find_decahedron_params(n_atoms: int) -> tuple[int, int, int] | None:
-    return _find_nearest_table_param(_DECAHEDRON_PARAM_TABLE, n_atoms)
-
-
-def _find_octahedron_params(n_atoms: int) -> tuple[int, int] | None:
-    return _find_nearest_table_param(_OCTAHEDRON_PARAM_TABLE, n_atoms)
 
 
 def remove_atoms_from_vertices(
@@ -484,6 +452,7 @@ def remove_atoms_from_vertices(
             max_to_check=len(candidate_indices),
             dist=dist_matrix,
             radii=radii,
+            max_safe=to_remove_this,
         )
 
         if not safe_candidates:
@@ -1204,7 +1173,7 @@ def _build_custom_base(
 _TEMPLATE_SPECS: dict[str, _TemplateSpec] = {
     "icosahedron": _TemplateSpec(
         build_base=_build_ase_base(
-            _find_icosahedron_shells,
+            partial(_find_nearest_table_param, _ICOSAHEDRON_PARAM_TABLE),
             lambda elem, p: Atoms(
                 Icosahedron(
                     symbol=elem,
@@ -1217,7 +1186,7 @@ _TEMPLATE_SPECS: dict[str, _TemplateSpec] = {
     ),
     "decahedron": _TemplateSpec(
         build_base=_build_ase_base(
-            _find_decahedron_params,
+            partial(_find_nearest_table_param, _DECAHEDRON_PARAM_TABLE),
             lambda elem, p: Atoms(
                 Decahedron(
                     symbol=elem,
@@ -1247,7 +1216,7 @@ _TEMPLATE_SPECS: dict[str, _TemplateSpec] = {
     ),
     "octahedron": _TemplateSpec(
         build_base=_build_ase_base(
-            _find_octahedron_params,
+            partial(_find_nearest_table_param, _OCTAHEDRON_PARAM_TABLE),
             lambda elem, p: Atoms(
                 Octahedron(
                     symbol=elem,
@@ -1338,7 +1307,19 @@ def generate_template_structure(
         Atoms object with template structure, or None if generation fails
     """
     if is_auto_sentinel(template_type):
-        for template_name in _TEMPLATE_SPECS:
+        ordered_names = [
+            *(
+                name
+                for name, spec in _TEMPLATE_SPECS.items()
+                if spec.is_exact_size(n_atoms)
+            ),
+            *(
+                name
+                for name, spec in _TEMPLATE_SPECS.items()
+                if not spec.is_exact_size(n_atoms)
+            ),
+        ]
+        for template_name in ordered_names:
             gen_func = _TEMPLATE_GENERATORS.get(template_name)
             if gen_func is not None:
                 result: Atoms | None = gen_func(
@@ -1418,7 +1399,6 @@ def _find_valid_template_types(
     cf = normalize_connectivity_factor(connectivity_factor)
     cf_key = connectivity_factor_cache_key(cf)
     mdf = float(min_distance_factor)
-    non_default_mdf = abs(mdf - BLMIN_RATIO_DEFAULT) > 1e-9
 
     if not cf.is_global() and composition:
         comp_list = list(composition)
@@ -1428,13 +1408,10 @@ def _find_valid_template_types(
             else _cycle_composition_to_length(comp_list, n_atoms)
         )
         comp_sig = tuple(sorted(get_composition_counts(test_composition).items()))
-        cache_key: tuple[Any, ...] = (n_atoms, cf_key, comp_sig)
+        cache_key: tuple[Any, ...] = (n_atoms, cf_key, comp_sig, round(mdf, 6))
     else:
         test_composition = ["Pt"] * n_atoms
-        cache_key = (n_atoms, cf_key)
-
-    if non_default_mdf:
-        cache_key = (*cache_key, round(mdf, 6))
+        cache_key = (n_atoms, cf_key, round(mdf, 6))
 
     def _probe() -> tuple[str, ...]:
         deterministic_rng = np.random.default_rng(n_atoms)
@@ -1454,21 +1431,13 @@ def _find_valid_template_types(
                 if not is_exact and spec.exact_only:
                     continue
             try:
-                if non_default_mdf:
-                    result: Atoms | None = gen_func(
-                        test_composition,
-                        n_atoms,
-                        deterministic_rng,
-                        connectivity_factor,
-                        mdf,
-                    )
-                else:
-                    result = gen_func(
-                        test_composition,
-                        n_atoms,
-                        deterministic_rng,
-                        connectivity_factor,
-                    )
+                result: Atoms | None = gen_func(
+                    test_composition,
+                    n_atoms,
+                    deterministic_rng,
+                    connectivity_factor,
+                    mdf,
+                )
                 if result is not None and len(result) == n_atoms:
                     if not allow_exact_fast_path:
                         ok_v, _ = _validate_cluster_defaults(result, mdf, cf)
@@ -1643,14 +1612,16 @@ def _validate_and_add_template(
     blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    cell_side: float | None = None,
 ) -> bool:
     """Validate a template structure and add it to results if valid.
 
     This helper consolidates the common validation pattern used in template
     generation functions. It checks clashes, GA ``blmin``, connectivity, and
     optional ``target_point_group`` containment; for valid templates it
-    reorders atoms to the target composition, tags the template type (and
-    symmetry tags when requested), and appends the structure to ``results``.
+    reorders atoms to the target composition, applies ``cell_side`` when the
+    template lacks a cell, tags the template type (and symmetry tags when
+    requested), and appends the structure to ``results``.
     """
     if logger_instance is None:
         logger_instance = logger
@@ -1698,6 +1669,9 @@ def _validate_and_add_template(
                 )
                 return False
             validated_atoms = filtered
+
+    if cell_side is not None:
+        _set_cubic_cell_and_center(validated_atoms, cell_side)
 
     _set_template_info(validated_atoms, template_type)
     validated_atoms.info["scgo_validation_complete"] = True
@@ -1772,20 +1746,15 @@ def generate_template_matches(
             blmin_ratio=blmin_ratio,
             target_point_group=pg_filter,
             symmetry_tol=symmetry_tol,
+            cell_side=cell_side,
         )
 
-    non_default_steric = abs(steric_floor - BLMIN_RATIO_DEFAULT) > 1e-9
-
     def _probe_valid_types(size: int) -> list[str]:
-        if non_default_steric:
-            return _find_valid_template_types(
-                size,
-                connectivity_factor,
-                composition=target_symbols,
-                min_distance_factor=steric_floor,
-            )
         return _find_valid_template_types(
-            size, connectivity_factor, composition=target_symbols
+            size,
+            connectivity_factor,
+            composition=target_symbols,
+            min_distance_factor=steric_floor,
         )
 
     if include_exact:

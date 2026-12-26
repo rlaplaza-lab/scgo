@@ -11,11 +11,11 @@ from ase import Atoms
 from numpy.random import Generator, default_rng
 
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster
 from scgo.metadata.atoms import get_tag
 from scgo.surface.config import SurfaceSystemConfig, describe_surface_config
 from scgo.surface.deposition import (
-    _build_adsorbate_fragments_on_slab,
     create_deposited_cluster,
     create_deposited_cluster_batch,
     slab_surface_extreme,
@@ -25,7 +25,11 @@ from scgo.surface.presets import (
     build_graphite_slab,
     make_n_doped_graphite_surface_config,
 )
-from scgo.system_types import AdsorbateDefinition
+from scgo.system_types import (
+    AdsorbateDefinition,
+    StructureValidationPolicy,
+    validate_structure_for_system_type,
+)
 from tests.helpers import (
     assert_supported_cluster_binding,
     blmin_for_atoms,
@@ -308,27 +312,19 @@ def test_surface_deposition_reuses_exact_prior_minimum(
     assert get_tag(out, "final_unique_minimum") is None
 
 
-def test_build_adsorbate_fragments_on_slab_explicit_none_bond_axis_preserves_anchor(
+def test_adsorbate_only_explicit_anchor_and_omitted_bond_axis_preserved(
     monkeypatch: pytest.MonkeyPatch, rng: Generator
 ) -> None:
-    """Explicit bond_axis=None must neither re-resolve metadata nor overwrite anchor."""
+    """AdsorbateDefinition anchor_index=1 with bond_axis=None propagates cleanly."""
     cfg = _small_slab()
     ads_def = AdsorbateDefinition(
         core_symbols=[],
         adsorbate_symbols=["O", "H"],
-        fragment_anchor_index=0,
-        fragment_bond_axis=[0, 1],
+        fragment_anchor_index=1,
+        fragment_bond_axis=None,
     )
     seen_anchors: list[int] = []
     seen_axes: list[tuple[int, int] | None] = []
-
-    def _boom(_ads_def: Any) -> Any:
-        raise AssertionError("resolve_fragment_anchor_and_bond_axis should not run")
-
-    monkeypatch.setattr(
-        "scgo.surface.deposition.resolve_fragment_anchor_and_bond_axis", _boom
-    )
-
     from scgo.cluster_adsorbate import placement as placement_mod
 
     real_place = placement_mod.place_fragments_on_core
@@ -339,17 +335,17 @@ def test_build_adsorbate_fragments_on_slab_explicit_none_bond_axis_preserves_anc
         return real_place(*args, **kwargs)
 
     monkeypatch.setattr("scgo.surface.deposition.place_fragments_on_core", _spy_place)
-    out = _build_adsorbate_fragments_on_slab(
+    oh = oh_template()
+    out = create_deposited_cluster(
+        ["O", "H"],
         cfg.slab,
-        [oh_template()],
-        ads_def,
+        blmin_for_atoms(cfg.slab + oh),
         rng,
-        None,
-        None,
-        axis=2,
-        max_placement_attempts=5,
-        anchor=1,
-        bond_axis=None,
+        cfg,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=[oh],
+        emit_diagnostics=False,
+        verbosity=0,
     )
     assert out is not None
     assert seen_anchors and all(a == 1 for a in seen_anchors)
@@ -416,33 +412,90 @@ def test_deposited_batch_stamps_site_type(
     assert sum(counts.values()) == len(batch)
 
 
-def test_single_rigid_triple_bonded_n2_succeeds_at_high_blmin_ratio() -> None:
-    """Single rigid N2 (1.10 A < 0.90 * 1.42 A) must not self-clash at blmin_ratio=0.90."""
+@pytest.mark.parametrize("n_frags", [1, 2])
+def test_rigid_triple_bonded_n2_succeeds_at_high_min_distance_factor(
+    n_frags: int,
+) -> None:
+    """Rigid N2 (1.10 A < 0.90 * 1.42 A) succeeds and passes minimum gate at 0.90."""
     cfg = make_pt111_surface_config(size=(3, 4, 2), max_placement_attempts=80)
     slab = cfg.slab
     n2 = Atoms("N2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.10]], pbc=False)
     ads_def = AdsorbateDefinition(
         core_symbols=[],
-        adsorbate_symbols=["N", "N"],
-        adsorbate_fragment_lengths=[2],
+        adsorbate_symbols=["N"] * (2 * n_frags),
+        adsorbate_fragment_lengths=[2] * n_frags,
         fragment_anchor_index=0,
         fragment_bond_axis=[0, 1],
     )
+    ca_cfg = ClusterAdsorbateConfig(
+        blmin_ratio=0.90, structure_min_distance_factor=0.90
+    )
     blmin = blmin_for_atoms(slab + n2, ratio=0.90)
     out = create_deposited_cluster(
-        ["N", "N"],
+        ads_def.adsorbate_symbols,
         slab,
         blmin,
-        default_rng(7),
+        default_rng(7 + n_frags),
         cfg,
         adsorbate_definition=ads_def,
-        adsorbate_fragment_template=[n2],
-        cluster_adsorbate_config=ClusterAdsorbateConfig(blmin_ratio=0.90),
+        adsorbate_fragment_template=[n2.copy() for _ in range(n_frags)],
+        cluster_adsorbate_config=ca_cfg,
         emit_diagnostics=False,
         verbosity=0,
     )
-    assert out is not None
-    assert len(out) == len(slab) + 2
-    assert out.get_distance(len(slab), len(slab) + 1, mic=True) == pytest.approx(
-        1.10, abs=1e-6
+    assert out is not None and len(out) == len(slab) + 2 * n_frags
+    for k in range(n_frags):
+        assert out.get_distance(
+            len(slab) + 2 * k, len(slab) + 2 * k + 1, mic=True
+        ) == pytest.approx(1.10, abs=1e-6)
+    validate_structure_for_system_type(
+        out,
+        system_type="surface_cluster_adsorbate",
+        surface_config=cfg,
+        adsorbate_definition=ads_def,
+        validation=StructureValidationPolicy(cluster_adsorbate_config=ca_cfg),
     )
+
+
+def test_deposited_batch_validates_fixed_core_upfront_and_reuses_sites() -> None:
+    """fixed_deposited_core symbol mismatch raises SCGOValidationError upfront; sites_per_core=2 works."""
+    cfg = _small_slab()
+    slab = cfg.slab
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    oh = oh_template()
+    blmin = blmin_for_atoms(slab + Atoms(["Pt", "Pt", "O", "H"]))
+
+    bad_core = Atoms("Au2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    with pytest.raises(SCGOValidationError, match="fixed_deposited_core"):
+        create_deposited_cluster_batch(
+            ["Pt", "Pt", "O", "H"],
+            slab,
+            blmin,
+            n_structures=2,
+            rng=default_rng(0),
+            config=cfg,
+            n_jobs=2,
+            adsorbate_definition=ads_def,
+            adsorbate_fragment_template=[oh],
+            fixed_deposited_core=bad_core,
+        )
+
+    batch = create_deposited_cluster_batch(
+        ["Pt", "Pt", "O", "H"],
+        slab,
+        blmin,
+        n_structures=2,
+        rng=default_rng(11),
+        config=cfg,
+        n_jobs=1,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=[oh],
+        sites_per_core=2,
+        verbosity=0,
+    )
+    assert len(batch) == 2
+    assert all(len(a) == len(slab) + 4 for a in batch)

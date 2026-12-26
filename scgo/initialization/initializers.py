@@ -55,6 +55,7 @@ from .geometry_helpers import (
     _set_cubic_cell_and_center,
     _validate_cluster_defaults,
     reorder_cluster_to_composition,
+    rotate_atoms_randomly,
     validate_cluster,
 )
 from .initialization_config import (
@@ -78,10 +79,7 @@ from .initialization_config import (
 from .random_spherical import random_spherical
 from .seed_combiners import combine_and_grow
 from .strategy_allocation import _allocate_initialization_strategies
-from .templates import (
-    _get_or_create_rotated_variant,
-    generate_template_matches,
-)
+from .templates import generate_template_matches
 
 logger = get_logger(__name__)
 
@@ -448,7 +446,7 @@ def _apply_template_rotation_and_validate(
     """
     pg = resolve_active_point_group(target_point_group)
     already_validated = bool(selected.info.get("scgo_validation_complete"))
-    selected = _get_or_create_rotated_variant(selected, rng)
+    selected = rotate_atoms_randomly(selected, rng)
     _set_cubic_cell_and_center(selected, cell_side)
 
     if not already_validated:

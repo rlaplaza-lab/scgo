@@ -8,7 +8,9 @@ see that file on reload.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import functools
 import glob
 import os
 import sqlite3
@@ -20,6 +22,7 @@ from typing import TYPE_CHECKING
 from ase.data import chemical_symbols
 
 from scgo.database.connection import get_connection
+from scgo.database.constants import DEFAULT_SQLITE_TIMEOUT_S
 from scgo.database.registry import get_registry, resolve_registry_root
 from scgo.database.streaming import relaxed_rows_where_clause
 from scgo.database.sync import database_retry, is_retryable_error
@@ -53,6 +56,38 @@ def _build_run_glob_pattern(
     return f"run_*/{nest}{db_filename}"
 
 
+def _query_stoichiometry_from_conn(
+    conn: sqlite3.Connection,
+    where_sql: str,
+) -> tuple[Counter[str] | None, int | None]:
+    """Query first matching row's stoichiometry from SQLite ``species``.
+
+    Returns ``(counts, fallback_rowid)``: ``(Counter(), None)`` when no matching
+    row exists, ``(counts, None)`` when ``species`` populated the stoichiometry,
+    or ``(None, rowid)`` when ``species`` lacked entries for ``rowid``.
+    """
+    row = conn.execute(
+        f"SELECT id FROM systems WHERE {where_sql} ORDER BY id ASC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return Counter(), None
+    rowid = int(row[0])
+    try:
+        species_rows = conn.execute(
+            "SELECT Z, n FROM species WHERE id = ?", (rowid,)
+        ).fetchall()
+    except sqlite3.DatabaseError as e:
+        if isinstance(e, sqlite3.OperationalError) and is_retryable_error(e):
+            raise
+        species_rows = []
+    if species_rows:
+        counts: Counter[str] = Counter()
+        for z, n in species_rows:
+            counts[chemical_symbols[int(z)]] += int(n)
+        return counts, None
+    return None, rowid
+
+
 def probe_db_stoichiometry(
     da: DataConnection,
     *,
@@ -73,27 +108,11 @@ def probe_db_stoichiometry(
     )
     try:
         with da.c.managed_connection() as conn:
-            row = conn.execute(
-                f"SELECT id FROM systems WHERE {where_sql} ORDER BY id ASC LIMIT 1"
-            ).fetchone()
-            if row is None:
-                return Counter()
-            rowid = row[0]
-            try:
-                species_rows = conn.execute(
-                    "SELECT Z, n FROM species WHERE id = ?", (rowid,)
-                ).fetchall()
-            except sqlite3.DatabaseError as e:
-                if isinstance(e, sqlite3.OperationalError) and is_retryable_error(e):
-                    raise
-                species_rows = []
-        if species_rows:
-            counts: Counter[str] = Counter()
-            for z, n in species_rows:
-                counts[chemical_symbols[int(z)]] += int(n)
+            counts, fallback_rowid = _query_stoichiometry_from_conn(conn, where_sql)
+        if counts is not None:
             return counts
-        if fallback_to_atoms:
-            atoms = da.get_atoms(rowid)
+        if fallback_to_atoms and fallback_rowid is not None:
+            atoms = da.get_atoms(fallback_rowid)
             if atoms:
                 return get_composition_counts(atoms.get_chemical_symbols())
         return None
@@ -109,6 +128,48 @@ def probe_db_stoichiometry(
         if fallback_to_atoms:
             logger.warning("Failed relaxed-candidate probe: %s", e)
         return None
+
+
+def _probe_db_stoichiometry_ro(db_path: Path) -> Counter[str] | None:
+    """Read-only SQLite stoichiometry probe avoiding ASE ``DataConnection`` overhead."""
+    where_sql = relaxed_rows_where_clause(
+        require_final_minimum=False,
+        exclude_transition_states=False,
+    )
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=DEFAULT_SQLITE_TIMEOUT_S)
+    except sqlite3.OperationalError as e:
+        if is_retryable_error(e):
+            raise
+        logger.debug(
+            "Skipping unreadable DB during composition probe %s: %s", db_path, e
+        )
+        return None
+    except (sqlite3.DatabaseError, OSError) as e:
+        logger.debug(
+            "Skipping unreadable DB during composition probe %s: %s", db_path, e
+        )
+        return None
+
+    fallback_rowid: int | None = None
+    try:
+        counts, fallback_rowid = _query_stoichiometry_from_conn(conn, where_sql)
+        if counts is not None:
+            return counts
+    except (IndexError, sqlite3.DatabaseError, TypeError, ValueError) as e:
+        if isinstance(e, sqlite3.OperationalError) and is_retryable_error(e):
+            raise
+        logger.warning("Failed relaxed-candidate probe for %s: %s", db_path, e)
+        return None
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            conn.close()
+
+    if fallback_rowid is not None:
+        with get_connection(db_path) as db:
+            return probe_db_stoichiometry(db, fallback_to_atoms=True)
+    return None
 
 
 def _run_ancestor_dir(db_path: Path, run_id: str) -> Path | None:
@@ -161,12 +222,8 @@ def _filter_by_composition(
                         filtered.append(db_path)
                     continue
 
-            def _probe_db_comp(_db_path: Path = db_path) -> Counter[str] | None:
-                with get_connection(_db_path) as db:
-                    return probe_db_stoichiometry(db, fallback_to_atoms=True)
-
             cand_counts = database_retry(
-                _probe_db_comp,
+                functools.partial(_probe_db_stoichiometry_ro, db_path),
                 operation_name=f"probe composition for {db_path}",
             )
             if cand_counts and cand_counts == target_counts:

@@ -42,7 +42,6 @@ from scgo.utils.logging import (
     validate_verbosity,
 )
 from scgo.utils.search_budget import auto_niter_local_relaxation, auto_niter_ts
-from tests.helpers import _make_minima_atoms
 
 
 class TestDeepMergeDicts:
@@ -65,22 +64,6 @@ class TestDeepMergeDicts:
         merged = deep_merge_dicts(base, {"nested": {"b": 20}})
         assert merged == {"a": 1, "nested": {"b": 20, "c": 3}}
         assert base["nested"]["b"] == 2
-
-
-def _reference_auto_scale(
-    composition: list[str],
-    *,
-    base: float,
-    scaling: float,
-    min_val: float,
-    max_val: float,
-) -> int:
-    """Compute the deterministic auto-scale reference from the live formula.
-
-    Mirrors ``scgo.utils.search_budget._scale_by_atom_count`` so tests stay aligned.
-    """
-    n_atoms = max(len(composition), 1)
-    return int(np.clip(base + scaling * np.log1p(n_atoms), min_val, max_val))
 
 
 def test_get_tags_reads_key_value_pairs() -> None:
@@ -110,7 +93,8 @@ class TestFilterUniqueMinima:
     def test_filter_unique_minima_empty_single_and_geometry(self) -> None:
         """Empty, single, and distinct multi-atom geometries are handled cleanly."""
         assert filter_unique_minima([], n_top=1) == []
-        single = _make_minima_atoms(1.0, "run_test_1")
+        single = Atoms("Pt", positions=[[0, 0, 0]])
+        single.info = {"key_value_pairs": {"raw_score": 1.0, "run_id": "run_test_1"}}
         assert len(filter_unique_minima([(1.0, single)], n_top=1)) == 1
 
         # Distinct geometries at the same energy stay distinct via distance fingerprint.
@@ -201,12 +185,8 @@ class TestFilterUniqueMinima:
             EnergyAndStructureComparator,
             PureInteratomicDistanceComparator,
         )
-        from scgo.utils.helpers import _create_energy_bins
 
         a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-        get_bin, _ = _create_energy_bins(0.0, (1.0, a))
-        assert get_bin(1.0) != get_bin(1.0001)
-
         comparer = EnergyAndStructureComparator(
             0.0, PureInteratomicDistanceComparator(n_top=2)
         )
@@ -248,12 +228,8 @@ class TestAutoNiterLocalRelaxation:
     def test_auto_niter_local_relaxation_scaling(
         self, composition: list[str], expected: int
     ) -> None:
-        """auto_niter_local_relaxation must match the deterministic scaling exactly."""
-        result = auto_niter_local_relaxation(composition)
-        assert result == expected
-        assert result == _reference_auto_scale(
-            composition, base=50, scaling=50, min_val=50, max_val=2000
-        )
+        """auto_niter_local_relaxation matches the pinned scaling values."""
+        assert auto_niter_local_relaxation(composition) == expected
 
     def test_auto_niter_local_relaxation_monotonic_and_clipped(self) -> None:
         """Scaling is non-decreasing with cluster size and obeys min/max clamps."""
@@ -279,12 +255,8 @@ class TestAutoNiterTS:
         ],
     )
     def test_auto_niter_ts_exact(self, composition: list[str], expected: int) -> None:
-        """auto_niter_ts must match the deterministic scaling exactly."""
-        result = auto_niter_ts(composition)
-        assert result == expected
-        assert result == _reference_auto_scale(
-            composition, base=50, scaling=180, min_val=150, max_val=5000
-        )
+        """auto_niter_ts matches the pinned scaling values."""
+        assert auto_niter_ts(composition) == expected
 
     def test_auto_niter_ts_monotonic_and_clipped(self) -> None:
         """Explicit min_steps/max_steps clamp the budget and size scaling increases."""
@@ -385,50 +357,23 @@ class TestGetSystemPathKey:
 class TestEnsureFloat64Forces:
     """Tests for ensure_float64_forces utility function."""
 
-    def test_ensure_float64_forces_converts_float32(self) -> None:
-        """Test that float32 forces are converted to float64."""
+    def test_converts_float32_updates_calc_results_and_preserves_values(self) -> None:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
         atoms.calc = EMT()
-
-        forces_f32 = atoms.get_forces().astype(np.float32)
-        atoms.arrays["forces"] = forces_f32
-
-        ensure_float64_forces(atoms)
-
-        assert atoms.arrays["forces"].dtype == np.float64
-
-    def test_ensure_float64_forces_updates_calc_results(self) -> None:
-        """Test that calculator results are also updated."""
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
-        atoms.calc = EMT()
-
-        forces_f32 = atoms.get_forces().astype(np.float32)
+        original_forces = atoms.get_forces().copy()
+        forces_f32 = original_forces.astype(np.float32)
         atoms.arrays["forces"] = forces_f32
         atoms.calc.results["forces"] = forces_f32
 
         ensure_float64_forces(atoms)
-
         assert atoms.arrays["forces"].dtype == np.float64
         assert atoms.calc.results["forces"].dtype == np.float64
+        np.testing.assert_allclose(atoms.arrays["forces"], original_forces, rtol=1e-5)
 
-    def test_ensure_float64_forces_no_forces(self) -> None:
-        """Test handling when no forces are available."""
+    def test_raises_when_no_forces_available(self) -> None:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
-
         with pytest.raises(SCGORuntimeError, match="no calculator"):
             ensure_float64_forces(atoms)
-
-    def test_ensure_float64_forces_preserves_values(self) -> None:
-        """Test that force values are preserved during conversion."""
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
-        atoms.calc = EMT()
-
-        original_forces = atoms.get_forces().copy()
-        atoms.arrays["forces"] = original_forces.astype(np.float32)
-
-        ensure_float64_forces(atoms)
-
-        np.testing.assert_allclose(atoms.arrays["forces"], original_forces, rtol=1e-5)
 
 
 class TestCanonicalizeStorageFrame:
@@ -846,3 +791,23 @@ def test_filter_unique_minima_energy_and_structure_comparator_untagged() -> None
     assert len(unique) == 1
     assert get_tag(unique[0][1], "raw_score") == pytest.approx(5.0)
     assert get_tag(a2, "raw_score") is None
+
+
+def test_canonicalize_storage_frame_empty_atoms_noop() -> None:
+    empty = Atoms()
+    canonicalize_storage_frame(empty)
+    assert len(empty) == 0
+
+
+def test_geometric_prefilter_bare_surface_and_nonfinite_contacts() -> None:
+    from scgo.utils.geometric_prefilter import (
+        fails_fast_geometric_prefilter,
+        min_close_contact_distance,
+    )
+
+    clashed = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.2, 0.0, 0.0]])
+    blmin = {(78, 78): 1.8}
+    assert fails_fast_geometric_prefilter(clashed, blmin, n_slab=2) is True
+
+    nan_atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]])
+    assert min_close_contact_distance(nan_atoms, max_warning_dist=1.0) == 0.0

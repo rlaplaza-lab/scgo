@@ -100,35 +100,38 @@ def _pbc_for_mic_alignment(pbc: np.ndarray | list[bool]) -> np.ndarray:
 
 def unwrap_breaks_mic(
     reactant_pos: np.ndarray,
-    pre_unwrap: np.ndarray,
-    unwrapped: np.ndarray,
+    aligned_pos: np.ndarray,
     *,
     cell: Any,
     pbc: np.ndarray | list[bool],
 ) -> bool:
-    """True when an unwrapped atom sits outside reactant's MIC Voronoi cell (so ``mic=True`` would undo it)."""
+    """True when any aligned atom sits outside reactant's MIC Voronoi cell (so ``mic=True`` would undo it)."""
     r_arr = np.asarray(reactant_pos, dtype=float)
-    pre_arr = np.asarray(pre_unwrap, dtype=float)
-    unw_arr = np.asarray(unwrapped, dtype=float)
-    if (
-        unw_arr.size == 0
-        or unw_arr.shape != pre_arr.shape
-        or unw_arr.shape != r_arr.shape
-    ):
+    a_arr = np.asarray(aligned_pos, dtype=float)
+    if a_arr.size == 0 or a_arr.shape != r_arr.shape:
         return False
-    changed = np.linalg.norm(unw_arr - pre_arr, axis=1) > 1e-6
-    if not bool(np.any(changed)):
-        return False
-    cell_arr = _cell_array(cell)
     pbc_mic = _pbc_for_mic_alignment(pbc)
     if not bool(np.any(pbc_mic)):
         return False
-    raw_disp = unw_arr[changed] - r_arr[changed]
-    mic_disp, _ = find_mic_fast(raw_disp, cell_arr, pbc_mic)
+    raw_disp = a_arr - r_arr
+    mic_disp, _ = find_mic_fast(raw_disp, _cell_array(cell), pbc_mic)
     return bool(
         np.max(np.linalg.norm(raw_disp - np.asarray(mic_disp, dtype=float), axis=1))
         > 1e-5
     )
+
+
+def extract_fixbondlengths_pairs(atoms: Atoms) -> list[tuple[int, int]]:
+    """Return normalized ``(i, j)`` pairs from all ``FixBondLengths`` constraints on ``atoms``."""
+    n_atoms = len(atoms)
+    if n_atoms <= 0:
+        return []
+    return [
+        (int(pair[0]) % n_atoms, int(pair[1]) % n_atoms)
+        for con in atoms.constraints
+        if isinstance(con, FixBondLengths)
+        for pair in con.pairs
+    ]
 
 
 def _bond_edge_set(
@@ -458,16 +461,6 @@ def consistent_product_positions(
         react_edges=react_edges,
         prod_edges=prod_edges,
     )
-    if not multi_components:
-        if mobile_indices:
-            d_lone, _ = find_mic_fast(
-                out[mobile_indices] - ref_pos[mobile_indices], cell, pbc_mic
-            )
-            out[mobile_indices] = ref_pos[mobile_indices] + np.asarray(
-                d_lone, dtype=float
-            )
-        return out
-
     axis_a, axis_b = _inplane_periodic_axes(pbc_mic)
 
     handled_mobile: set[int] = set()
@@ -808,16 +801,6 @@ def inplane_symmetry_operations(
         mic_taus_arr = np.asarray(mic_taus, dtype=float).reshape(-1, 3)
         mic_taus_arr[:, normal_axis] = 0.0
         for tau in mic_taus_arr:
-            if not _slab_maps_to_itself(
-                slab_pos,
-                rot,
-                center,
-                cell,
-                pbc_mic,
-                slab_numbers=slab_numbers,
-                shift=tau,
-            ):
-                continue
             is_dup = False
             for r_prev, t_prev in kept:
                 if np.allclose(rot, r_prev, atol=_SYMMETRY_ROT_ATOL):
@@ -827,7 +810,17 @@ def inplane_symmetry_operations(
                     if float(np.linalg.norm(dt)) <= _SYMMETRY_SHIFT_DUP_TOL_A:
                         is_dup = True
                         break
-            if not is_dup:
+            if is_dup:
+                continue
+            if _slab_maps_to_itself(
+                slab_pos,
+                rot,
+                center,
+                cell,
+                pbc_mic,
+                slab_numbers=slab_numbers,
+                shift=tau,
+            ):
                 kept.append((rot, tau.copy()))
     _INPLANE_SYM_CACHE.put(cache_key, [(r.copy(), t.copy()) for r, t in kept])
     return kept
@@ -952,12 +945,18 @@ def bond_set(
 ) -> frozenset[tuple[int, int]]:
     """Mobile–mobile covalent pairs (MIC), indices at or above ``n_slab``."""
     n_slab_i = max(0, int(n_slab))
-    if len(atoms) - n_slab_i < 2:
-        return frozenset()
-    if n_slab_i > 0:
-        edges = _bond_edge_set(atoms[n_slab_i:], connectivity_factor, use_mic=True)
-        return frozenset((i + n_slab_i, j + n_slab_i) for i, j in edges)
-    return frozenset(_bond_edge_set(atoms, connectivity_factor, use_mic=True))
+    return frozenset(
+        _mobile_bond_edge_set(
+            atoms, range(n_slab_i, len(atoms)), connectivity_factor, use_mic=True
+        )
+    )
+
+
+def _is_unimodal_profile(vals: np.ndarray, start: int, end: int) -> bool:
+    """True when ``vals[start..end]`` has no strict interior local minimum."""
+    return not any(
+        vals[i] < vals[i - 1] and vals[i] < vals[i + 1] for i in range(start + 1, end)
+    )
 
 
 def classify_band(
@@ -1007,23 +1006,25 @@ def classify_band(
             labels.append("transition")
 
     transition_idx = [i for i, lab in enumerate(labels) if lab == "transition"]
+    max_idx = int(np.argmax(e))
     if not transition_idx:
-        return False, False
+        if len(react_bonds ^ prod_bonds) != 1:
+            return False, False
+        switches = [i for i in range(len(labels) - 1) if labels[i] != labels[i + 1]]
+        if len(switches) != 1 or labels[0] != "reactant" or labels[-1] != "product":
+            return False, False
+        k = switches[0]
+        energy_at_bond = max_idx in (k, k + 1)
+        unimodal = _is_unimodal_profile(e, 0, len(e) - 1)
+        return bool(energy_at_bond and unimodal), bool(energy_at_bond)
 
     start_idx, end_idx = transition_idx[0], transition_idx[-1]
     contiguous = transition_idx == list(range(start_idx, end_idx + 1))
-    max_idx = int(np.argmax(e))
     energy_in_transition = start_idx <= max_idx <= end_idx
-
-    unimodal = True
-    if end_idx - start_idx >= 2:
-        for i in range(start_idx + 1, end_idx):
-            if e[i] < e[i - 1] and e[i] < e[i + 1]:
-                unimodal = False
-                break
-
-    single_step = bool(contiguous and energy_in_transition and unimodal)
-    return single_step, bool(energy_in_transition)
+    unimodal = _is_unimodal_profile(e, start_idx, end_idx)
+    return bool(contiguous and energy_in_transition and unimodal), bool(
+        energy_in_transition
+    )
 
 
 def _mobile_hessian_indices(atoms: Atoms, *, n_slab: int = 0) -> list[int]:
@@ -1178,10 +1179,8 @@ def constrained_vibrational_spectrum(
        (``n_slab == 0``, no ``FixAtoms``, non-periodic, ``>= 2`` mobile atoms),
        retaining modes only if an external space-fixed potential makes them stiff.
     """
-    n_total = len(atoms)
-    n_slab_i = max(0, int(n_slab))
-    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab_i)
-    if not mobile:
+
+    def _empty_spectrum() -> dict[str, Any]:
         return {
             "freqs_cm": np.zeros(0, dtype=float),
             "n_imaginary_modes": 0,
@@ -1189,6 +1188,12 @@ def constrained_vibrational_spectrum(
             "ts_mode_tangent_overlap": None,
             "lowest_mode_cartesian": None,
         }
+
+    n_total = len(atoms)
+    n_slab_i = max(0, int(n_slab))
+    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab_i)
+    if not mobile:
+        return _empty_spectrum()
 
     n_mob = len(mobile)
     n_dof = 3 * n_mob
@@ -1219,13 +1224,11 @@ def constrained_vibrational_spectrum(
     cell_arr = _cell_array(atoms.cell) if has_pbc else None
     pbc_eff = _effective_mic_pbc(atoms, n_slab=n_slab_i) if has_pbc else None
 
-    bond_pairs: list[tuple[int, int]] = []
-    for con in atoms.constraints:
-        if isinstance(con, FixBondLengths):
-            for pair in con.pairs:
-                a_g, b_g = int(pair[0]) % n_total, int(pair[1]) % n_total
-                if not (a_g in fixed_set and b_g in fixed_set):
-                    bond_pairs.append((a_g, b_g))
+    bond_pairs = [
+        (a_g, b_g)
+        for a_g, b_g in extract_fixbondlengths_pairs(atoms)
+        if not (a_g in fixed_set and b_g in fixed_set)
+    ]
 
     grad_constraints_cart: list[np.ndarray] = []
     bond_geom: list[tuple[int, int, np.ndarray, float]] = []
@@ -1286,6 +1289,19 @@ def constrained_vibrational_spectrum(
         rigid_gate_cm = _ECKART_RIGID_GATE_CM * m_scale
         max_rigid_omega2 = float(((rigid_gate_cm * units.invcm) / _HBAR_TO_ENERGY) ** 2)
         pos_mob = pos[mobile]
+        allow_rot_eckart = (not has_pbc) or (
+            n_slab_i == 0
+            and pbc_eff is not None
+            and not _has_periodic_bonded_component(atoms, pbc=pbc_eff)
+        )
+        if (
+            allow_rot_eckart
+            and has_pbc
+            and cell_arr is not None
+            and pbc_eff is not None
+        ):
+            d_mob, _ = find_mic_fast(pos_mob - pos_mob[0], cell=cell_arr, pbc=pbc_eff)
+            pos_mob = pos_mob[0] + np.asarray(d_mob, dtype=float)
         com = np.average(pos_mob, axis=0, weights=masses)
         rel = pos_mob - com
         candidates_mw: list[np.ndarray] = []
@@ -1295,7 +1311,7 @@ def constrained_vibrational_spectrum(
             t_vec = np.zeros((n_mob, 3), dtype=float)
             t_vec[:, axis] = masses**0.5
             candidates_mw.append(t_vec.ravel())
-        if not has_pbc:
+        if allow_rot_eckart:
             # Build rotational generators along the principal axes of the inertia
             # tensor and skip any vanishing principal moment (collinear /
             # quasi-collinear axis I_k <= 1e-4 * I_max) so tilted linear molecules
@@ -1330,13 +1346,7 @@ def constrained_vibrational_spectrum(
         q_basis = np.eye(n_dof, dtype=float)
 
     if q_basis.shape[1] == 0:
-        return {
-            "freqs_cm": np.zeros(0, dtype=float),
-            "n_imaginary_modes": 0,
-            "ts_imaginary_freq_cm": None,
-            "ts_mode_tangent_overlap": None,
-            "lowest_mode_cartesian": None,
-        }
+        return _empty_spectrum()
 
     h_sub = q_basis.T @ h_mw @ q_basis
     h_sub = 0.5 * (h_sub + h_sub.T)

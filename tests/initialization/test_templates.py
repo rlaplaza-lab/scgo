@@ -41,7 +41,6 @@ from scgo.initialization.templates import (
     _VALID_TEMPLATE_TYPES_CACHE_NS,
     _find_valid_template_types,
     _generate_template_with_atom_adjustment,
-    _get_or_create_rotated_variant,
     generate_template_matches,
     generate_template_structure,
     get_nearest_magic_number,
@@ -100,44 +99,30 @@ def _assert_template_ok(
 class TestMagicNumberDetection:
     """Tests for magic number detection functions."""
 
-    def test_get_nearest_magic_number_exact(self) -> None:
-        """Test finding exact magic numbers."""
-        assert get_nearest_magic_number(13) == 13
-        assert get_nearest_magic_number(55) == 55
-        assert get_nearest_magic_number(147) == 147
+    @pytest.mark.parametrize(
+        ("n_atoms", "expected"),
+        [(13, 13), (55, 55), (147, 147), (14, 13), (56, 55), (20, 20)],
+    )
+    def test_get_nearest_magic_number(self, n_atoms: int, expected: int) -> None:
+        assert get_nearest_magic_number(n_atoms) == expected
 
-    def test_get_nearest_magic_number_near(self) -> None:
-        """Test finding nearest magic number."""
-        assert get_nearest_magic_number(14) == 13  # Closer to 13
-        assert get_nearest_magic_number(56) == 55  # Closer to 55
-        assert get_nearest_magic_number(20) == 20  # 20 is itself a magic number
-
-    def test_is_near_magic_number_exact(self) -> None:
-        """Test detection of exact magic numbers."""
-        assert is_near_magic_number(13) is True
-        assert is_near_magic_number(55) is True
-        assert is_near_magic_number(147) is True
-
-    def test_is_near_magic_number_within_tolerance(self) -> None:
-        """Test detection within tolerance."""
-        assert is_near_magic_number(14, tolerance=2) is True  # 13 + 1
-        assert is_near_magic_number(12, tolerance=2) is True  # 13 - 1
-        assert is_near_magic_number(57, tolerance=2) is True  # 55 + 2
-
-    def test_is_near_magic_number_outside_tolerance(self) -> None:
-        """Test detection outside tolerance."""
-        assert (
-            is_near_magic_number(1, tolerance=2) is False
-        )  # 1 is distance 3 from 4, outside tolerance of 2
-        assert (
-            is_near_magic_number(16, tolerance=2) is False
-        )  # 16 is distance 3 from 13, outside tolerance of 2
-        assert (
-            is_near_magic_number(67, tolerance=2) is False
-        )  # 67 is distance 3 from 64, outside tolerance of 2
-        assert (
-            is_near_magic_number(100, tolerance=2) is False
-        )  # 100 is distance 5 from 105, outside tolerance of 2
+    @pytest.mark.parametrize(
+        ("n_atoms", "expected"),
+        [
+            (13, True),
+            (55, True),
+            (147, True),
+            (14, True),
+            (12, True),
+            (57, True),
+            (1, False),
+            (16, False),
+            (67, False),
+            (100, False),
+        ],
+    )
+    def test_is_near_magic_number(self, n_atoms: int, expected: bool) -> None:
+        assert is_near_magic_number(n_atoms, tolerance=2) is expected
 
 
 class TestPolyhedronGeneration:
@@ -281,23 +266,6 @@ class TestTemplateEdgeCases:
             generate_template_structure(["Pt"], -3, template_type="symmetry:Oh") is None
         )
 
-    def test_rotated_variants_return_defensive_copies(self) -> None:
-        """Mutating a returned rotated clone must not corrupt the rotation cache."""
-        base = Atoms(
-            "Pt3",
-            positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]],
-            cell=[20.0, 20.0, 20.0],
-        )
-        base.center()
-        first = _get_or_create_rotated_variant(base, np.random.default_rng(0))
-        original_pos = first.get_positions().copy()
-        first.positions += 100.0
-        first.symbols[0] = "Au"
-
-        second = _get_or_create_rotated_variant(base, np.random.default_rng(0))
-        assert np.allclose(second.get_positions(), original_pos)
-        assert second.get_chemical_symbols() == ["Pt", "Pt", "Pt"]
-
     def test_many_atoms_to_add(self, rng: Generator) -> None:
         """Test adding many atoms to base structure."""
         # Start with 13-atom icosahedron, add 20 atoms
@@ -387,8 +355,9 @@ class TestFindValidTemplateTypes:
             n_atoms: int,
             rng: np.random.Generator | None = None,
             connectivity_factor: float = CONNECTIVITY_FACTOR,
+            min_distance_factor: float = BLMIN_RATIO_DEFAULT,
         ) -> Atoms:
-            _ = (composition, rng, connectivity_factor)
+            _ = (composition, rng, connectivity_factor, min_distance_factor)
             nonlocal call_count
             with call_lock:
                 call_count += 1
@@ -412,17 +381,48 @@ class TestFindValidTemplateTypes:
 class TestGenerateAllExactTemplateMatches:
     """Tests for generating all exact template matches."""
 
-    def test_generate_all_exact_matches_magic_number(self, rng: Generator) -> None:
-        """Test generating all exact matches for a magic number."""
+    @pytest.mark.parametrize(
+        ("composition", "n_atoms", "min_matches"),
+        [
+            (["Pt"] * 13, 13, 2),
+            (["Pt", "Au"] * 7, 13, 1),
+            (["Pt", "Au"], 12, 1),
+            (["Pt", "Au"], 13, 1),
+            (["Pt"] * 147, 147, 1),
+        ],
+    )
+    def test_generate_exact_matches_valid_cases(
+        self,
+        composition: list[str],
+        n_atoms: int,
+        min_matches: int,
+        rng: Generator,
+    ) -> None:
         matches = generate_template_matches(
-            ["Pt"] * 13, 13, rng, include_exact=True, include_near=False
+            composition, n_atoms, rng, include_exact=True, include_near=False
         )
-        assert isinstance(matches, list)
-        assert len(matches) > 0
-        # Should have multiple template types for 13 atoms
-        assert len(matches) >= 2  # At least icosahedron and cuboctahedron
+        assert len(matches) >= min_matches
+        expected_symbols = (
+            composition
+            if len(composition) == n_atoms
+            else _cycle_composition_to_length(composition, n_atoms)
+        )
         for atoms in matches:
-            _assert_template_ok(atoms, 13)
+            _assert_template_ok(atoms, n_atoms, composition=expected_symbols)
+            assert type(atoms) is Atoms
+            if len(composition) <= 2:
+                assert atoms.get_chemical_symbols() == expected_symbols
+
+    @pytest.mark.parametrize(("composition", "n_atoms"), [([], 0), ([], 13)])
+    def test_generate_exact_matches_empty_inputs(
+        self, composition: list[str], n_atoms: int, rng: Generator
+    ) -> None:
+        assert (
+            generate_template_matches(
+                composition, n_atoms, rng, include_exact=True, include_near=False
+            )
+            == []
+        )
 
     def test_generate_all_exact_matches_non_magic(self, rng: Generator) -> None:
         """Non-magic sizes emit no exact polyhedral templates (only symmetry:* if any)."""
@@ -434,57 +434,7 @@ class TestGenerateAllExactTemplateMatches:
             for m in matches
         )
 
-    def test_generate_all_exact_matches_zero_atoms(self, rng: Generator) -> None:
-        """Test generating all exact matches for zero atoms."""
-        matches = generate_template_matches(
-            [], 0, rng, include_exact=True, include_near=False
-        )
-        assert isinstance(matches, list)
-        assert len(matches) == 0
-
-    def test_generate_all_exact_matches_multi_element(self, rng: Generator) -> None:
-        """Test generating all exact matches with multi-element composition."""
-        matches = generate_template_matches(
-            ["Pt", "Au"] * 7, 13, rng, include_exact=True, include_near=False
-        )
-        assert len(matches) > 0
-        for atoms in matches:
-            _assert_template_ok(atoms, 13, composition=["Pt", "Au"])
-            assert type(atoms) is Atoms
-
-    @pytest.mark.parametrize("n_atoms", [12, 13])
-    def test_generate_exact_matches_short_pattern_composition(
-        self, n_atoms: int, rng: Generator
-    ) -> None:
-        """Short pattern ['Pt', 'Au'] with magic n_atoms=12/13 cycles cleanly and never truncates."""
-        matches = generate_template_matches(
-            ["Pt", "Au"], n_atoms, rng, include_exact=True, include_near=False
-        )
-        assert len(matches) > 0
-        expected_symbols = (["Pt", "Au"] * n_atoms)[:n_atoms]
-        for atoms in matches:
-            _assert_template_ok(atoms, n_atoms, composition=["Pt", "Au"])
-            assert atoms.get_chemical_symbols() == expected_symbols
-            assert type(atoms) is Atoms
-
-    def test_generate_all_exact_matches_empty_composition(self, rng: Generator) -> None:
-        """Test that empty composition returns empty list (no valid templates)."""
-        matches = generate_template_matches(
-            [], 13, rng, include_exact=True, include_near=False
-        )
-        assert matches == []
-
-    def test_generate_all_exact_matches_large_size(self, rng: Generator) -> None:
-        """Test generating all exact matches for large size."""
-        matches = generate_template_matches(
-            ["Pt"] * 147, 147, rng, include_exact=True, include_near=False
-        )
-        assert len(matches) > 0
-        for atoms in matches:
-            _assert_template_ok(atoms, 147)
-
     def test_generate_all_exact_matches_reproducible(self) -> None:
-        """Test that generating all exact matches is reproducible."""
         rng1, rng2 = create_paired_rngs(42)
         matches1 = generate_template_matches(
             ["Pt"] * 13, 13, rng1, include_exact=True, include_near=False
@@ -492,8 +442,7 @@ class TestGenerateAllExactTemplateMatches:
         matches2 = generate_template_matches(
             ["Pt"] * 13, 13, rng2, include_exact=True, include_near=False
         )
-        assert len(matches1) == len(matches2)
-        assert len(matches1) > 0
+        assert len(matches1) == len(matches2) > 0
         for m1, m2 in zip(matches1, matches2, strict=True):
             assert positions_equal(m1, m2)
 
@@ -501,21 +450,45 @@ class TestGenerateAllExactTemplateMatches:
 class TestGenerateNearMatchTemplates:
     """Tests for generating near-match templates."""
 
-    def test_generate_near_matches_within_tolerance(self, rng: Generator) -> None:
-        """Test generating near matches within tolerance (14 is near magic 13, 18 near 19)."""
-        for n_atoms in (14, 18):
-            matches = generate_template_matches(
-                ["Pt"] * n_atoms,
-                n_atoms,
-                rng=rng,
-                connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-                include_exact=False,
-                include_near=True,
-            )
-            assert is_near_magic_number(n_atoms)
-            assert len(matches) > 0
-            for atoms in matches:
-                _assert_template_ok(atoms, n_atoms, composition=["Pt"])
+    @pytest.mark.parametrize(
+        ("composition", "n_atoms", "cell_side"),
+        [
+            (["Pt"] * 14, 14, None),
+            (["Pt"] * 18, 18, None),
+            (["Pt", "Au"] * 7, 14, None),
+            (["Pt", "Au"], 14, None),
+            (["Pt"] * 14, 14, 30.0),
+        ],
+    )
+    def test_generate_near_matches_valid_cases(
+        self,
+        composition: list[str],
+        n_atoms: int,
+        cell_side: float | None,
+        rng: Generator,
+    ) -> None:
+        assert is_near_magic_number(n_atoms)
+        matches = generate_template_matches(
+            composition,
+            n_atoms,
+            rng=rng,
+            cell_side=cell_side,
+            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
+            include_exact=False,
+            include_near=True,
+        )
+        assert len(matches) > 0
+        expected_symbols = (
+            composition
+            if len(composition) == n_atoms
+            else _cycle_composition_to_length(composition, n_atoms)
+        )
+        for atoms in matches:
+            _assert_template_ok(atoms, n_atoms, composition=expected_symbols)
+            assert type(atoms) is Atoms
+            assert atoms.get_chemical_symbols() == expected_symbols
+            if cell_side is not None:
+                assert np.allclose(atoms.cell.lengths(), [cell_side] * 3)
 
     @pytest.mark.parametrize(
         ("n_atoms", "expect_near"),
@@ -526,48 +499,17 @@ class TestGenerateNearMatchTemplates:
     ) -> None:
         """Non-near sizes (16, 100) and exact magic sizes (12, 13) emit no near matches."""
         assert is_near_magic_number(n_atoms) is expect_near
-        matches = generate_template_matches(
-            ["Pt"] * n_atoms,
-            n_atoms,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-            include_exact=False,
-            include_near=True,
+        assert (
+            generate_template_matches(
+                ["Pt"] * n_atoms,
+                n_atoms,
+                rng=rng,
+                connectivity_factor=TEMPLATE_GENERATION_FACTOR,
+                include_exact=False,
+                include_near=True,
+            )
+            == []
         )
-        assert matches == []
-
-    def test_generate_near_matches_multi_element(self, rng: Generator) -> None:
-        """Test generating near matches with multi-element composition."""
-        matches = generate_template_matches(
-            ["Pt", "Au"] * 7,
-            14,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-            include_exact=False,
-            include_near=True,
-        )
-        assert len(matches) > 0
-        for atoms in matches:
-            _assert_template_ok(atoms, 14, composition=["Pt", "Au"])
-            assert atoms.get_chemical_symbols() == ["Pt", "Au"] * 7
-
-    def test_generate_near_matches_short_pattern_composition(
-        self, rng: Generator
-    ) -> None:
-        """Short pattern ['Pt', 'Au'] with near-magic n_atoms=14 cycles cleanly."""
-        matches = generate_template_matches(
-            ["Pt", "Au"],
-            14,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-            include_exact=False,
-            include_near=True,
-        )
-        assert len(matches) > 0
-        for atoms in matches:
-            _assert_template_ok(atoms, 14, composition=["Pt", "Au"])
-            assert atoms.get_chemical_symbols() == ["Pt", "Au"] * 7
-            assert type(atoms) is Atoms
 
     def test_generate_near_matches_connectivity_failure(self, rng: Generator) -> None:
         """Tight feasible factor yields connected matches; impossible factor returns []."""
@@ -580,7 +522,7 @@ class TestGenerateNearMatchTemplates:
             include_exact=False,
             include_near=True,
         )
-        assert matches, "Expected connected near-match templates at cf=1.0"
+        assert matches
         for atoms in matches:
             _assert_template_ok(atoms, 14, composition=["Pt"])
             assert is_cluster_connected(atoms, connectivity_factor=strict_feasible)
@@ -597,140 +539,84 @@ class TestGenerateNearMatchTemplates:
             == []
         )
 
-    def test_generate_near_matches_cell_side(self, rng: Generator) -> None:
-        """Test generating near matches with custom cell side."""
-        matches = generate_template_matches(
-            ["Pt"] * 14,
-            14,
-            rng=rng,
-            cell_side=30.0,
-            include_exact=False,
-            include_near=True,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-        )
-        assert len(matches) > 0
-        for atoms in matches:
-            _assert_template_ok(atoms, 14, composition=["Pt"])
-            assert np.allclose(atoms.cell.lengths(), [30.0, 30.0, 30.0])
-
 
 class TestGenerateTemplateWithAtomAdjustment:
     """Tests for template generation with atom adjustment."""
 
-    def test_adjustment_exact_match(self, rng: Generator) -> None:
-        """Test adjustment when base and target are the same."""
+    @pytest.mark.parametrize(
+        ("base_n", "target_n", "composition"),
+        [
+            (13, 13, ["Pt"] * 13),
+            (13, 15, ["Pt"] * 15),
+            (55, 50, ["Pt"] * 50),
+            (13, 30, ["Pt"] * 30),
+            (13, 15, ["Pt", "Au"] * 8),
+        ],
+    )
+    def test_adjustment_valid_cases(
+        self, base_n: int, target_n: int, composition: list[str], rng: Generator
+    ) -> None:
         result = _generate_template_with_atom_adjustment(
             base_template_type="icosahedron",
-            base_n_atoms=13,
-            target_n_atoms=13,
-            composition=["Pt"] * 13,
+            base_n_atoms=base_n,
+            target_n_atoms=target_n,
+            composition=composition,
             rng=rng,
+            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
         )
-        _assert_template_ok(result, 13, composition=["Pt"] * 13)
+        expected = composition[:target_n]
+        _assert_template_ok(result, target_n, composition=expected)
         assert result is not None
-        assert result.info.get("template_type") == "icosahedron"
-
-    def test_adjustment_add_atoms(self, rng: Generator) -> None:
-        """Test adjustment when adding atoms (len(atoms_to_add) == n_diff case)."""
-        result = _generate_template_with_atom_adjustment(
-            base_template_type="icosahedron",
-            base_n_atoms=13,
-            target_n_atoms=15,
-            composition=["Pt"] * 15,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-        )
-        _assert_template_ok(result, 15, composition=["Pt"] * 15)
-
-    def test_adjustment_remove_atoms(self, rng: Generator) -> None:
-        """Test adjustment when removing atoms."""
-        result = _generate_template_with_atom_adjustment(
-            base_template_type="icosahedron",
-            base_n_atoms=55,
-            target_n_atoms=50,
-            composition=["Pt"] * 50,
-            rng=rng,
-        )
-        _assert_template_ok(result, 50, composition=["Pt"] * 50)
-
-    def test_adjustment_invalid_template_type(self, rng: Generator) -> None:
-        """Test adjustment with invalid template type."""
-        result = _generate_template_with_atom_adjustment(
-            base_template_type="invalid_type",
-            base_n_atoms=13,
-            target_n_atoms=13,
-            composition=["Pt"] * 13,
-            rng=rng,
-        )
-        assert result is None
-
-    def test_adjustment_base_generation_fails(self, rng: Generator) -> None:
-        """Test adjustment when base template generation fails."""
-        result = _generate_template_with_atom_adjustment(
-            base_template_type="tetrahedron",
-            base_n_atoms=1,  # Tetrahedron requires 4 atoms -> base generator returns None
-            target_n_atoms=1,
-            composition=["Pt"],
-            rng=rng,
-        )
-        assert result is None
-
-    def test_adjustment_many_atoms_to_add(self, rng: Generator) -> None:
-        """Test adjustment when adding many atoms."""
-        result = _generate_template_with_atom_adjustment(
-            base_template_type="icosahedron",
-            base_n_atoms=13,
-            target_n_atoms=30,
-            composition=["Pt"] * 30,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-        )
-        _assert_template_ok(result, 30, composition=["Pt"] * 30)
-
-    def test_adjustment_multi_element(self, rng: Generator) -> None:
-        """Grow icosahedron 13->15 with Pt/Au via grow_template_via_facets."""
-        target_composition = ["Pt", "Au"] * 8  # 16 elements, will be truncated to 15
-        result = _generate_template_with_atom_adjustment(
-            base_template_type="icosahedron",
-            base_n_atoms=13,
-            target_n_atoms=15,
-            composition=target_composition,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-        )
-        expected = target_composition[:15]
-        _assert_template_ok(result, 15, composition=expected)
-        assert result is not None
-        assert get_composition_counts(
-            result.get_chemical_symbols()
-        ) == get_composition_counts(expected)
         assert is_cluster_connected(
             result, connectivity_factor=TEMPLATE_GENERATION_FACTOR
         )
+        if base_n == target_n:
+            assert result.info.get("template_type") == "icosahedron"
 
-    def test_adjustment_zero_atoms(self, rng: Generator) -> None:
-        """Test adjustment with zero atoms returns None."""
-        result = _generate_template_with_atom_adjustment(
-            base_template_type="icosahedron",
-            base_n_atoms=13,
-            target_n_atoms=0,
-            composition=[],
-            rng=rng,
+    @pytest.mark.parametrize(
+        ("template_type", "base_n", "target_n", "composition"),
+        [
+            ("invalid_type", 13, 13, ["Pt"] * 13),
+            ("tetrahedron", 1, 1, ["Pt"]),
+            ("icosahedron", 13, 0, []),
+        ],
+    )
+    def test_adjustment_returns_none_for_invalid_cases(
+        self,
+        template_type: str,
+        base_n: int,
+        target_n: int,
+        composition: list[str],
+        rng: Generator,
+    ) -> None:
+        assert (
+            _generate_template_with_atom_adjustment(
+                base_template_type=template_type,
+                base_n_atoms=base_n,
+                target_n_atoms=target_n,
+                composition=composition,
+                rng=rng,
+            )
+            is None
         )
-        assert result is None
 
 
-TRIANGLE_POSITIONS = [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]]
 STRICT_FACTOR = 0.3
 LENIENT_FACTOR = CONNECTIVITY_FACTOR
 MULTI_ELEMENT_COMPOSITION_8 = ["Pt"] * 4 + ["Au"] * 4
 
 
-def _cache_key(n_atoms: int, factor: Any, comp_sig: Any = None) -> tuple[Any, ...]:
+def _cache_key(
+    n_atoms: int,
+    factor: Any,
+    comp_sig: Any = None,
+    mdf: float = BLMIN_RATIO_DEFAULT,
+) -> tuple[Any, ...]:
     cf_key = connectivity_factor_cache_key(normalize_connectivity_factor(factor))
+    mdf_r = round(float(mdf), 6)
     if comp_sig is not None:
-        return (n_atoms, cf_key, comp_sig)
-    return (n_atoms, cf_key)
+        return (n_atoms, cf_key, comp_sig, mdf_r)
+    return (n_atoms, cf_key, mdf_r)
 
 
 def _valid_type_cache_keys() -> set[Any]:
@@ -795,7 +681,8 @@ class TestConnectivityFactorCacheKey:
         factor = {"Au": 1.5, "Pt": 0.3}
         au_types = set(_find_valid_template_types(8, factor, composition=["Au"] * 8))
         pt_types = set(_find_valid_template_types(8, factor, composition=["Pt"] * 8))
-        assert len(au_types) > len(pt_types)
+        assert pt_types == set()
+        assert "cube" in au_types
 
 
 @pytest.mark.usefixtures("isolated_template_cache")
@@ -872,7 +759,9 @@ class TestGenerateTemplateMatchesForwardsFactor:
             n_atoms: int,
             connectivity_factor: Any = CONNECTIVITY_FACTOR,
             composition: Any = None,
+            min_distance_factor: float = BLMIN_RATIO_DEFAULT,
         ) -> list[str]:
+            _ = min_distance_factor
             seen.append((n_atoms, connectivity_factor, composition))
             return []
 
@@ -1380,20 +1269,6 @@ class TestTemplateRobustnessRegressions:
         )
         assert get_composition_counts(base_a) == get_composition_counts(base_b)
 
-    def test_rotated_variants_deep_copy_nested_info(self) -> None:
-        """Mutating nested info['key_value_pairs'] on a rotated template never pollutes cache."""
-        base = Atoms(
-            "Pt3",
-            positions=TRIANGLE_POSITIONS,
-            cell=[21.25, 21.25, 21.25],
-        )
-        base.center()
-        base.info["key_value_pairs"] = {"tag_a": 1}
-        v1 = _get_or_create_rotated_variant(base, np.random.default_rng(0))
-        v1.info["key_value_pairs"]["tag_a"] = 999
-        v2 = _get_or_create_rotated_variant(base, np.random.default_rng(0))
-        assert v2.info["key_value_pairs"]["tag_a"] == 1
-
     def test_static_polyhedral_param_tables_match_ase_exactly(self) -> None:
         """Static Decahedron/Octahedron/Icosahedron lookup tables match live ASE counts."""
         from ase.cluster import Decahedron, Icosahedron, Octahedron
@@ -1546,3 +1421,65 @@ class TestTemplateRobustnessRegressions:
         assert grown_rs is not None
         assert_cluster_valid(grown_rs, target_comp)
         assert set(seen_symbols) >= {"Pt", "H"}
+
+    @pytest.mark.parametrize("n_atoms", [4, 13])
+    def test_generate_template_matches_applies_cell_side_to_exact_polyhedra(
+        self, n_atoms: int, rng: Generator
+    ) -> None:
+        """generate_template_matches applies cell_side to exact polyhedral templates."""
+        matches = generate_template_matches(
+            ["Pt"] * n_atoms,
+            n_atoms,
+            rng=rng,
+            cell_side=25.0,
+            include_exact=True,
+            include_near=False,
+        )
+        poly_matches = [
+            m
+            for m in matches
+            if not str(m.info.get("template_type", "")).startswith("symmetry:")
+        ]
+        assert poly_matches
+        for atoms in poly_matches:
+            assert np.allclose(atoms.cell.lengths(), [25.0, 25.0, 25.0])
+
+    @pytest.mark.parametrize(
+        ("n_atoms", "expected_type"),
+        [
+            (4, "tetrahedron"),
+            (6, "octahedron"),
+            (8, "cube"),
+            (12, "cuboctahedron"),
+            (24, "truncated_octahedron"),
+        ],
+    )
+    def test_generate_template_structure_auto_prefers_exact_polyhedra(
+        self, n_atoms: int, expected_type: str, rng: Generator
+    ) -> None:
+        """template_type='auto' tries exact-size polyhedra before shrunk/grown icosahedra."""
+        atoms = generate_template_structure(
+            ["Pt"] * n_atoms, n_atoms, template_type="auto", rng=rng
+        )
+        _assert_template_ok(atoms, n_atoms, composition=["Pt"])
+        assert atoms is not None
+        assert atoms.info.get("template_type") == expected_type
+
+    def test_identify_safe_removal_candidates_max_safe_early_exit(
+        self, rng: Generator
+    ) -> None:
+        """_identify_safe_removal_candidates stops early once max_safe hits."""
+        from scgo.initialization.geometry_helpers import (
+            _identify_safe_removal_candidates,
+        )
+
+        ico = generate_template_structure(["Pt"] * 13, 13, "icosahedron", rng=rng)
+        assert ico is not None
+        safe_all = _identify_safe_removal_candidates(
+            ico, list(range(13)), CONNECTIVITY_FACTOR, max_to_check=13
+        )
+        safe_capped = _identify_safe_removal_candidates(
+            ico, list(range(13)), CONNECTIVITY_FACTOR, max_to_check=13, max_safe=2
+        )
+        assert len(safe_all) > 2
+        assert safe_capped == safe_all[:2]

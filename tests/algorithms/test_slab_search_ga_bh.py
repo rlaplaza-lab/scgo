@@ -248,9 +248,8 @@ def test_prefilter_frozen_prefix_enables_bare_surface_clash() -> None:
     n_slab_full = 3
     blmin = {(78, 78): 2.0}  # operator table; the prefilter uses 0.4 × (r_Pt + r_Pt)
 
-    # Full slab length disables the gate (n_mobile == 0).
-    assert fails_fast_geometric_prefilter(slab, blmin, n_slab=n_slab_full) is False
-    # Frozen prefix enables mobile-region clash detection.
+    # Both full slab length (bare-surface fallback) and frozen prefix catch the clash.
+    assert fails_fast_geometric_prefilter(slab, blmin, n_slab=n_slab_full) is True
     assert fails_fast_geometric_prefilter(slab, blmin, n_slab=n_fixed) is True
 
     # Same blmin object reuses the per-generation threshold cache.

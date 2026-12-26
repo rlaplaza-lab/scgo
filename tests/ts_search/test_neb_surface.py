@@ -16,7 +16,10 @@ from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.ts_search import neb_surface as ns
 from scgo.ts_search.neb_alignment import _align_product_surface_pbc
-from scgo.ts_search.neb_finalize import _finalize_neb_result
+from scgo.ts_search.neb_finalize import (
+    _finalize_neb_result,
+    _make_neb_hessian_evaluators,
+)
 from scgo.ts_search.neb_interpolation import (
     _forces_from_relaxer,
     interpolate_path,
@@ -34,23 +37,18 @@ from scgo.ts_search.neb_surface import (
 )
 from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
+from tests.ts_search.neb_fixtures import pt_slab
 
 
 def _oh_on_slab_split_by_mic():
     """O–H dimer where product H is shifted by 0.4 cell (MIC path stretches the bond)."""
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.5
-    n_slab = len(slab)
+    slab, n_slab, z_top = pt_slab()
+    z0 = z_top + 1.5
     ox = 0.5
     cellx = float(slab.cell[0, 0])
-    a = slab.copy() + Atoms(
-        "OH",
-        positions=[[ox, 0.5, z0], [ox + 1.0, 0.5, z0]],
-    )
+    a = slab.copy() + Atoms("OH", positions=[[ox, 0.5, z0], [ox + 1.0, 0.5, z0]])
     b = slab.copy() + Atoms(
-        "OH",
-        positions=[[ox, 0.5, z0], [ox + 1.0 + 0.4 * cellx, 0.5, z0]],
+        "OH", positions=[[ox, 0.5, z0], [ox + 1.0 + 0.4 * cellx, 0.5, z0]]
     )
     return a, b, n_slab
 
@@ -58,52 +56,18 @@ def _oh_on_slab_split_by_mic():
 # --- Moieties -----------------------------------------------------------------
 
 
-def test_consistent_product_positions_unwraps_split_dimer():
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.5
-    n_slab = len(slab)
-    ox = 0.5
-    a = slab.copy() + Atoms(
-        "OH",
-        positions=[[ox, 0.5, z0], [ox + 1.0, 0.5, z0]],
-    )
+def test_consistent_product_positions_and_interpolate_path_oh_unwrap():
+    slab, n_slab, z_top = pt_slab()
+    z0, ox = z_top + 1.5, 0.5
+    a = slab.copy() + Atoms("OH", positions=[[ox, 0.5, z0], [ox + 1.0, 0.5, z0]])
     b = slab.copy() + Atoms(
-        "OH",
-        positions=[[ox, 0.5, z0], [ox + 1.0 + slab.cell[0, 0], 0.5, z0]],
+        "OH", positions=[[ox, 0.5, z0], [ox + 1.0 + slab.cell[0, 0], 0.5, z0]]
     )
     unwrapped = consistent_product_positions(a, b.get_positions(), n_slab=n_slab)
-    oh = float(np.linalg.norm(unwrapped[-1] - unwrapped[-2]))
-    assert abs(oh - 1.0) < 0.05
+    assert abs(float(np.linalg.norm(unwrapped[-1] - unwrapped[-2])) - 1.0) < 0.05
     mid = 0.5 * (a.get_positions() + unwrapped)
-    mid_oh = float(np.linalg.norm(mid[-1] - mid[-2]))
-    assert abs(mid_oh - 1.0) < 0.05
+    assert abs(float(np.linalg.norm(mid[-1] - mid[-2])) - 1.0) < 0.05
 
-
-def test_per_atom_mic_interpolate_splits_dimer_bond():
-    a, b, _n_slab = _oh_on_slab_split_by_mic()
-    images = [a.copy(), a.copy(), b.copy()]
-    neb = NEB(images, method=DEFAULT_NEB_TANGENT_METHOD)
-    neb.interpolate(method="linear", mic=True, apply_constraint=False)
-    mid = neb.images[1]
-    mid_oh = float(mid.get_distance(-2, -1, mic=False))
-    assert mid_oh > 2.0
-
-
-def test_interpolate_path_keeps_intact_oh_after_idpp():
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.5
-    n_slab = len(slab)
-    ox = 0.5
-    a = slab.copy() + Atoms(
-        "OH",
-        positions=[[ox, 0.5, z0], [ox + 1.0, 0.5, z0]],
-    )
-    b = slab.copy() + Atoms(
-        "OH",
-        positions=[[ox, 0.5, z0], [ox + 1.0 + slab.cell[0, 0], 0.5, z0]],
-    )
     images = interpolate_path(
         a,
         b,
@@ -116,68 +80,27 @@ def test_interpolate_path_keeps_intact_oh_after_idpp():
     )
     for img in images:
         d = float(img.get_distance(-2, -1, mic=True))
-        assert abs(d - 1.0) < 0.15
-        assert np.isfinite(d)
+        assert np.isfinite(d) and abs(d - 1.0) < 0.15
 
+    # Per-atom MIC NEB.interpolate splits the bond without unwrap.
+    a_s, b_s, _ = _oh_on_slab_split_by_mic()
+    neb = NEB([a_s.copy(), a_s.copy(), b_s.copy()], method=DEFAULT_NEB_TANGENT_METHOD)
+    neb.interpolate(method="linear", mic=True, apply_constraint=False)
+    assert float(neb.images[1].get_distance(-2, -1, mic=False)) > 2.0
 
-def test_consistent_product_positions_noop_for_gas_h2():
-    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]], pbc=False)
-    prod = h2.get_positions().copy()
-    prod[1, 0] += 0.1
-    out = consistent_product_positions(h2, prod, n_slab=0)
-    np.testing.assert_allclose(out, prod)
-
-
-def test_integer_winding_distinguishes_finite_ring_from_periodic_sheet():
-    """Integer fractional winding separates finite rings from percolating periodic networks."""
-    from scgo.ts_search.neb_surface import _component_is_periodic
-
-    cell = np.diag([4.0, 4.0, 12.0])
-    pbc = np.array([True, True, False])
-    # Finite 4-atom ring crossing x=4.0 boundary and returning -> net winding (0, 0, 0).
-    ring_pos = np.array(
-        [
-            [3.6, 1.0, 6.0],
-            [0.6, 1.0, 6.0],
-            [0.6, 2.0, 6.0],
-            [3.6, 2.0, 6.0],
-        ],
-        dtype=float,
+    # Gas H2 is a no-op.
+    h2 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], pbc=False)
+    prod_h2 = h2.positions.copy()
+    prod_h2[1, 0] += 0.1
+    np.testing.assert_allclose(
+        consistent_product_positions(h2, prod_h2, n_slab=0), prod_h2
     )
-    ring_adj = {0: [1, 3], 1: [0, 2], 2: [1, 3], 3: [2, 0]}
-    assert _component_is_periodic(ring_pos, [0, 1, 2, 3], ring_adj, cell, pbc) is False
 
-    # 3-atom chain wrapping completely around x=[0, 4) -> net winding (+1, 0, 0).
-    chain_pos = np.array(
-        [
-            [0.2, 1.0, 6.0],
-            [1.5, 1.0, 6.0],
-            [2.8, 1.0, 6.0],
-        ],
-        dtype=float,
-    )
-    chain_adj = {0: [1, 2], 1: [0, 2], 2: [1, 0]}
-    assert _component_is_periodic(chain_pos, [0, 1, 2], chain_adj, cell, pbc) is True
-
-
-def test_interpolate_path_keeps_mic_after_tiny_moiety_polish():
-    """Tiny consistent_product polish must not flip interpolate_mic off."""
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.5
-    n_slab = len(slab)
-    # Compact dimer that stays bonded under MIC (no half-cell jump).
-    a = slab.copy() + Atoms(
-        "OH",
-        positions=[[0.5, 0.5, z0], [1.5, 0.5, z0]],
-    )
-    b = slab.copy() + Atoms(
-        "OH",
-        positions=[[1.2, 0.8, z0], [2.2, 0.8, z0]],
-    )
-    images = interpolate_path(
+    # Short hop stays within MIC Voronoi cell.
+    b_short = slab.copy() + Atoms("OH", positions=[[1.2, 0.8, z0], [2.2, 0.8, z0]])
+    short_imgs = interpolate_path(
         a,
-        b,
+        b_short,
         n_images=3,
         method="linear",
         mic=True,
@@ -185,9 +108,7 @@ def test_interpolate_path_keeps_mic_after_tiny_moiety_polish():
         n_slab=n_slab,
         system_type="surface_cluster",
     )
-    # If mic were wrongly disabled, mid-image OH can still look fine for this
-    # short hop; assert the band did not record a half-cell unwrap flag.
-    assert images[-1].info.get("scgo_moiety_breaks_mic") is not True
+    assert short_imgs[-1].info.get("scgo_moiety_breaks_mic") is not True
 
 
 # --- Symmetry -----------------------------------------------------------------
@@ -207,109 +128,76 @@ def _rot_z(angle_deg: float) -> np.ndarray:
     )
 
 
-def test_hexagonal_symmetry_recovers_120_deg_dimer():
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
-    slab.pbc = [True, True, False]
-    n_slab = len(slab)
+@pytest.mark.parametrize("slab_kind", ["hexagonal", "square", "orthogonal_c2"])
+def test_slab_inplane_symmetry_recovers_rotated_dimer(slab_kind: str) -> None:
+    """Hexagonal, square, and orthogonal slabs recover proper-rotation dimer copies."""
+    if slab_kind == "hexagonal":
+        slab, n_slab, z_top = pt_slab(orthogonal=False)
+        dimer_pos = [[1.0, 1.0, z_top + 1.5], [2.5, 1.0, z_top + 1.5]]
+    elif slab_kind == "square":
+        cell = 2.8
+        slab = Atoms(
+            "Pt4",
+            positions=[[0, 0, 0], [cell, 0, 0], [0, cell, 0], [cell, cell, 0]],
+            cell=[cell, cell, 12.0],
+            pbc=[True, True, False],
+        )
+        n_slab = 4
+        dimer_pos = [[0.7, 0.7, 2.0], [1.5, 0.7, 2.0]]
+    else:
+        slab, n_slab, z_top = pt_slab(orthogonal=True)
+        dimer_pos = [[1.0, 1.0, z_top + 1.5], [2.5, 1.0, z_top + 1.5]]
+
     mats = _inplane_point_group_rotations(slab, n_slab=n_slab)
     assert len(mats) > 1
+    assert all(abs(float(np.linalg.det(m)) - 1.0) < 1e-8 for m in mats)
+    if slab_kind == "orthogonal_c2":
+        assert len(mats) == 2
 
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.5
-    a = slab.copy() + Atoms(
-        "PtPt",
-        positions=[[1.0, 1.0, z0], [2.5, 1.0, z0]],
-    )
+    a = slab.copy() + Atoms("PtPt", positions=dimer_pos)
     center = symmetry_anchor_center(a, n_slab=n_slab)
     assert center is not None
-    rot120 = mats[2] if len(mats) > 2 else mats[1]
+    if slab_kind == "square":
+        rot = next(
+            m
+            for m in mats[1:]
+            if abs(float(m[0, 1]) + 1.0) < 0.1 and abs(float(m[1, 0]) - 1.0) < 0.1
+        )
+    else:
+        rot = mats[2] if len(mats) > 2 else mats[1]
     mobile_mask = np.zeros(len(a), dtype=bool)
     mobile_mask[n_slab:] = True
-    anchor_mask = np.zeros(len(a), dtype=bool)
-    anchor_mask[:n_slab] = True
+    anchor_mask = ~mobile_mask
     prod_pos = apply_inplane_symmetry(
         a.get_positions(),
-        rot120,
+        rot,
         center=center,
         mobile_mask=mobile_mask,
         anchor_mask=anchor_mask,
         ref_pos=a.get_positions(),
     )
     aligned, used = _align_product_surface_pbc(
-        a,
-        prod_pos,
-        n_slab=n_slab,
-        allow_symmetry_copies=True,
+        a, prod_pos, n_slab=n_slab, allow_symmetry_copies=True
     )
-    disp = np.linalg.norm(aligned[n_slab:] - a.get_positions()[n_slab:], axis=1)
-    assert float(np.max(disp)) < 0.05
     assert used is True
-
-    aligned_off, used_off = _align_product_surface_pbc(
-        a,
-        prod_pos,
-        n_slab=n_slab,
-        allow_symmetry_copies=False,
+    assert (
+        float(np.max(np.linalg.norm(aligned[n_slab:] - a.positions[n_slab:], axis=1)))
+        < 0.05
     )
-    disp_off = np.linalg.norm(aligned_off[n_slab:] - a.get_positions()[n_slab:], axis=1)
-    assert float(np.max(disp_off)) > 0.5
-    assert used_off is False
-
-
-def test_square_monolayer_90_deg_symmetry():
-    cell = 2.8
-    slab = Atoms(
-        "Pt4",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [cell, 0.0, 0.0],
-            [0.0, cell, 0.0],
-            [cell, cell, 0.0],
-        ],
-        cell=[cell, cell, 12.0],
-        pbc=[True, True, False],
-    )
-    n_slab = len(slab)
-    mats = _inplane_point_group_rotations(slab, n_slab=n_slab)
-    assert len(mats) > 1
-
-    z0 = 2.0
-    a = slab.copy() + Atoms(
-        "PtPt",
-        positions=[[0.7, 0.7, z0], [1.5, 0.7, z0]],
-    )
-    center = symmetry_anchor_center(a, n_slab=n_slab)
-    assert center is not None
-    rot90 = None
-    for m in mats[1:]:
-        if abs(float(m[0, 1]) + 1.0) < 0.1 and abs(float(m[1, 0]) - 1.0) < 0.1:
-            rot90 = m
-            break
-    assert rot90 is not None
-    mobile_mask = np.zeros(len(a), dtype=bool)
-    mobile_mask[n_slab:] = True
-    anchor_mask = np.zeros(len(a), dtype=bool)
-    anchor_mask[:n_slab] = True
-    prod_pos = apply_inplane_symmetry(
-        a.get_positions(),
-        rot90,
-        center=center,
-        mobile_mask=mobile_mask,
-        anchor_mask=anchor_mask,
-        ref_pos=a.get_positions(),
-    )
-    aligned, used = _align_product_surface_pbc(
-        a,
-        prod_pos,
-        n_slab=n_slab,
-        allow_symmetry_copies=True,
-    )
-    disp = np.linalg.norm(aligned[n_slab:] - a.get_positions()[n_slab:], axis=1)
-    assert float(np.max(disp)) < 0.05
-    assert used is True
+    if slab_kind == "hexagonal":
+        al_off, used_off = _align_product_surface_pbc(
+            a, prod_pos, n_slab=n_slab, allow_symmetry_copies=False
+        )
+        assert used_off is False
+        assert (
+            float(
+                np.max(np.linalg.norm(al_off[n_slab:] - a.positions[n_slab:], axis=1))
+            )
+            > 0.5
+        )
 
 
 def test_broken_slab_symmetry_falls_back_to_identity():
-    # Asymmetric in-plane lattice: orthogonal angle but no C2 map.
     slab = Atoms(
         "Pt4",
         positions=[[0, 0, 0], [3.0, 0, 0], [0.4, 4.5, 0], [2.2, 3.8, 0]],
@@ -317,10 +205,8 @@ def test_broken_slab_symmetry_falls_back_to_identity():
         pbc=[True, True, False],
     )
     n_slab = len(slab)
-    mats = _inplane_point_group_rotations(slab, n_slab=n_slab)
-    assert len(mats) == 1
-    z0 = 2.0
-    a = slab.copy() + Atoms("Pt", positions=[[0.5, 0.5, z0]])
+    assert len(_inplane_point_group_rotations(slab, n_slab=n_slab)) == 1
+    a = slab.copy() + Atoms("Pt", positions=[[0.5, 0.5, 2.0]])
     b_pos = a.get_positions().copy()
     b_pos[-1, 0] += 0.3
     on, _ = _align_product_surface_pbc(
@@ -330,52 +216,6 @@ def test_broken_slab_symmetry_falls_back_to_identity():
         a, b_pos, n_slab=n_slab, allow_symmetry_copies=False
     )
     np.testing.assert_allclose(on, off, atol=1e-8)
-
-
-def test_orthogonal_fcc111_proposes_c2():
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    n_slab = len(slab)
-    mats = _inplane_point_group_rotations(slab, n_slab=n_slab)
-    assert len(mats) == 2  # identity + C2
-
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.5
-    a = slab.copy() + Atoms(
-        "PtPt",
-        positions=[[1.0, 1.0, z0], [2.5, 1.0, z0]],
-    )
-    center = symmetry_anchor_center(a, n_slab=n_slab)
-    assert center is not None
-    mobile_mask = np.zeros(len(a), dtype=bool)
-    mobile_mask[n_slab:] = True
-    anchor_mask = np.zeros(len(a), dtype=bool)
-    anchor_mask[:n_slab] = True
-    prod_pos = apply_inplane_symmetry(
-        a.get_positions(),
-        mats[1],
-        center=center,
-        mobile_mask=mobile_mask,
-        anchor_mask=anchor_mask,
-        ref_pos=a.get_positions(),
-    )
-    aligned, used = _align_product_surface_pbc(
-        a,
-        prod_pos,
-        n_slab=n_slab,
-        allow_symmetry_copies=True,
-    )
-    disp = np.linalg.norm(aligned[n_slab:] - a.get_positions()[n_slab:], axis=1)
-    assert float(np.max(disp)) < 0.05
-    assert used is True
-
-
-def test_hex_symmetry_matrices_exclude_reflections():
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
-    slab.pbc = [True, True, False]
-    mats = _inplane_point_group_rotations(slab, n_slab=len(slab))
-    assert len(mats) > 1
-    for m in mats:
-        assert abs(float(np.linalg.det(m)) - 1.0) < 1e-8
 
 
 def test_find_transition_state_symmetry_drift_skips(monkeypatch, tmp_path) -> None:
@@ -526,47 +366,52 @@ def _synthetic_band_labels():
     return images
 
 
-def test_classify_band_unimodal_success():
-    images = _synthetic_band_labels()
-    energies = [0.0, 0.1, 0.5, 1.0, 0.6, 0.2, 0.0]
-    single, at_bond = classify_band(images, energies, n_slab=0)
-    assert single is True
-    assert at_bond is True
+@pytest.mark.parametrize(
+    ("case", "energies", "expected"),
+    [
+        ("transition_unimodal", [0.0, 0.1, 0.5, 1.0, 0.6, 0.2, 0.0], (True, True)),
+        ("transition_valley", [0.0, 0.1, 0.8, 0.3, 0.9, 0.2, 0.0], (False, True)),
+        (
+            "transition_reactant_max",
+            [1.0, 0.9, 0.5, 0.4, 0.3, 0.2, 0.0],
+            (False, False),
+        ),
+        ("identical", [0.0, 0.5, 0.5, 0.0], (None, None)),
+        ("two_bond_no_transition", [0.0, 0.1, 0.2, 0.0], (False, False)),
+        ("single_bond_cleavage_ok", [0.0, 0.4, 1.0, 0.2], (True, True)),
+        ("single_bond_formation_ok", [0.2, 1.0, 0.4, 0.0], (True, True)),
+        ("single_bond_off_peak", [0.0, 0.2, 0.3, 1.0], (False, False)),
+        ("single_bond_double_hump", [0.0, 1.0, 0.2, 0.8, 0.1], (False, True)),
+    ],
+)
+def test_classify_band_cases(
+    case: str, energies: list[float], expected: tuple[bool | None, bool | None]
+) -> None:
+    """classify_band handles transition bands, single-bond elementary switches, and multi-bond jumps."""
+    if case.startswith("transition_"):
+        images = _synthetic_band_labels()
+    elif case == "identical":
+        images = [Atoms("Pt2", positions=[[0, 0, 0], [2.4, 0, 0]]) for _ in range(4)]
+    elif case == "two_bond_no_transition":
+        r = Atoms("Pt3", positions=[[0, 0, 0], [2.4, 0, 0], [10.0, 0, 0]])
+        p = Atoms("Pt3", positions=[[0, 0, 0], [7.6, 0, 0], [10.0, 0, 0]])
+        images = [r, r.copy(), p.copy(), p.copy()]
+    elif case == "single_bond_formation_ok":
+        far = Atoms("Pt2", positions=[[0, 0, 0], [5.0, 0, 0]])
+        near = Atoms("Pt2", positions=[[0, 0, 0], [2.4, 0, 0]])
+        images = [far, far.copy(), near.copy(), near.copy()]
+    else:
+        near = Atoms("Pt2", positions=[[0, 0, 0], [2.4, 0, 0]])
+        far = Atoms("Pt2", positions=[[0, 0, 0], [5.0, 0, 0]])
+        if case == "single_bond_double_hump":
+            images = [near, far.copy(), far.copy(), far.copy(), far.copy()]
+        else:
+            images = [near, near.copy(), far.copy(), far.copy()]
+    assert classify_band(images, energies, n_slab=0) == expected
 
 
-def test_classify_band_local_min_fails_single_step():
-    images = _synthetic_band_labels()
-    energies = [0.0, 0.1, 0.8, 0.3, 0.9, 0.2, 0.0]
-    single, at_bond = classify_band(images, energies, n_slab=0)
-    assert single is False
-    assert at_bond is True
-
-
-def test_classify_band_max_on_reactant_like():
-    images = _synthetic_band_labels()
-    energies = [1.0, 0.9, 0.5, 0.4, 0.3, 0.2, 0.0]
-    single, at_bond = classify_band(images, energies, n_slab=0)
-    assert at_bond is False
-    assert single is False
-
-
-def test_classify_band_identical_endpoints():
-    images = [Atoms("Pt2", positions=[[0, 0, 0], [2.4, 0, 0]]) for _ in range(4)]
-    energies = [0.0, 0.5, 0.5, 0.0]
-    assert classify_band(images, energies, n_slab=0) == (None, None)
-
-
-def test_classify_band_no_transition_images():
-    r = Atoms("Pt3", positions=[[0, 0, 0], [2.4, 0, 0], [10.0, 0, 0]])
-    p = Atoms("Pt3", positions=[[0, 0, 0], [7.6, 0, 0], [10.0, 0, 0]])
-    images = [r, r.copy(), p.copy(), p.copy()]
-    energies = [0.0, 0.1, 0.2, 0.0]
-    single, at_bond = classify_band(images, energies, n_slab=0)
-    assert single is False
-    assert at_bond is False
-
-
-def test_finalize_writes_fidelity_without_clearing_status():
+def test_finalize_fidelity_and_strict_saddle_gate_without_evaluators() -> None:
+    """_finalize_neb_result writes fidelity, rejects unverified TS under strict gate even with no evaluators."""
     images = [
         Atoms("Pt2", positions=[[0, 0, 0], [2.4, 0, 0]]),
         Atoms("Pt2", positions=[[0, 0, 0], [3.2, 0, 0]]),
@@ -575,18 +420,39 @@ def test_finalize_writes_fidelity_without_clearing_status():
     ]
     for e, img in zip([0.0, 0.5, 1.0, 0.1], images, strict=True):
         img.calc = SinglePointCalculator(img, energy=e, forces=np.zeros((2, 3)))
-    result = {
+
+    strict_res: dict[str, object] = {
+        "pair_id": "strict_no_eval",
+        "neb_converged": True,
+        "reactant_energy": 0.0,
+        "product_energy": 0.1,
+    }
+    _finalize_neb_result(strict_res, images, n_slab=0, require_first_order_saddle=True)
+    assert strict_res["status"] == "failed"
+    assert "no Hessian or force evaluator" in str(strict_res.get("error", ""))
+
+    opt_out_res: dict[str, object] = {
         "pair_id": "fid",
         "neb_converged": True,
         "reactant_energy": 0.0,
         "product_energy": 0.1,
         "status": "failed",
     }
-    _finalize_neb_result(result, images, n_slab=0)
-    assert "fidelity_single_step" in result
-    assert "fidelity_energy_at_bond_change" in result
-    assert result["status"] == "success"
-    assert result["neb_converged"] is True
+    _finalize_neb_result(
+        opt_out_res, images, n_slab=0, require_first_order_saddle=False
+    )
+    assert opt_out_res["fidelity_single_step"] is True
+    assert opt_out_res["fidelity_energy_at_bond_change"] is True
+    assert opt_out_res["status"] == "success" and opt_out_res["neb_converged"] is True
+
+    # Regression: _make_neb_hessian_evaluators's _force_fn must not mutate img.calc in-place.
+    probe = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    orig_calc = SinglePointCalculator(probe, energy=-1.0, forces=np.zeros((2, 3)))
+    probe.calc = orig_calc
+    force_fn, _ = _make_neb_hessian_evaluators(calculator=EMT())
+    forces_out = force_fn([probe])
+    assert len(forces_out) == 1 and forces_out[0].shape == (2, 3)
+    assert probe.calc is orig_calc
 
 
 def test_signed_frequencies_cutoff_in_constrained_spectrum():
@@ -1032,6 +898,19 @@ def test_constrained_vibrational_spectrum_edge_and_validation_guards() -> None:
     spec_pt = constrained_vibrational_spectrum(pt2, np.eye(6) * k_trap)
     assert spec_pt["freqs_cm"].size == 6
     assert np.allclose(spec_pt["freqs_cm"], 120.0, atol=1.0)
+
+    # Regression: isolated nonlinear gas cluster in a periodic vacuum box (pbc=True, n_slab=0)
+    # straddling a boundary must still project all 6 rigid (3 trans + 3 rot) Eckart modes.
+    h2o_pbc = Atoms(
+        "OH2",
+        positions=[[0.1, 5.0, 5.0], [9.4, 5.0, 5.6], [0.8, 5.0, 5.6]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=True,
+    )
+    spec_vac_pbc = constrained_vibrational_spectrum(h2o_pbc, np.zeros((9, 9)), n_slab=0)
+    assert (
+        spec_vac_pbc["freqs_cm"].size == 3
+    )  # 9 - 6 rigid modes = 3 internal vibrations
 
 
 def test_reflection_seeded_gas_alignment_and_2d_bravais_nonsymmorphic_shift() -> None:

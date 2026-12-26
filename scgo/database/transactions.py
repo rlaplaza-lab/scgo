@@ -78,6 +78,8 @@ def database_transaction(
         with ase_db.managed_connection() as conn:
             if bound_ephemeral:
                 ase_db.connection = conn
+                if not hasattr(ase_db, "change_count"):
+                    ase_db.change_count = 0
             started = False
             savepoint: str | None = None
             savepoint_active = False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,9 +23,6 @@ from scgo.database.sync import (
     PRESET_HPC,
     database_retry,
     is_retryable_error,
-)
-from scgo.exceptions import (
-    SCGODatabaseError,
 )
 from scgo.utils.logging import get_logger
 from scgo.utils.validation import validate_int_bounds
@@ -110,6 +108,21 @@ def _apply_connection_local_pragmas(
     _apply_pragma(conn, f"PRAGMA cache_size=-{cache_size_mb * 1024};")
 
 
+def store_connection_pragma_cfg(
+    backend: object,
+    *,
+    busy_timeout: int,
+    cache_size_mb: int,
+    wal_active: bool,
+) -> None:
+    """Record connection-local PRAGMA settings on an ASE backend for later opens."""
+    setattr(
+        backend,
+        _SCGO_PRAGMA_CFG_ATTR,
+        (int(busy_timeout), int(cache_size_mb), bool(wal_active)),
+    )
+
+
 def _apply_stored_connection_pragmas(backend: object, conn: sqlite3.Connection) -> None:
     """Re-apply connection-local SCGO PRAGMAs stored on ``backend``."""
     cfg = getattr(backend, _SCGO_PRAGMA_CFG_ATTR, None)
@@ -151,7 +164,7 @@ def _patch_ase_managed_connection() -> None:
         ) -> Generator[sqlite3.Connection, None, None]:
             conn: sqlite3.Connection | None = None
             in_scgo_tx = getattr(self, _SCGO_TX_DEPTH_ATTR, 0) > 0
-            effective_freq = (1 << 62) if in_scgo_tx else commit_frequency
+            effective_freq = sys.maxsize if in_scgo_tx else commit_frequency
             was_closed = self.connection is None
             try:
                 with original(self, effective_freq) as conn:
@@ -236,17 +249,17 @@ def _apply_scgo_sqlite_settings(
     try:
         if conn is None:
             return
-        _ensure_sqlite_json1(conn)
         wal_active = apply_sqlite_pragmas(
             conn,
             busy_timeout=busy_timeout,
             cache_size_mb=cache_size_mb,
             wal_mode=wal_mode,
         )
-        setattr(
+        store_connection_pragma_cfg(
             backend,
-            _SCGO_PRAGMA_CFG_ATTR,
-            (int(busy_timeout), int(cache_size_mb), bool(wal_active)),
+            busy_timeout=busy_timeout,
+            cache_size_mb=cache_size_mb,
+            wal_active=wal_active,
         )
         if on_open is not None:
             on_open(conn)
@@ -290,7 +303,8 @@ def apply_sqlite_pragmas(
 ) -> bool:
     """Apply PRAGMAs appropriate for SQLite databases in SCGO.
 
-    Returns True when WAL mode was explicitly enabled and became active.
+    Returns True when WAL journal mode is active (explicitly enabled or already
+    active on the database when ``wal_mode is None``).
     """
     busy_timeout = validate_int_bounds("busy_timeout", busy_timeout, min_val=0)
     cache_size_mb = validate_int_bounds("cache_size_mb", cache_size_mb, min_val=1)
@@ -309,6 +323,10 @@ def apply_sqlite_pragmas(
             )
     elif wal_mode is False:
         _apply_pragma(conn, "PRAGMA journal_mode=DELETE;")
+    else:
+        row = _apply_pragma(conn, "PRAGMA journal_mode;")
+        mode = str(row[0]).strip().lower() if row and len(row) > 0 else ""
+        wal_active = mode == "wal"
     _apply_connection_local_pragmas(
         conn,
         busy_timeout=busy_timeout,
@@ -318,50 +336,24 @@ def apply_sqlite_pragmas(
     return wal_active
 
 
-def open_data_connection_for_setup(
+def _open_data_connection(
     db_path: str | Path,
     *,
-    wal_mode: bool = False,
     busy_timeout: int = DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    wal_mode: bool | None = None,
     cache_size_mb: int = DEFAULT_SQLITE_CACHE_SIZE_MB,
+    close_after: bool = False,
     on_open: Callable[[sqlite3.Connection], None] | None = None,
 ) -> DataConnection:
-    """Open a long-lived :class:`~ase_ga.data.DataConnection` for ``setup_database``.
-
-    Applies SCGO PRAGMAs via :func:`_apply_scgo_sqlite_settings`, which performs
-    the first SQLite open. Callers should wrap this in :func:`~scgo.database.sync.database_retry`
-    when running on shared or contended filesystems.
-
-    The connection is closed after PRAGMAs are applied so later ``with da.c:``
-    (ASE SQLite) can reopen cleanly; file-level settings such as WAL persist.
-    """
+    """Open a :class:`~ase_ga.data.DataConnection` and apply SCGO SQLite settings."""
     da = DataConnection(str(db_path))
     _apply_scgo_sqlite_settings(
         da,
         busy_timeout=busy_timeout,
         wal_mode=wal_mode,
         cache_size_mb=cache_size_mb,
-        close_after=True,
+        close_after=close_after,
         on_open=on_open,
-    )
-    return da
-
-
-def _open_data_connection(
-    db_path: str,
-    *,
-    busy_timeout: int,
-    wal_mode: bool | None,
-    cache_size_mb: int,
-) -> DataConnection:
-    """Open a :class:`~ase_ga.data.DataConnection` and apply SCGO SQLite settings."""
-    da = DataConnection(db_path)
-    _apply_scgo_sqlite_settings(
-        da,
-        busy_timeout=busy_timeout,
-        wal_mode=wal_mode,
-        cache_size_mb=cache_size_mb,
-        close_after=False,
     )
     return da
 
@@ -520,28 +512,3 @@ def run_sqlite(
             conn.commit()
     finally:
         _force_close_ase_connection(conn)
-
-
-_SQLITE_JSON1_VERIFIED: bool = False
-
-
-def _ensure_sqlite_json1(conn: sqlite3.Connection) -> None:
-    """Ensure the SQLite JSON1 extension is available on *conn*.
-
-    Raises SCGODatabaseError with a helpful message if JSON functions (e.g. json_extract)
-    are not available on the underlying SQLite build.
-    """
-    global _SQLITE_JSON1_VERIFIED
-    if _SQLITE_JSON1_VERIFIED and isinstance(conn, sqlite3.Connection):
-        return
-    try:
-        cur = conn.execute("SELECT json_extract('{\"a\": 1}', '$.a')")
-        _ = cur.fetchone()
-    except sqlite3.OperationalError as e:
-        raise SCGODatabaseError(
-            "SQLite JSON1 extension is required but not available. "
-            "Please use a Python build or system SQLite with JSON1 support "
-            "(e.g., install a sqlite3 package with JSON1 enabled)."
-        ) from e
-    if isinstance(conn, sqlite3.Connection):
-        _SQLITE_JSON1_VERIFIED = True

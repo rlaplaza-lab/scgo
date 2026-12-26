@@ -20,14 +20,8 @@ from scgo.ase_ga_patches.mutations._geometry import (
 from scgo.ase_ga_patches.mutations._operator_base import (
     MutationOperator,
     _prepare_swap_groups,
-    resolve_op_connectivity_factor,
 )
-from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.system_types import SystemType
-from scgo.system_types.connectivity_factor import (
-    bond_threshold_cross_matrix,
-    normalize_connectivity_factor,
-)
 from scgo.utils.geometry_math import pairwise_distances as _geom_pairwise_distances
 
 __all__ = ["ShellSwapMutation"]
@@ -74,6 +68,7 @@ class ShellSwapMutation(MutationOperator):
         self.max_pair_trials = max_pair_trials
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
+        self.last_attempt_count = 0
         prepared = _prepare_swap_groups(self, atoms, unwrap_pbc=True)
         if prepared is None:
             return None
@@ -89,9 +84,9 @@ class ShellSwapMutation(MutationOperator):
 
         positions = top.get_positions().copy()
         numbers = top.get_atomic_numbers()
-        symbols = top.get_chemical_symbols()
         cell = top.get_cell()
         pbc = top.get_pbc()
+        ctx = _MutationContext.from_operator(self, slab, top)
 
         centers = np.asarray(
             [np.mean(positions[indices], axis=0) for indices in group_indices]
@@ -101,23 +96,18 @@ class ShellSwapMutation(MutationOperator):
         if len(slab) > 0:
             # Coordination-shell coordinate on surfaces: buried/interface high-CN
             # atoms are inner, under-coordinated exposed shell atoms are outer.
-            cf = normalize_connectivity_factor(resolve_op_connectivity_factor(self))
             top_layer_info = _get_slab_top_layer(slab, self.surface_normal_axis)
-            mob_r = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
-            if top_layer_info is not None:
-                top_pos, top_syms, r_top = top_layer_info
-                env_pos = np.vstack([positions, top_pos])
-                env_syms = symbols + top_syms
-                env_r = np.concatenate([mob_r, r_top])
+            top_bond = ctx.top_slab_bond_thresh(self.surface_normal_axis)
+            if top_layer_info is not None and top_bond is not None:
+                env_pos = np.vstack([positions, top_layer_info[0]])
+                b_mat = np.hstack([ctx.bond_thresh_matrix(), top_bond])
             else:
                 env_pos = positions
-                env_syms = symbols
-                env_r = mob_r
+                b_mat = ctx.bond_thresh_matrix()
             use_mic_cn = bool(self._policy.uses_surface) and bool(np.any(pbc))
             d_mat = _geom_pairwise_distances(
                 positions, env_pos, cell=cell, pbc=pbc, use_mic=use_mic_cn
             )
-            b_mat = bond_threshold_cross_matrix(mob_r, symbols, env_r, env_syms, cf)
             atom_cn = np.sum((d_mat <= b_mat) & (d_mat > 1e-8), axis=1).astype(float)
             group_cn = np.array(
                 [float(np.mean(atom_cn[idxs])) for idxs in group_indices], dtype=float
@@ -173,11 +163,11 @@ class ShellSwapMutation(MutationOperator):
             return None
         pair_order = self.rng.permutation(n_trials) if n_trials > 1 else np.array([0])
 
-        ctx = _MutationContext.from_operator(self, slab, top)
         can_local_relax = ctx.is_projectable(check_connectivity=False)
         already_gathered = self.use_tags
 
         for pair_idx in pair_order:
+            self.last_attempt_count += 1
             _, left, right = candidate_pairs[pair_idx]
             new_positions = positions.copy()
             left_indices, right_indices, shift1, _shift2 = swap_tag_group_centroids(

@@ -10,7 +10,6 @@ from typing import Any
 import molsymm
 import numpy as np
 from ase import Atoms
-from ase.data import atomic_numbers as _symbol_to_z
 from numpy.random import Generator
 from scipy.optimize import minimize
 from scipy.spatial.distance import pdist
@@ -20,6 +19,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
     get_covalent_radius_by_z,
     mean_covalent_bond_length_from_zs,
+    symbols_to_atomic_numbers,
 )
 from scgo.initialization.geometry_helpers import (
     composition_reorder_indices,
@@ -50,6 +50,7 @@ from scgo.system_types.connectivity_factor import (
     effective_clash_factor,
     min_connectivity_scale,
     normalize_connectivity_factor,
+    pair_bond_threshold,
 )
 from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.geometry_math import dense_mst_from_condensed
@@ -57,15 +58,13 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-
-def _symbols_to_z(symbols: list[str]) -> list[int]:
-    zs: list[int] = []
-    for sym in symbols:
-        z = _symbol_to_z.get(sym)
-        if z is None:
-            raise SCGOValidationError(f"Unknown element symbol: {sym!r}")
-        zs.append(int(z))
-    return zs
+_LINEAR_BOND_MIN_SPAN = 0.40
+_LINEAR_DINFH_WINDOW_FRACS = (0.40, 0.76)
+_LINEAR_CINFV_WINDOW_FRACS = (0.32, 0.80)
+_WYCKOFF_SOFT_BOND_INSET = 0.94
+_WYCKOFF_RESCALE_SAFE_HI_FRAC = 0.98
+_WYCKOFF_MIN_RADIUS_SCALE = 0.18
+_WYCKOFF_MAX_RADIUS_SCALE = 6.0
 
 
 def check_composition_compatible_with_point_group(
@@ -122,8 +121,42 @@ def _build_linear_axial_cluster(
         )
 
     by_z: dict[int, list[int]] = {}
-    for idx, z in enumerate(zs):
-        by_z.setdefault(int(z), []).append(idx)
+    z_to_sym: dict[int, str] = {}
+    for idx, (z, sym) in enumerate(zip(zs, symbols, strict=True)):
+        z_int = int(z)
+        by_z.setdefault(z_int, []).append(idx)
+        z_to_sym[z_int] = sym
+
+    cf_norm = normalize_connectivity_factor(connectivity_factor)
+    clash_scale = effective_clash_factor(float(clash_factor))
+
+    def _sample_bond_scale(
+        z_a: int,
+        sym_a: str,
+        z_b: int,
+        sym_b: str,
+        lo_frac: float,
+        hi_frac: float,
+    ) -> float:
+        r_a = get_covalent_radius_by_z(z_a)
+        r_b = get_covalent_radius_by_z(z_b)
+        r_sum = r_a + r_b
+        max_s = pair_bond_threshold(r_a, r_b, sym_a, sym_b, cf_norm) / max(r_sum, 1e-9)
+        if max_s < clash_scale - 1e-9:
+            raise SCGOValidationError(
+                f"Cannot assemble {pg!r} linear cluster: bond cutoff scale "
+                f"{max_s:.3f} < clash floor {clash_scale:.3f}."
+            )
+        win_hi = min(
+            max_s, max(CONNECTIVITY_FACTOR, clash_scale + _LINEAR_BOND_MIN_SPAN)
+        )
+        win_lo = max(
+            clash_scale, min(BLMIN_RATIO_DEFAULT, win_hi - _LINEAR_BOND_MIN_SPAN)
+        )
+        span = max(0.0, win_hi - win_lo)
+        lo_s = win_lo + lo_frac * span
+        hi_s = win_lo + hi_frac * span
+        return lo_s + (hi_s - lo_s) * float(rng.random())
 
     for _trial in range(8):
         xyz = np.zeros((n, 3), dtype=np.float64)
@@ -149,12 +182,17 @@ def _build_linear_axial_cluster(
                 idx_pos = by_z[pz][off]
                 idx_neg = by_z[pz][off + 1]
                 used_offsets[pz] = off + 2
-                bond_scale = 0.90 + 0.18 * float(rng.random())
+                ref_z = pz if prev_z_num is None else prev_z_num
+                bond_scale = _sample_bond_scale(
+                    ref_z,
+                    z_to_sym[ref_z],
+                    pz,
+                    z_to_sym[pz],
+                    *_LINEAR_DINFH_WINDOW_FRACS,
+                )
                 if k == 0 and prev_z_num is None:
-                    half_bond = 0.5 * bond_scale * (2.0 * get_covalent_radius_by_z(pz))
-                    z_cursor = half_bond
+                    z_cursor = 0.5 * bond_scale * (2.0 * get_covalent_radius_by_z(pz))
                 else:
-                    ref_z = pz if prev_z_num is None else prev_z_num
                     z_cursor += bond_scale * (
                         get_covalent_radius_by_z(ref_z) + get_covalent_radius_by_z(pz)
                     )
@@ -169,7 +207,13 @@ def _build_linear_axial_cluster(
                 prev_i = order[pos_i - 1]
                 curr_i = order[pos_i]
                 # Asymmetric bond scales ensure Cinfv diversity and break inversion when n >= 3
-                bond_scale = 0.86 + 0.24 * float(rng.random())
+                bond_scale = _sample_bond_scale(
+                    zs[prev_i],
+                    symbols[prev_i],
+                    zs[curr_i],
+                    symbols[curr_i],
+                    *_LINEAR_CINFV_WINDOW_FRACS,
+                )
                 z_cursor += bond_scale * (
                     get_covalent_radius_by_z(zs[prev_i])
                     + get_covalent_radius_by_z(zs[curr_i])
@@ -239,20 +283,6 @@ def _cached_site_chamber_info(
     return dof, projector_ro, chamber_ro, c0, mu0
 
 
-def _chamber_interior_axis(site: Any, rng: Generator) -> tuple[np.ndarray, float]:
-    """Return ``(unit_axis, min_wall_margin)`` strictly inside ``site``'s chamber."""
-    _dof, projector, _chamber, c0, mu0 = _cached_site_chamber_info(site)
-    if c0 is not None:
-        return c0, mu0
-    for _ in range(32):
-        raw = rng.normal(size=3)
-        cand = projector @ raw if projector.size else raw
-        nrm = float(np.linalg.norm(cand))
-        if nrm > 1e-8:
-            return cand / nrm, 1.0
-    raise RuntimeError(f"Wyckoff site {site.label!r} produced a zero AU position")
-
-
 def _sample_wyckoff_au_position(
     site: Any,
     scale: float,
@@ -274,7 +304,19 @@ def _sample_wyckoff_au_position(
     if c0_cached is not None:
         c0 = c0_cached
     else:
-        c0, mu0 = _chamber_interior_axis(site, rng)
+        c0_fallback: np.ndarray | None = None
+        for _ in range(32):
+            raw = rng.normal(size=3)
+            cand = projector @ raw if projector.size else raw
+            nrm = float(np.linalg.norm(cand))
+            if nrm > 1e-8:
+                c0_fallback = cand / nrm
+                break
+        if c0_fallback is None:
+            raise RuntimeError(
+                f"Wyckoff site {site.label!r} produced a zero AU position"
+            )
+        c0, mu0 = c0_fallback, 1.0
 
     if dof == 1:
         flip = (rng.random() < 0.5) if sign is None else (sign < 0)
@@ -312,20 +354,6 @@ def _sample_wyckoff_au_position(
     return c0 * float(scale)
 
 
-def _z_reorder_indices(
-    assembled_zs: Sequence[int],
-    target_zs: Sequence[int],
-) -> np.ndarray:
-    """Compute index permutation mapping ``assembled_zs`` onto ``target_zs``."""
-    return composition_reorder_indices(
-        [int(z) for z in assembled_zs],
-        [int(z) for z in target_zs],
-        mismatch_msg=(
-            f"Cannot map assembled Z={list(assembled_zs)} onto target {list(target_zs)}"
-        ),
-    )
-
-
 def _rescale_min_pairwise(
     xyz: np.ndarray,
     target_nn: float,
@@ -334,7 +362,7 @@ def _rescale_min_pairwise(
     clash_factor: float = CLASH_HARD_CAP_FACTOR,
     cf_min: float | None = None,
 ) -> np.ndarray:
-    """Isotropically scale so min ``d_ij / (r_i + r_j)`` sits in ``[clash_factor, min(BOND_REPAIR_INSET, cf_min)]``."""
+    """Isotropically scale so min ``d_ij / (r_i + r_j)`` sits in ``[clash_floor, min(BOND_REPAIR_INSET, cf_min)]``."""
     if len(xyz) < 2:
         return xyz
     dists = pdist(xyz)
@@ -345,7 +373,7 @@ def _rescale_min_pairwise(
         min_ratio = float(np.min(dists / np.maximum(r_sum, 1e-9)))
         if min_ratio < 1e-12:
             raise RuntimeError("assembled positions have coincident atoms")
-        lo = float(clash_factor)
+        lo = effective_clash_factor(float(clash_factor))
         hi = (
             BOND_REPAIR_INSET
             if cf_min is None
@@ -357,7 +385,7 @@ def _rescale_min_pairwise(
             safe_hi = (
                 hi
                 if cf_min is None or hi < float(cf_min) - 1e-6
-                else max(lo, 0.98 * float(cf_min))
+                else max(lo, _WYCKOFF_RESCALE_SAFE_HI_FRAC * float(cf_min))
             )
             target_ratio = float(np.clip(BOND_REPAIR_INSET, lo, safe_hi))
         return xyz * (target_ratio / min_ratio)
@@ -409,15 +437,18 @@ def pack_affine_symmetric_basis(
         if cf_norm is not None
         else normalize_connectivity_factor(CONNECTIVITY_FACTOR)
     )
-    zs = _symbols_to_z(symbols)
+    zs = symbols_to_atomic_numbers(symbols)
     radii, iu, ju, r_sum = pair_radii_and_sums(zs)
     hard_clash = effective_clash_factor(float(steric_floor)) * r_sum
     bond_cutoffs = bond_thresholds_for_pairs(radii, symbols, iu, ju, cf_resolved)
     inv_bond_cutoffs = 1.0 / bond_cutoffs
-    soft_bond = 0.94 * bond_cutoffs
+    soft_bond = _WYCKOFF_SOFT_BOND_INSET * bond_cutoffs
     soft_min = np.maximum(
         hard_clash,
-        np.minimum((float(steric_floor) + 0.10) * r_sum, 0.98 * soft_bond),
+        np.minimum(
+            (float(steric_floor) + 0.10) * r_sum,
+            _WYCKOFF_RESCALE_SAFE_HI_FRAC * soft_bond,
+        ),
     )
 
     if rigid_group_ids is not None:
@@ -630,7 +661,13 @@ def _assemble_plan_reordered(
             raise SCGOValidationError(
                 "Wyckoff assemble size mismatch vs requested composition"
             )
-        perm = _z_reorder_indices(assembled_zs, zs)
+        perm = composition_reorder_indices(
+            assembled_zs,
+            [int(z) for z in zs],
+            mismatch_msg=(
+                f"Cannot map assembled Z={assembled_zs} onto target {list(zs)}"
+            ),
+        )
     return raw[perm], perm
 
 
@@ -658,8 +695,8 @@ def _pack_wyckoff_plan_connected(
         return []
 
     perm: np.ndarray | None = None
-    lo = 0.18 * float(target_nn)
-    hi = 6.0 * float(target_nn)
+    lo = _WYCKOFF_MIN_RADIUS_SCALE * float(target_nn)
+    hi = _WYCKOFF_MAX_RADIUS_SCALE * float(target_nn)
     bounds = [(lo, hi)] * n_free
     max_lbfgs_iter = min(25, max(10, int(scale_steps)))
 
@@ -1508,7 +1545,7 @@ def build_wyckoff_cluster(
         return None
 
     symbols = list(composition)
-    zs = _symbols_to_z(symbols)
+    zs = symbols_to_atomic_numbers(symbols)
     try:
         return _dispatch_special_or_wyckoff(
             zs,
@@ -1551,7 +1588,7 @@ def build_symmetric_cluster(
     check_composition_compatible_with_point_group(len(composition), pg)
 
     symbols = list(composition)
-    zs = _symbols_to_z(symbols)
+    zs = symbols_to_atomic_numbers(symbols)
     n = len(zs)
     built = _dispatch_special_or_wyckoff(
         zs,

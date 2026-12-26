@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,13 @@ from ase import Atoms
 from ase.calculators.emt import EMT
 from ase_ga.data import DataConnection
 
+from scgo.database.connection import close_data_connection
+from scgo.database.discovery import list_discovered_db_paths_with_run
+from scgo.database.helpers import extract_minima_from_database_file, setup_database
+from scgo.database.registry import get_registry
 from scgo.exceptions import SCGOValidationError
-from scgo.metadata.atoms import set_tags
+from scgo.metadata.atoms import ensure_final_id, set_tags
+from scgo.metadata.persist import mark_final_minima_in_db
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
 from scgo.system_types import AdsorbateDefinition, StructureValidationPolicy
 from scgo.ts_search.transition_state_io import (
@@ -26,12 +32,13 @@ from scgo.ts_search.transition_state_run import (
 )
 from scgo.utils.helpers import filter_unique_minima
 from tests.helpers import (
+    assert_db_final_row,
     create_cu2_ts_searches_dir,
     create_preparedb,
     mark_test_minima_as_final,
     write_minima_db,
 )
-from tests.ts_search.neb_fixtures import StubNebRelaxer
+from tests.ts_search.neb_fixtures import StubNebRelaxer, make_ts_result_stub, pt_slab
 
 
 @pytest.fixture
@@ -407,22 +414,7 @@ def _stub_pt2_find_ts(
     pos[1] = 0.5 * (pos[1] + prod.get_positions()[1]) + [0.0, 0.2, 0.0]
     ts_atoms.set_positions(pos)
     ts_atoms.calc = None
-    return {
-        "pair_id": pair_id,
-        "status": "success",
-        "neb_converged": True,
-        "n_images": 3,
-        "spring_constant": 0.1,
-        "reactant_energy": -1.0,
-        "product_energy": -0.9,
-        "ts_energy": -0.5,
-        "barrier_height": 0.5,
-        "barrier_forward": 0.5,
-        "barrier_reverse": 0.4,
-        "n_imaginary_modes": 1,
-        "error": None,
-        "transition_state": ts_atoms,
-    }
+    return make_ts_result_stub(pair_id, atoms=ts_atoms)
 
 
 def test_run_transition_state_search_tags_non_ga_db_files(
@@ -617,14 +609,11 @@ def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(
     ``n_fixed``, and then validate the adsorbate suffix against the full slab
     ``total``. Without ``n_slab_deposit`` it only runs the single ``total`` stage.
     """
-    from ase.build import fcc111
-
     from scgo.surface.config import SurfaceSystemConfig
     from scgo.surface.partition import prepare_slab_search_surface_config
     from scgo.ts_search.transition_state_run import _apply_surface_ts_geometry_gate
 
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab, _n_s, _z_top = pt_slab(size=(2, 2, 2), vacuum=6.0)
     cfg = SurfaceSystemConfig(
         slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )
@@ -718,3 +707,203 @@ def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(
         validation=StructureValidationPolicy(n_slab_deposit=None),
     )
     assert captured == [(len(combined), total)] * 3
+
+
+def _add_relaxed_pt2_row(da: Any, positions: Any, energy: float, desc: str) -> Atoms:
+    a = Atoms("Pt2", positions=positions)
+    a.center(vacuum=5.0)
+    a.info.setdefault("key_value_pairs", {})["raw_score"] = -energy
+    a.info.setdefault("data", {})
+    da.add_unrelaxed_candidate(a, description=desc)
+    da.add_relaxed_step(a)
+    return a
+
+
+def _setup_pt2_run_db(
+    formula_dir: Path, run_id: str, rows: list[tuple[Any, float]]
+) -> Path:
+    run_dir = formula_dir / run_id
+    run_dir.mkdir(parents=True)
+    template = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    da = setup_database(
+        run_dir, "ga_go.db", template, initial_candidate=template, run_id=run_id
+    )
+    for idx, (pos, e) in enumerate(rows):
+        _add_relaxed_pt2_row(da, pos, e, f"ga:{run_id}_{idx}")
+    close_data_connection(da)
+    return run_dir / "ga_go.db"
+
+
+def test_ts_search_uses_only_tagged_final_minima(tmp_path: Path) -> None:
+    """TS search loads only ``final_unique_minimum`` rows and ignores untagged rows."""
+    formula_dir = tmp_path / "Pt2_searches"
+    db_path = _setup_pt2_run_db(
+        formula_dir,
+        "run_test",
+        [
+            ([[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]], 0.0),
+            ([[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]], 0.2),
+            ([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], 0.5),
+        ],
+    )
+    with sqlite3.connect(str(db_path)) as conn:
+        cur = conn.cursor()
+        relaxed_rows = [
+            (rid, json.loads(kvp_s) if kvp_s else {})
+            for rid, kvp_s in cur.execute(
+                "SELECT id, key_value_pairs FROM systems ORDER BY id"
+            )
+            if (json.loads(kvp_s) if kvp_s else {}).get("relaxed") == 1
+        ]
+        assert len(relaxed_rows) == 3
+        for (row_id, kvp), cid in zip(relaxed_rows, ("c1", "c2", "c3"), strict=True):
+            kvp.update({"confid": cid, "final_id": cid})
+            cur.execute(
+                "UPDATE systems SET key_value_pairs = ? WHERE id = ?",
+                (json.dumps(kvp), row_id),
+            )
+        conn.commit()
+
+    extracted = extract_minima_from_database_file(
+        db_path, "run_test", require_final=False
+    )
+    final_info = [
+        {
+            "atoms": Atoms(
+                "Pt2",
+                positions=extracted[idx][1].positions,
+                info={"key_value_pairs": {"run_id": "run_test", "confid": cid}},
+            ),
+            "energy": e,
+            "rank": idx + 1,
+            "final_written": f"f{idx + 1}",
+            "final_id": cid,
+        }
+        for idx, (cid, e) in enumerate((("c1", 0.0), ("c2", 0.2)))
+    ]
+    mark_final_minima_in_db(final_info, base_dir=str(formula_dir))
+
+    loaded = load_minima_by_composition(str(formula_dir), ["Pt", "Pt"])
+    assert [round(e, 6) for e, _ in loaded["Pt2"]] == [0.0, 0.2]
+
+    results = run_transition_state_search(
+        ["Pt", "Pt"],
+        system_type="gas_cluster",
+        output_dir=str(tmp_path),
+        params={"calculator": "EMT", "calculator_kwargs": {}},
+        verbosity=0,
+        max_pairs=None,
+        neb_steps=5,
+    )
+    assert len(results) == 1 and results[0]["pair_id"] == "0_1"
+    assert_db_final_row(str(db_path), None, expect_final_id=False)
+    with sqlite3.connect(str(db_path)) as conn:
+        tagged = sum(
+            1
+            for (kvp_json,) in conn.execute("SELECT key_value_pairs FROM systems")
+            if (json.loads(kvp_json) if kvp_json else {}).get("final_unique_minimum")
+        )
+    assert tagged == 2
+
+
+def test_load_minima_by_composition_returns_all_tagged_finals(tmp_path: Path) -> None:
+    """TS loader sees every tagged final even when earlier untagged run DBs exist."""
+    formula_dir = tmp_path / "Pt2_searches"
+    composition = ["Pt", "Pt"]
+    _setup_pt2_run_db(formula_dir, "run_prior_a", [([[0, 0, 0], [2.5, 0, 0]], 1.0)])
+    _setup_pt2_run_db(formula_dir, "run_prior_b", [([[0, 0, 0], [2.55, 0, 0]], 1.1)])
+    assert (
+        len(list_discovered_db_paths_with_run(formula_dir, composition=composition))
+        == 2
+    )
+
+    db_path = _setup_pt2_run_db(
+        formula_dir,
+        "run_loader",
+        [
+            ([[0, 0, 0], [2.5, 0, 0]], 0.0),
+            ([[0, 0, 0], [2.7, 0, 0]], 0.15),
+            ([[0, 0, 0], [2.9, 0, 0]], 0.3),
+        ],
+    )
+    get_registry(formula_dir).register_database(
+        db_path, composition=composition, run_id="run_loader"
+    )
+    db_minima = extract_minima_from_database_file(
+        db_path, "run_loader", require_final=False
+    )
+    final_info = []
+    for rank, (energy, atoms) in enumerate(db_minima, start=1):
+        atoms.info.get("key_value_pairs", {}).pop("run_id", None)
+        final_info.append(
+            {
+                "atoms": atoms,
+                "energy": energy,
+                "rank": rank,
+                "final_written": f"minimum_{rank:02d}.xyz",
+                "final_id": ensure_final_id(atoms, energy),
+            }
+        )
+    summary = mark_final_minima_in_db(
+        final_info, base_dir=str(formula_dir), db_paths=[str(db_path)]
+    )
+    assert summary["rows_updated"] == 3
+    loaded = load_minima_by_composition(
+        str(formula_dir), composition, prefer_final_unique=True
+    )
+    assert list(loaded.keys()) == ["Pt2"] and len(loaded["Pt2"]) == 3
+
+
+def test_run_transition_state_search_dedupe_false_with_tag_db_skips_final_unique_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``dedupe_ts=False`` must not create ``final_unique_ts/`` even when ``tag_ts_in_db=True``."""
+    from scgo.database import get_connection
+    from scgo.metadata.atoms import get_tag
+
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.find_transition_state", _stub_pt2_find_ts
+    )
+    db_file = str(
+        write_minima_db(
+            tmp_path / "Pt2_searches" / "run_20260101_120000" / "ga_go.db",
+            _pt2_entries(
+                [
+                    [[0.0, 0.0, 0.0], [2.25, 0.0, 0.0]],
+                    [[0.0, 0.0, 0.0], [2.95, 0.0, 0.0]],
+                ]
+            ),
+        )
+    )
+    results = run_transition_state_search(
+        composition=["Pt", "Pt"],
+        system_type="gas_cluster",
+        output_dir=str(tmp_path),
+        params={"calculator": "EMT"},
+        seed=1,
+        verbosity=0,
+        max_pairs=1,
+        neb_n_images=3,
+        neb_steps=20,
+        energy_gap_threshold=10.0,
+        similarity_tolerance=1e-4,
+        minima_energy_tolerance=0.01,
+        dedupe_ts=False,
+        tag_ts_in_db=True,
+    )
+    assert len(results) == 1 and results[0]["status"] == "success"
+    assert not (tmp_path / "Pt2_ts_results" / "final_unique_ts").exists()
+    with get_connection(db_file) as da:
+        ts_rows = [
+            r
+            for r in da.get_all_relaxed_candidates()
+            if get_tag(r, "is_transition_state") and get_tag(r, "final_unique_ts")
+        ]
+    assert len(ts_rows) == 1
+    net_meta = json.loads(
+        (tmp_path / "Pt2_ts_results" / "ts_network_metadata.json").read_text()
+    )
+    conn0 = net_meta["ts_connections"][0]
+    assert conn0["n_imaginary_modes"] == 1
+    assert conn0["saddle_verified"] is True
+    assert "ts_mechanism" in conn0

@@ -11,6 +11,7 @@ import numpy as np
 from ase import Atoms
 from scipy.spatial import cKDTree
 
+from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
 from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
 from scgo.constants import DEFAULT_VDW_STACKING_SCALE
 from scgo.exceptions import (
@@ -20,10 +21,7 @@ from scgo.initialization.atomic_radii import (
     covalent_radii_array,
     pair_vdw_threshold,
 )
-from scgo.initialization.geometry_helpers import (
-    find_connected_components,
-    validate_cluster_structure,
-)
+from scgo.initialization.geometry_helpers import find_connected_components
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
@@ -38,6 +36,7 @@ from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     bond_threshold_cross_matrix,
+    clash_threshold_matrix,
     connectivity_factor_cache_key,
     effective_clash_factor,
     format_connectivity_factor,
@@ -47,7 +46,6 @@ from scgo.system_types.connectivity_factor import (
 from scgo.system_types.policy import SYSTEM_TYPE_POLICIES, SystemPolicy, SystemType
 from scgo.system_types.structure_validation import StructureValidationPolicy
 from scgo.utils.cache import BoundedLRUCache, atoms_geometry_cache_key
-from scgo.utils.combine_atoms import slab_surface_extreme
 from scgo.utils.geometry_math import (
     expand_periodic_images,
     in_plane_mic_distance_sq,
@@ -212,28 +210,6 @@ def validate_stored_mobile_partition_metadata(atoms: Atoms) -> None:
             )
 
 
-def _slab_surface_layer_indices(
-    combined: Atoms,
-    n_slab: int,
-    *,
-    surface_normal_axis: int,
-    layer_cluster_threshold_ang: float | str | None = "auto",
-) -> list[int]:
-    """Indices of atoms in the exposed top slab layer along ``surface_normal_axis``."""
-    pos = combined.get_positions()
-    if n_slab <= 0 or len(pos) == 0:
-        return []
-    if len(pos) < n_slab:
-        raise SCGOValidationError(
-            f"_slab_surface_layer_indices: n_slab={n_slab} exceeds len(combined)={len(pos)}"
-        )
-    return slab_exposed_top_layer_indices(
-        combined[:n_slab],
-        surface_normal_axis,
-        threshold=layer_cluster_threshold_ang,
-    )
-
-
 def _mobile_indices_touch_slab(
     combined: Atoms,
     n_slab: int,
@@ -262,11 +238,14 @@ def _mobile_indices_touch_slab(
         mobile/slab-surface-layer separation, or ``inf`` when there is no pair.
     """
     symbols = combined.get_chemical_symbols()
-    slab_indices = _slab_surface_layer_indices(
-        combined,
-        n_slab,
-        surface_normal_axis=surface_normal_axis,
-        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+    slab_indices = (
+        slab_exposed_top_layer_indices(
+            combined[:n_slab],
+            surface_normal_axis,
+            threshold=layer_cluster_threshold_ang,
+        )
+        if 0 < n_slab <= len(combined)
+        else []
     )
     mobile_indices = [int(i) for i in mobile_global_indices]
     if not slab_indices or not mobile_indices:
@@ -519,11 +498,10 @@ def resolve_slab_stacking_cutoff(
     if top_symbols is not None:
         top_sym_set = {str(s) for s in top_symbols}
     else:
-        top_idx = _slab_surface_layer_indices(
+        top_idx = slab_exposed_top_layer_indices(
             slab,
-            n_slab,
-            surface_normal_axis=surface_normal_axis,
-            layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+            surface_normal_axis,
+            threshold=layer_cluster_threshold_ang,
         )
         if not top_idx:
             return None
@@ -642,8 +620,7 @@ def _validate_surface_connectivity_policy(
     if n_slab == n:
         return False, "No mobile atoms in combined structure"
 
-    mobile = atoms[n_slab:]
-    n_ads = len(mobile)
+    n_ads = n - n_slab
     cf = normalize_connectivity_factor(connectivity_factor)
 
     d_top: np.ndarray | None = None
@@ -709,7 +686,7 @@ def _validate_surface_connectivity_policy(
     if n_ads < 2:
         return _require_all_touch(slab_stacking_cutoff_a)
 
-    subgroups = list(find_connected_components(mobile, cf, use_mic).values())
+    subgroups = list(find_connected_components(atoms[n_slab:], cf, use_mic).values())
     if not (allow_cluster_fragmentation or allow_adsorbate_surface_detachment):
         if len(subgroups) != 1:
             return False, not_connected_message(len(subgroups))
@@ -766,6 +743,51 @@ def _validate_surface_connectivity_policy(
                 f"(subgroup size {len(subgroup)} has no slab contact within "
                 f"connectivity_factor={format_connectivity_factor(cf)})",
             )
+    return True, ""
+
+
+def _check_mobile_self_clash(
+    ads_coords: np.ndarray,
+    r_mob: np.ndarray,
+    *,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    use_mic: bool,
+    min_distance_factor: float,
+    n_core_eff: int,
+    adsorbate_fragment_lengths: Sequence[int] | None,
+) -> tuple[bool, str]:
+    """Screen mobile-region self-clashes, exempting intra-fragment rigid pairs."""
+    n_ads = len(ads_coords)
+    if n_ads < 2:
+        return True, ""
+    d_mob = pairwise_distances(
+        ads_coords,
+        cell=cell if use_mic else None,
+        pbc=pbc if use_mic else None,
+        use_mic=use_mic,
+    )
+    req = clash_threshold_matrix(r_mob, min_distance_factor)
+    exempt = np.eye(n_ads, dtype=bool)
+    if adsorbate_fragment_lengths:
+        try:
+            parsed = parse_positive_fragment_lengths(adsorbate_fragment_lengths)
+        except SCGOValidationError:
+            parsed = []
+        if parsed and sum(parsed) == n_ads - n_core_eff:
+            offset = n_core_eff
+            for frag_len in parsed:
+                if frag_len >= 2:
+                    exempt[offset : offset + frag_len, offset : offset + frag_len] = (
+                        True
+                    )
+                offset += frag_len
+    if bool(np.any((d_mob < req) & (~exempt))):
+        return (
+            False,
+            "Mobile-region validation failed: Atomic clashes detected with "
+            f"min_distance_factor={min_distance_factor}",
+        )
     return True, ""
 
 
@@ -850,56 +872,62 @@ def validate_supported_cluster_deposit(
     if n_slab == n:
         return False, "No mobile atoms in combined structure"
 
-    mobile = combined[n_slab:]
-    n_ads = len(mobile)
+    n_ads = n - n_slab
     n_core_eff = int(n_ads if n_core_mobile is None else n_core_mobile)
     if n_core_eff < 0 or n_core_eff > n_ads:
         return False, f"Invalid n_core_mobile={n_core_mobile} for mobile len={n_ads}"
 
+    positions = combined.get_positions()
+    slab_pos = positions[:n_slab]
+    ads_coords = positions[n_slab:]
+    cell_arr = np.asarray(combined.cell, dtype=float)
+    pbc_arr = np.asarray(combined.pbc, dtype=bool)
+    eff_pbc = pbc_arr & (np.linalg.norm(cell_arr, axis=1) > 1e-12)
+    all_radii = covalent_radii_array(combined.get_chemical_symbols())
+    r_mob = all_radii[n_slab:]
+    r_slb = all_radii[:n_slab]
+
     if not skip_mobile_self_clash:
-        ok, err = validate_cluster_structure(
-            mobile,
-            min_distance_factor,
-            connectivity_factor,
-            check_clashes=True,
-            check_connectivity=False,
+        ok, err = _check_mobile_self_clash(
+            ads_coords,
+            r_mob,
+            cell=cell_arr,
+            pbc=eff_pbc,
             use_mic=use_mic,
+            min_distance_factor=min_distance_factor,
+            n_core_eff=n_core_eff,
+            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
         )
         if not ok:
-            return False, f"Mobile-region validation failed: {err}"
+            return False, err
 
-    slab = combined[:n_slab]
-    slab_top = slab_surface_extreme(slab, surface_normal_axis)
-    positions = combined.get_positions()
-    ads_coords = positions[n_slab:]
+    slab_top = float(np.max(slab_pos[:, surface_normal_axis]))
     axis_coord = ads_coords[:, surface_normal_axis]
 
     # Local nearest-neighbor slab surface height z_local(x_i, y_i) + mobile-vs-slab steric clash check
     top_slab_idx = (
         list(precomputed_top_slab_idx)
         if precomputed_top_slab_idx is not None
-        else _slab_surface_layer_indices(
-            combined,
-            n_slab,
-            surface_normal_axis=surface_normal_axis,
-            layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+        else slab_exposed_top_layer_indices(
+            combined[:n_slab],
+            surface_normal_axis,
+            threshold=layer_cluster_threshold_ang,
         )
     )
-    cell_arr = np.asarray(combined.cell, dtype=float)
-    pbc_arr = np.asarray(combined.pbc, dtype=bool)
-    eff_pbc = pbc_arr & (np.linalg.norm(cell_arr, axis=1) > 1e-12)
 
-    slab_pos = positions[:n_slab]
-    top_pos = slab_pos[np.asarray(top_slab_idx, dtype=int)]
-    d_xy_top = in_plane_mic_distance_sq(
-        ads_coords,
-        top_pos,
-        cell=cell_arr if use_mic else None,
-        pbc=eff_pbc if use_mic else None,
-        surface_normal_axis=surface_normal_axis,
-    )
-    nearest_k = np.argmin(d_xy_top, axis=1)
-    local_z = top_pos[nearest_k, surface_normal_axis]
+    if top_slab_idx:
+        top_pos = slab_pos[np.asarray(top_slab_idx, dtype=int)]
+        d_xy_top = in_plane_mic_distance_sq(
+            ads_coords,
+            top_pos,
+            cell=cell_arr if use_mic else None,
+            pbc=eff_pbc if use_mic else None,
+            surface_normal_axis=surface_normal_axis,
+        )
+        nearest_k = np.argmin(d_xy_top, axis=1)
+        local_z = top_pos[nearest_k, surface_normal_axis]
+    else:
+        local_z = np.full(n_ads, slab_top, dtype=float)
 
     penetration_margins = local_z - axis_coord
     if np.any(penetration_margins > binding_penetration_tolerance_a):
@@ -918,9 +946,6 @@ def validate_supported_cluster_deposit(
     clash_factor = min(
         effective_clash_factor(min_distance_factor), _STERIC_FUSION_FLOOR
     )
-    all_radii = covalent_radii_array(combined.get_chemical_symbols())
-    r_mob = all_radii[n_slab:]
-    r_slb = all_radii[:n_slab]
     d_3d = pairwise_distances(
         ads_coords,
         slab_pos,

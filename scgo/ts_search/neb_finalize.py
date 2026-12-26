@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import (
     Calculator,
 )
-from ase.constraints import FixBondLengths
 
 from scgo.constants import MAX_SPURIOUS_NEB_BARRIER_EV
 from scgo.exceptions import (
@@ -43,6 +42,7 @@ from scgo.ts_search.neb_checkpoint import (
 )
 from scgo.ts_search.neb_interpolation import (
     _forces_from_relaxer,
+    _image_has_cached_forces,
     _image_potential_energy,
 )
 from scgo.ts_search.neb_surface import (
@@ -51,6 +51,7 @@ from scgo.ts_search.neb_surface import (
     _requires_surface_pbc_alignment,
     classify_band,
     constrained_vibrational_spectrum,
+    extract_fixbondlengths_pairs,
     finite_difference_hessian,
 )
 from scgo.utils.combine_atoms import copy_atoms
@@ -61,6 +62,9 @@ from scgo.utils.logging import (
 from scgo.utils.ts_runner_kwargs import (
     NebRunConfig,
 )
+
+if TYPE_CHECKING:
+    from scgo.calculators.torchsim_neb import NebBandRelaxOutput
 
 logger = get_logger(__name__)
 
@@ -91,7 +95,9 @@ _MECH_KWARG_DEFAULTS: dict[str, Any] = {
 }
 
 
-def _is_torchsim_band_unusable(out: Any) -> tuple[bool, str | None, bool]:
+def _is_torchsim_band_unusable(
+    out: NebBandRelaxOutput,
+) -> tuple[bool, str | None, bool]:
     """Return ``(is_unusable, reason, is_runtime_failure)`` for a TorchSim NEB output.
 
     A band is unusable (must be marked ``"failed"`` without running
@@ -103,11 +109,11 @@ def _is_torchsim_band_unusable(out: Any) -> tuple[bool, str | None, bool]:
     or ``out.failed`` when not simply non-finite forces) so callers can record
     them in :class:`UnexpectedPairErrorTracker`.
     """
-    error_text = str(getattr(out, "error", None) or "")
-    final_fmax = getattr(out, "final_fmax", None)
-    force_calls = int(getattr(out, "force_calls", 0) or 0)
-    steps_taken = int(getattr(out, "steps_taken", 0) or 0)
-    failed = bool(getattr(out, "failed", False))
+    error_text = str(out.error or "")
+    final_fmax = out.final_fmax
+    force_calls = int(out.force_calls or 0)
+    steps_taken = int(out.steps_taken or 0)
+    failed = bool(out.failed)
 
     batch_never_ran = bool(error_text and force_calls == 0 and steps_taken == 0)
     forces_non_finite = "non-finite" in error_text.lower() or (
@@ -137,8 +143,11 @@ def _make_neb_hessian_evaluators(
             return _forces_from_relaxer(relaxer, displaced)
         out: list[np.ndarray] = []
         for img in displaced:
-            img.calc = calculator
-            out.append(np.asarray(img.get_forces(apply_constraint=False), dtype=float))
+            probe = img.copy()
+            probe.calc = calculator
+            out.append(
+                np.asarray(probe.get_forces(apply_constraint=False), dtype=float)
+            )
         return out
 
     def _hessian_fn(ts_img: Atoms) -> np.ndarray | None:
@@ -229,40 +238,31 @@ def classify_cluster_adsorbate_ts_mechanism(
     if n_slab_i + n_core + n_ads != n_total:
         return empty
 
-    endpoint_core_rms, endpoint_ads_hop = _pair_overlay_metrics(
-        images[0],
-        images[-1],
-        n_slab=n_slab_i,
-        n_core=n_core,
-        n_adsorbate=n_ads,
-        use_mic=bool(use_mic),
-        max_lattice_shift=int(max_lattice_shift),
-    )
+    fp_cache: dict[tuple[int, int, int], np.ndarray] = {}
+
+    def _overlay(
+        a_img: Atoms, b_img: Atoms, *, compute_ads_hop: bool = True
+    ) -> tuple[float, float]:
+        return _pair_overlay_metrics(
+            a_img,
+            b_img,
+            n_slab=n_slab_i,
+            n_core=n_core,
+            n_adsorbate=n_ads,
+            use_mic=bool(use_mic),
+            max_lattice_shift=int(max_lattice_shift),
+            compute_ads_hop=compute_ads_hop,
+            fp_cache=fp_cache,
+        )
+
+    endpoint_core_rms, endpoint_ads_hop = _overlay(images[0], images[-1])
     k = (
         int(ts_index)
         if (ts_index is not None and 0 <= int(ts_index) < len(images))
         else len(images) // 2
     )
-    ts_core_r, _ = _pair_overlay_metrics(
-        images[0],
-        images[k],
-        n_slab=n_slab_i,
-        n_core=n_core,
-        n_adsorbate=n_ads,
-        use_mic=bool(use_mic),
-        max_lattice_shift=int(max_lattice_shift),
-        compute_ads_hop=False,
-    )
-    ts_core_p, _ = _pair_overlay_metrics(
-        images[k],
-        images[-1],
-        n_slab=n_slab_i,
-        n_core=n_core,
-        n_adsorbate=n_ads,
-        use_mic=bool(use_mic),
-        max_lattice_shift=int(max_lattice_shift),
-        compute_ads_hop=False,
-    )
+    ts_core_r, _ = _overlay(images[0], images[k], compute_ads_hop=False)
+    ts_core_p, _ = _overlay(images[k], images[-1], compute_ads_hop=False)
     ts_core_rms = float(max(ts_core_r, ts_core_p))
 
     mode_vec: np.ndarray | None = None
@@ -311,26 +311,27 @@ def classify_cluster_adsorbate_ts_mechanism(
     all_syms = images[0].get_chemical_symbols()
     core_syms = all_syms[core_slice]
     ads_syms = all_syms[ads_slice]
-    _r_cmin, default_reposition_core_cap, default_reposition_ads_floor, _r_amax = (
-        resolve_pair_selection_gates(
+
+    def _resolve_gates(mode: str, *, freeze: bool = freeze_core_geometry, **kw: Any):
+        return resolve_pair_selection_gates(
             surface_aware=surface_aware,
             adsorbate_aware=True,
-            target_mode="adsorbate_repositioning",
-            freeze_core_geometry=freeze_core_geometry,
+            target_mode=mode,
+            freeze_core_geometry=freeze,
             core_symbols=core_syms,
             adsorbate_symbols=ads_syms,
+            **kw,
+        )
+
+    _r_cmin, default_reposition_core_cap, default_reposition_ads_floor, _r_amax = (
+        _resolve_gates(
+            "adsorbate_repositioning",
             pair_core_rms_max="auto",
             pair_ads_hop_min="auto",
         )
     )
-    default_restructure_core_floor, *_ = resolve_pair_selection_gates(
-        surface_aware=surface_aware,
-        adsorbate_aware=True,
-        target_mode="nanoparticle_restructuring",
-        freeze_core_geometry=False,
-        core_symbols=core_syms,
-        adsorbate_symbols=ads_syms,
-        pair_core_rms_min="auto",
+    default_restructure_core_floor, *_ = _resolve_gates(
+        "nanoparticle_restructuring", freeze=False, pair_core_rms_min="auto"
     )
     if (
         default_reposition_core_cap is None
@@ -341,13 +342,8 @@ def classify_cluster_adsorbate_ts_mechanism(
             "Auto pair-selection gate resolution returned None for cluster-adsorbate mechanism defaults"
         )
 
-    _cmin_eff, cmax_eff, amin_eff, amax_eff = resolve_pair_selection_gates(
-        surface_aware=surface_aware,
-        adsorbate_aware=True,
-        target_mode=eff_target,
-        freeze_core_geometry=freeze_core_geometry,
-        core_symbols=core_syms,
-        adsorbate_symbols=ads_syms,
+    _cmin_eff, cmax_eff, amin_eff, amax_eff = _resolve_gates(
+        eff_target,
         pair_core_rms_min=pair_core_rms_min,
         pair_core_rms_max=pair_core_rms_max,
         pair_ads_hop_min=pair_ads_hop_min,
@@ -515,25 +511,28 @@ def _finalize_neb_result(
 
     pair_id = result.get("pair_id")
 
+    def _mark_failed(msg: str, *, warn: bool = False) -> None:
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        result["error"] = msg
+        if logger is not None:
+            (logger.warning if warn else logger.debug)("Pair %s: %s", pair_id, msg)
+
     result["reactant_structure"] = copy_atoms(images[0])
     result["product_structure"] = copy_atoms(images[-1])
+    result["n_imaginary_modes"] = None
+    result["saddle_verified"] = False
+    result["ts_imaginary_freq_cm"] = None
+    result["ts_mode_tangent_overlap"] = None
 
     band_energies: list[float] = [
         float(_image_potential_energy(atoms)) for atoms in images
     ]
 
     if not all(np.isfinite(band_energies)):
-        result["status"] = "failed"
-        result["neb_converged"] = False
-        result["error"] = (
-            f"Non-finite band energy encountered after NEB for pair {pair_id}"
-        )
+        _mark_failed(f"Non-finite band energy encountered after NEB for pair {pair_id}")
         result["fidelity_single_step"] = None
         result["fidelity_energy_at_bond_change"] = None
-        result["n_imaginary_modes"] = None
-        result["saddle_verified"] = False
-        result["ts_imaginary_freq_cm"] = None
-        result["ts_mode_tangent_overlap"] = None
         for key in TS_MECHANISM_KEYS:
             result[key] = None
         return
@@ -559,35 +558,20 @@ def _finalize_neb_result(
 
     endpoint_ts = max_energy_idx == 0 or max_energy_idx == len(images) - 1
     # Match pre-NEB IDPP gate: absurd barriers are discontinuous / unphysical.
-    max_final_barrier = eff_max_spurious_barrier
     if endpoint_ts:
-        result["status"] = "failed"
-        result["neb_converged"] = False
-        result["error"] = (
+        _mark_failed(
             f"Highest-energy image is an endpoint (image {max_energy_idx}); "
             "no interior saddle found"
         )
-        if logger is not None:
-            logger.debug(
-                "NEB highest-energy image is an endpoint for pair %s (image %d) "
-                "— marking as non-converged",
-                pair_id,
-                max_energy_idx,
-            )
-    elif max_final_barrier is not None and barrier_height > max_final_barrier:
-        result["status"] = "failed"
-        result["neb_converged"] = False
-        result["error"] = (
+    elif (
+        eff_max_spurious_barrier is not None
+        and barrier_height > eff_max_spurious_barrier
+    ):
+        _mark_failed(
             f"NEB barrier {barrier_height:.3f} eV exceeds "
-            f"neb_max_spurious_barrier={max_final_barrier:.3f} eV "
+            f"neb_max_spurious_barrier={eff_max_spurious_barrier:.3f} eV "
             "(likely discontinuous path)"
         )
-        if logger is not None:
-            logger.debug(
-                "NEB barrier too high for pair %s (%.3f eV) — marking as failed",
-                pair_id,
-                barrier_height,
-            )
     else:
         result["status"] = "success" if result.get("neb_converged") else "failed"
 
@@ -599,10 +583,6 @@ def _finalize_neb_result(
     )
     result["fidelity_single_step"] = single_step
     result["fidelity_energy_at_bond_change"] = energy_at_bond
-    result["n_imaginary_modes"] = None
-    result["saddle_verified"] = False
-    result["ts_imaginary_freq_cm"] = None
-    result["ts_mode_tangent_overlap"] = None
 
     mobile_idx = _mobile_hessian_indices(ts_atoms, n_slab=eff_n_slab)
     n_mobile = len(mobile_idx)
@@ -645,15 +625,21 @@ def _finalize_neb_result(
                             type(h_exc).__name__,
                             h_exc,
                         )
-            has_fix_bonds = any(
-                isinstance(c, FixBondLengths) for c in ts_atoms.constraints
+            has_fix_bonds = bool(extract_fixbondlengths_pairs(ts_atoms))
+            base_forces: np.ndarray | None = (
+                np.asarray(ts_atoms.calc.results["forces"], dtype=float)
+                if (
+                    has_fix_bonds
+                    and _image_has_cached_forces(ts_atoms)
+                    and ts_atoms.calc is not None
+                )
+                else None
             )
-            base_forces: np.ndarray | None = None
             if hess is None and force_fn is not None:
                 if eff_hessian_max_mobile is None or n_mobile <= eff_hessian_max_mobile:
                     hessian_skip_reason = None
                     ffn = force_fn
-                    if has_fix_bonds:
+                    if has_fix_bonds and base_forces is None:
 
                         def _fused_force_fn(disp_imgs: list[Atoms]) -> list[np.ndarray]:
                             nonlocal base_forces
@@ -727,39 +713,27 @@ def _finalize_neb_result(
                 if n_imag_i == 0
                 else f"higher-order saddle (order {n_imag_i})"
             )
-            result["status"] = "failed"
-            result["neb_converged"] = False
-            result["error"] = (
+            _mark_failed(
                 "Stationary point rejected by saddle-order gate: "
                 f"n_imaginary_modes={n_imag_i} ({kind}); expected 1 for a first-order saddle"
             )
-            if logger is not None:
-                logger.debug(
-                    "Saddle-order gate rejected pair %s: %s",
-                    pair_id,
-                    result["error"],
-                )
-        elif hessian_fn is not None or force_fn is not None:
+        else:
             reason = (
                 "no mobile atoms for Hessian evaluation"
                 if n_mobile == 0
-                else (hessian_skip_reason or "Hessian unavailable")
-            )
-            result["status"] = "failed"
-            result["neb_converged"] = False
-            result["error"] = (
-                "Stationary point rejected by saddle-order gate: "
-                f"imaginary modes could not be verified "
-                f"({reason}); "
-                "pass require_first_order_saddle=False or raise "
-                "hessian_max_mobile to override"
-            )
-            if logger is not None:
-                logger.warning(
-                    "Saddle-order gate rejected pair %s: %s",
-                    pair_id,
-                    result["error"],
+                else (
+                    "no Hessian or force evaluator supplied"
+                    if (hessian_fn is None and force_fn is None)
+                    else (hessian_skip_reason or "Hessian unavailable")
                 )
+            )
+            _mark_failed(
+                "Stationary point rejected by saddle-order gate: "
+                f"imaginary modes could not be verified ({reason}); "
+                "pass require_first_order_saddle=False or raise "
+                "hessian_max_mobile to override",
+                warn=True,
+            )
 
     mech = classify_cluster_adsorbate_ts_mechanism(
         images,
@@ -770,12 +744,4 @@ def _finalize_neb_result(
     for key in TS_MECHANISM_KEYS:
         result[key] = mech[key]
     if result.get("status") == "success" and not mech["target_ok"]:
-        result["status"] = "failed"
-        result["neb_converged"] = False
-        result["error"] = mech["target_error"]
-        if logger is not None:
-            logger.debug(
-                "TS mechanism gate rejected pair %s: %s",
-                pair_id,
-                mech["target_error"],
-            )
+        _mark_failed(str(mech["target_error"]))

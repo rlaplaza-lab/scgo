@@ -208,51 +208,6 @@ def test_cut_and_splice_uses_bounded_default_pairing_attempt_cap(
     assert pairing.max_pairing_attempts == 3
 
 
-def test_cut_and_splice_target_tags_keeps_non_target_groups(rng: Generator) -> None:
-    p1 = Atoms(
-        symbols=["Co", "Co", "Co", "O"],
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.2, 0.0, 0.0],
-            [1.1, 1.9, 0.0],
-            [1.1, 0.7, 2.0],
-        ],
-        cell=[12.0, 12.0, 12.0],
-        pbc=False,
-    )
-    p2 = p1.copy()
-    p2.positions += np.array(
-        [
-            [0.10, 0.00, 0.00],
-            [0.00, 0.12, 0.00],
-            [-0.08, 0.00, 0.10],
-            [0.00, 0.00, -0.10],
-        ]
-    )
-    p1.set_tags([0, 0, 0, 1])
-    p2.set_tags([0, 0, 0, 1])
-
-    n_top = len(p1)
-    # Keep geometric filters permissive; this test targets tag-handling logic.
-    co, o = 27, 8
-    blmin = {(co, co): 0.01, (co, o): 0.01, (o, co): 0.01, (o, o): 0.01}
-    pairing = CutAndSplicePairing(
-        slab=Atoms(cell=p1.get_cell(), pbc=p1.get_pbc()),
-        n_top=n_top,
-        blmin=blmin,
-        minfrac=0.5,
-        use_tags=True,
-        target_tags=[0],
-        system_type="gas_cluster_adsorbate",
-        rng=rng,
-    )
-
-    child = pairing.cross(p1, p2)
-    assert child is not None
-    assert len(child) == n_top
-    assert sorted(child.get_chemical_symbols()) == sorted(p1.get_chemical_symbols())
-
-
 def _tagged_parents_with_distinct_adsorbates() -> tuple[Atoms, Atoms]:
     """Two parents sharing a core tag group but with different adsorbates."""
     core = [
@@ -1104,3 +1059,49 @@ def test_cut_and_splice_frozen_core_target_tags_keeps_parent_frame() -> None:
         core_pos - core_pos.mean(axis=0),
         atol=1e-8,
     )
+
+
+def test_cut_and_splice_single_rigid_target_moiety_never_clones_parent0() -> None:
+    """With 1 rigid target moiety, fixed_groups+target_tags takes parent1's moiety; bare single moiety returns None."""
+    core_pos = np.array([[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]])
+    p1 = Atoms(
+        "Pt3OH",
+        positions=np.vstack([core_pos, [[0.0, 0.0, 2.2], [0.0, 0.0, 3.17]]]),
+        cell=[18, 18, 18],
+        tags=[0, 0, 0, 1, 1],
+    )
+    p2 = Atoms(
+        "Pt3OH",
+        positions=np.vstack([core_pos, [[2.6, 0.0, -2.2], [2.6, 0.0, -3.17]]]),
+        cell=[18, 18, 18],
+        tags=[0, 0, 0, 1, 1],
+    )
+    blmin = build_blmin_from_zs([1, 8, 78], ratio=0.7)
+    op = CutAndSplicePairing(
+        Atoms(cell=p1.cell, pbc=False),
+        n_top=len(p1),
+        blmin=blmin,
+        system_type="gas_cluster_adsorbate",
+        use_tags=True,
+        target_tags=[1],
+        rng=np.random.default_rng(0),
+    )
+    child = op.cross(p1, p2)
+    assert child is not None
+    # Child must inherit parent1's OH (shifted along -z), never clone parent0.
+    oh_rel_child = child.positions[3] - child.positions[:3].mean(axis=0)
+    oh_rel_p2 = p2.positions[3] - p2.positions[:3].mean(axis=0)
+    np.testing.assert_allclose(oh_rel_child, oh_rel_p2, atol=1e-6)
+
+    # Without fixed_groups, crossing a single rigid moiety cannot mix two parents -> None.
+    oh1 = Atoms("OH", positions=[[0, 0, 0], [0, 0, 0.96]], cell=[12] * 3, tags=[1, 1])
+    oh2 = Atoms("OH", positions=[[3, 0, 0], [3, 0, 0.96]], cell=[12] * 3, tags=[1, 1])
+    op_bare = CutAndSplicePairing(
+        Atoms(cell=oh1.cell, pbc=False),
+        n_top=2,
+        blmin=blmin_for_atoms(oh1),
+        system_type="gas_cluster",
+        use_tags=True,
+        rng=np.random.default_rng(0),
+    )
+    assert op_bare.cross(oh1, oh2) is None

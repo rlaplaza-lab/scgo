@@ -12,8 +12,6 @@ from ase import Atoms
 from scgo.calculators.dispersion import (
     MATPES_R2SCAN_MODEL,
     add_r2scan_d3_hessian,
-    make_r2scan_d3_model,
-    r2scan_d3_hessian,
 )
 from scgo.calculators.inner_calculator import evaluate_analytical_hessian
 from scgo.calculators.torch_device import (
@@ -284,19 +282,6 @@ def _module_is_on_device_and_dtype(module: Any, device: Any, dtype: Any) -> bool
     return True
 
 
-def _add_d3_hessian_if_enabled(
-    relaxer: Any, atoms: Atoms, hess: np.ndarray
-) -> np.ndarray:
-    """Add ``float64`` r²SCAN-D3(BJ) Hessian when ``dispersion_xc`` is active."""
-    return add_r2scan_d3_hessian(
-        relaxer,
-        atoms,
-        hess,
-        make_model_fn=make_r2scan_d3_model,
-        hessian_fn=r2scan_d3_hessian,
-    )
-
-
 def compute_relaxer_analytical_hessian(relaxer: Any, atoms: Atoms) -> np.ndarray | None:
     """Return analytical ``(3N, 3N)`` Hessian in eV/Å² for MACE, UMA, UPET, or custom models."""
     if len(atoms) == 0:
@@ -316,7 +301,7 @@ def compute_relaxer_analytical_hessian(relaxer: Any, atoms: Atoms) -> np.ndarray
         h_base = evaluate_analytical_hessian(
             lambda: base_hess_fn(clean), len(clean), device=relaxer.device
         )
-        return _add_d3_hessian_if_enabled(relaxer, clean, h_base)
+        return add_r2scan_d3_hessian(relaxer, clean, h_base)
 
     detected_kind = classify_torchsim_model(base_model)
     kind = canonical_model_kind(relaxer.model_kind)
@@ -351,7 +336,7 @@ def compute_relaxer_analytical_hessian(relaxer: Any, atoms: Atoms) -> np.ndarray
                 device=str(relaxer.device),
             )
         return compute_uma_analytical_hessian(
-            relaxer._hessian_calc, clean, device=relaxer.device
+            relaxer._hessian_calc, clean, device=relaxer.device, _prepared=True
         )
 
     if detected_kind == "mace" or (not relaxer._supplied_model and kind == "mace"):
@@ -394,7 +379,7 @@ def compute_relaxer_analytical_hessian(relaxer: Any, atoms: Atoms) -> np.ndarray
                 calculator_to_reset=hess_calc,
                 modules_to_zero_grad=list(getattr(hess_calc, "models", ()) or ()),
             )
-            return _add_d3_hessian_if_enabled(relaxer, clean, h_mace)
+            return add_r2scan_d3_hessian(relaxer, clean, h_mace)
 
         if relaxer._hessian_calc is None:
             from scgo.calculators.mace_helpers import MACE

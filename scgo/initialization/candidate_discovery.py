@@ -489,13 +489,10 @@ def _discover_all_candidates(
     cached_entry = get_global_cache().get(_COMPOSITION_CACHE_NS, cache_key)
     if cached_entry is not None:
         sub_cached, exact_cached = cached_entry
-        if not include_exact:
-            return _copy_candidate_bucket(sub_cached), {}
-        if exact_cached is not None:
-            return (
-                _copy_candidate_bucket(sub_cached),
-                _copy_candidate_bucket(exact_cached),
-            )
+        return (
+            _copy_candidate_bucket(sub_cached),
+            _copy_candidate_bucket(exact_cached) if include_exact else {},
+        )
 
     for db_file in filtered_matches:
         _mtime, entries = _load_db_candidates(db_file, clone=False)
@@ -512,21 +509,19 @@ def _discover_all_candidates(
             ):
                 formula = get_cluster_formula(list(symbols))
                 sub_by_formula.setdefault(formula, []).append((energy, atoms))
-            elif (
-                include_exact
-                and n_symbols == n_target_atoms
-                and dict(row_counts) == dict(target_counts)
+            elif n_symbols == n_target_atoms and dict(row_counts) == dict(
+                target_counts
             ):
                 formula = get_cluster_formula(list(symbols))
                 exact_by_formula.setdefault(formula, []).append((energy, atoms))
             # Larger-than-target candidates are excluded (unchanged behaviour).
 
     sub = _postprocess_candidate_bucket(sub_by_formula)
-    exact = _postprocess_candidate_bucket(exact_by_formula) if include_exact else None
+    exact = _postprocess_candidate_bucket(exact_by_formula)
 
     get_global_cache().set(_COMPOSITION_CACHE_NS, cache_key, (sub, exact))
 
     return (
         _copy_candidate_bucket(sub),
-        _copy_candidate_bucket(exact) if exact is not None else {},
+        _copy_candidate_bucket(exact) if include_exact else {},
     )

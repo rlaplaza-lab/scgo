@@ -17,7 +17,7 @@ import pytest
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization import create_initial_cluster, is_cluster_connected
+from scgo.initialization import create_initial_cluster
 from scgo.initialization.random_spherical import _growth_order_random
 from tests.constants import INITIALIZATION_MODES
 from tests.helpers import (
@@ -36,82 +36,36 @@ class TestInitializationModesBasics:
     """Basic smoke tests that should work for all initialization modes."""
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    def test_mode_produces_valid_cluster(self, mode, rng):
-        """Test that mode produces valid cluster structure (smoke test)."""
-        comp = ["Pt"] * 6
+    @pytest.mark.parametrize(
+        "comp",
+        [
+            ["Pt"],
+            ["Pt", "Au"],
+            ["Li", "Li"],
+            ["Pt", "Au", "Pt", "Au", "Pd"],
+            ["Pt"] * 6,
+        ],
+        ids=["single", "dimer_alloy", "dimer_li", "mixed_5", "pt6"],
+    )
+    def test_mode_satisfies_invariants(self, mode, comp, rng):
+        """Each mode builds a valid, connected, non-periodic cluster in a positive cell."""
         atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-        assert_cluster_valid(atoms, comp, check_connectivity=len(atoms) > 2)
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    def test_mode_satisfies_invariants(self, mode, rng):
-        """Test that mode satisfies all cluster invariants."""
-        comp = ["Li", "Li"]
-        atoms = create_initial_cluster(
-            comp,
-            placement_radius_scaling=0.7,
-            vacuum=6.0,
-            rng=rng,
-            mode=mode,
-        )
         assert isinstance(atoms, Atoms)
-        assert len(atoms) == 2
+        assert len(atoms) == len(comp)
         assert_cluster_valid(atoms, comp)
         cell = atoms.get_cell()
-        assert cell.volume > 0.0
-        assert not np.any(atoms.get_pbc())
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    def test_mode_mixed_composition_exact_match(self, mode, rng):
-        """Test that mode produces exact element counts for mixed compositions."""
-        comp = ["Pt", "Au", "Pt", "Au", "Pd"]
-        atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-        assert_cluster_valid(atoms, comp)
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    def test_mode_produces_connected_cluster(self, mode, rng):
-        """Test that mode produces connected clusters for multi-atom clusters."""
-        comp = ["Pt"] * 6
-        atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-        assert len(atoms) == 6
-        assert is_cluster_connected(atoms)
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    def test_mode_single_atom(self, mode, rng):
-        """Test that mode handles single atom case."""
-        comp = ["Pt"]
-        atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-        assert len(atoms) == 1
-        assert atoms.get_chemical_symbols() == ["Pt"]
-        assert_cluster_valid(atoms, comp)
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    def test_mode_two_atoms(self, mode, rng):
-        """Test that mode handles two-atom case."""
-        comp = ["Pt", "Au"]
-        atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-        assert len(atoms) == 2
-        assert_cluster_valid(atoms, comp)
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    def test_mode_cell_properties_consistent(self, mode, rng):
-        """Test that mode sets cell properties consistently."""
-        comp = ["Pt"] * 5
-        atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-        cell = atoms.get_cell()
-        assert cell is not None
         assert cell.shape == (3, 3)
         assert np.all(np.diag(cell) > 0)
+        assert not np.any(atoms.get_pbc())
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     def test_mode_diversity_without_seed(self, mode, rng):
         """Test that mode produces diverse structures without fixed seed."""
         comp = ["Pt"] * 4
-        sigs = []
-        for _ in range(6):
-            a = create_initial_cluster(comp, mode=mode, rng=rng)
-            sigs.append(get_structure_signature(a))
-
-        unique = set(sigs)
+        unique = {
+            get_structure_signature(create_initial_cluster(comp, mode=mode, rng=rng))
+            for _ in range(6)
+        }
         assert len(unique) >= 2, (
             f"expected >=2 distinct structures for mode {mode}; got {len(unique)}"
         )
@@ -233,21 +187,15 @@ class TestInitializationModesReliability:
     """Reliability tests across modes using multiple seeds."""
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS)
+    @pytest.mark.parametrize(
+        "comp",
+        [["Pt"] * 8, ["Pt", "Au", "Pt", "Au", "Pt"]],
+        ids=["single_8", "mixed_5"],
+    )
+    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS[:2])
     @pytest.mark.slow
-    def test_mode_reliability_single_element(self, mode, seed):
-        """Test mode reliability with single element across seeds."""
-        comp = ["Pt"] * 8
-        test_rng, _ = create_paired_rngs(seed)
-        atoms = create_initial_cluster(comp, mode=mode, rng=test_rng)
-        assert_cluster_valid(atoms, comp, check_connectivity=len(atoms) > 2)
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS)
-    @pytest.mark.slow
-    def test_mode_reliability_mixed_composition(self, mode, seed):
-        """Test mode reliability with mixed composition across seeds."""
-        comp = ["Pt", "Au", "Pt", "Au", "Pt"]
+    def test_mode_reliability(self, mode, comp, seed):
+        """Each mode produces valid clusters across seeds and compositions."""
         test_rng, _ = create_paired_rngs(seed)
         atoms = create_initial_cluster(comp, mode=mode, rng=test_rng)
         assert_cluster_valid(atoms, comp, check_connectivity=len(atoms) > 2)

@@ -11,7 +11,6 @@ from ase import Atoms
 from ase.calculators.calculator import (
     Calculator,
 )
-from ase.constraints import FixBondLengths
 from ase.optimize import FIRE
 from scipy.optimize import linear_sum_assignment
 
@@ -24,6 +23,7 @@ from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
 )
+from scgo.metadata.atoms import set_tags
 from scgo.system_types import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -32,6 +32,7 @@ from scgo.ts_search.neb_checkpoint import (
     _clear_cached_energy_tags,
     attach_singlepoint_from_relax_output,
 )
+from scgo.ts_search.neb_endpoints import _align_fixbondlengths_to_reactant
 from scgo.ts_search.neb_surface import (
     _SYMMETRY_ROT_ATOL,
     _SYMMETRY_SHIFT_DUP_TOL_A,
@@ -49,8 +50,10 @@ from scgo.ts_search.neb_surface import (
     _shared_image_candidates,
     apply_inplane_symmetry,
     consistent_product_positions,
+    extract_fixbondlengths_pairs,
     inplane_symmetry_operations,
     symmetry_anchor_center,
+    unwrap_breaks_mic,
 )
 from scgo.utils.comparators import (
     ComparatorBlocks,
@@ -67,6 +70,7 @@ from scgo.utils.geometry_math import (
     kabsch_rotation as _kabsch_rotation,
 )
 from scgo.utils.helpers import (
+    extract_energy_from_atoms,
     perform_local_relaxation,
 )
 from scgo.utils.logging import (
@@ -81,6 +85,23 @@ logger = get_logger(__name__)
 
 _FROZEN_CORE_POLISH_STEPS: int = 80
 FROZEN_CORE_SNAP_TOL_A: float = 1e-4
+
+
+def _active_block_symbols(
+    atoms: Atoms,
+    blocks: ComparatorBlocks,
+    component_weights: dict[str, float] | None,
+) -> list[str]:
+    """Return chemical symbols of atoms belonging to positive-weight comparator blocks."""
+    all_syms = atoms.get_chemical_symbols()
+    weights = component_weights or {}
+    return [
+        all_syms[i]
+        for block in blocks.blocks
+        if float(weights.get(block.role, 1.0)) > 0.0
+        for i in block.indices
+        if 0 <= i < len(all_syms)
+    ] or all_syms
 
 
 def _build_distance_comparator(
@@ -172,16 +193,11 @@ def calculate_structure_similarity(
     is_auto_pcor = is_auto_sentinel(pair_cor_max, include_none=True)
 
     if blocks is not None:
-        active_syms_b: list[str] | None = None
-        if is_auto_pcor:
-            all_syms1 = atoms1.get_chemical_symbols()
-            active_syms_b = [
-                all_syms1[i]
-                for block in blocks.blocks
-                if float((component_weights or {}).get(block.role, 1.0)) > 0.0
-                for i in block.indices
-                if 0 <= i < len(all_syms1)
-            ] or all_syms1
+        active_syms_b = (
+            _active_block_symbols(atoms1, blocks, component_weights)
+            if is_auto_pcor
+            else None
+        )
         resolved_pair_cor = resolve_pair_cor_max(
             pair_cor_max, symbols=active_syms_b, ts_mode=True
         )
@@ -845,11 +861,7 @@ def _rematch_surface_same_species(
 ) -> np.ndarray:
     """Re-permute unconstrained same-species atoms in ``perm_mask`` to match ``reactant``."""
     out = np.asarray(positions, dtype=float).copy()
-    locked: set[int] = set()
-    for constraint in reactant.constraints:
-        if isinstance(constraint, FixBondLengths):
-            for pair in np.asarray(constraint.pairs, dtype=int):
-                locked.update(int(x) for x in pair)
+    locked = {idx for pair in extract_fixbondlengths_pairs(reactant) for idx in pair}
     idxs = [int(i) for i in np.flatnonzero(perm_mask) if int(i) not in locked]
     if len(idxs) < 2:
         return out
@@ -891,29 +903,12 @@ def _align_product_surface_pbc(
     prod_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     core_only_components: bool = False,
 ) -> tuple[np.ndarray, bool]:
-    """Align product to reactant using lattice images and in-plane transforms.
+    """Align product to reactant via energy-equivalent lattice images and slab symmetries.
 
-    **Single surface NEB alignment entry point.** Serial (:func:`find_transition_state`),
-    parallel (:func:`run_parallel_neb_search`), and :func:`interpolate_path` all route
-    slab/periodic endpoint prep through this helper (not mobile-only Kabsch).
-
-    Only energy-equivalent transforms are considered:
-    - one shared in-plane lattice image per bonded mobile component, ranked by
-      Cartesian displacement (minimum-image scores are blind to lattice shifts),
-    - per-atom minimum-image wrapping of lone adatoms,
-    - discrete slab-validated proper rotations and sub-supercell translations.
-
-    When ``n_core_mobile`` is set, lattice-image / rotation scoring uses the core
-    block while transforms still apply to all mobile atoms. When
-    ``core_only_components`` is True (deferred adsorbate matching), intact
-    components are computed only over the matched core atoms and unmatched
-    adsorbate atoms ride along with the core's net lattice shift.
-    Optional ``react_edges`` / ``prod_edges`` are precomputed MIC bonds (computed
-    when ``None``); pass ``prod_edges`` only if the product bond set is unchanged.
-
-    Returns:
-        ``(positions, used_symmetry_copy)`` where the flag is true only when the
-        winning candidate applied a non-identity discrete symmetry operation.
+    Single surface NEB alignment entry point: snaps each bonded mobile moiety
+    collectively onto one in-plane lattice image (lone adatoms keep per-atom
+    MIC) and evaluates discrete slab-validated proper rotations/sublattice
+    shifts. Returns ``(positions, used_symmetry_copy)``.
     """
     ref_pos = reactant.get_positions()
     cell = _cell_array(reactant.cell)
@@ -1082,8 +1077,13 @@ def _align_product_surface_pbc(
                     cell=cell,
                     pbc_mic=pbc_mic,
                     use_mic_cost=use_mic_cost,
-                    wrap_periodic_sheet=True,
+                    wrap_periodic_sheet=use_mic_cost,
                 )
+            pre_score_mean = (
+                prod_sym[score_mask].mean(axis=0)
+                if (wrap_periodic and ads_rider_mask is not None and np.any(score_mask))
+                else None
+            )
             prod_sym = _rematch_surface_same_species(
                 reactant,
                 prod_sym,
@@ -1093,6 +1093,9 @@ def _align_product_surface_pbc(
                 use_mic_cost=use_mic_cost,
                 wrap_periodic_sheet=wrap_periodic,
             )
+            if pre_score_mean is not None and ads_rider_mask is not None:
+                wrap_shift = prod_sym[score_mask].mean(axis=0) - pre_score_mean
+                prod_sym[ads_rider_mask] = prod_sym[ads_rider_mask] + wrap_shift
             cand_prod_edges = _mobile_bond_edge_set(
                 reactant,
                 mobile_idx,
@@ -1245,19 +1248,14 @@ def _rematch_gas_core_and_kabsch(
         fp_core, fp_nums = _permute_atoms_block_to_match(
             Atoms(numbers=nums_i, positions=ref_core),
             Atoms(numbers=nums_j[:n_core], positions=pos_j[:n_core]),
-            mic_cell=None,
-            mic_pbc=None,
         )
         if not np.allclose(fp_core, pos_j[:n_core], atol=1e-12):
-            fp_pos = pos_j.copy()
-            fp_all_nums = nums_j.copy()
-            fp_pos[:n_core] = fp_core
-            fp_all_nums[:n_core] = fp_nums
+            fp_pos, fp_all_nums = pos_j.copy(), nums_j.copy()
+            fp_pos[:n_core], fp_all_nums[:n_core] = fp_core, fp_nums
             seed_orders.append((fp_pos, fp_all_nums))
 
-    best_pos = pos_j
-    best_nums = nums_j
-    best_ssd = float("inf")
+    identity_order = np.arange(n_core)
+    best_pos, best_nums, best_ssd = pos_j, nums_j, float("inf")
     for base_p, base_n in seed_orders:
         c_prod0 = base_p[:n_core].mean(axis=0)
         prod_c0 = base_p[:n_core] - c_prod0
@@ -1268,40 +1266,26 @@ def _rematch_gas_core_and_kabsch(
             else np.diag([1.0, 1.0, -1.0])
         )
         for seed_rot in (rot_prop, rot_refl):
-            # Seed permutation from either proper or reflected frame, then apply ONLY
-            # proper SO(3) Kabsch rotations to original unreflected coordinates!
-            seeded_core = (base_p[:n_core] - c_prod0) @ seed_rot.T + c_ref
-            order, _ = _hungarian_species_order(
-                ref_core, seeded_core, nums_i, base_n[:n_core], squared=True
-            )
-            cand_pos = base_p.copy()
-            cand_nums = base_n.copy()
-            cand_pos[:n_core] = base_p[:n_core][order]
-            cand_nums[:n_core] = base_n[:n_core][order]
-            cand_pos = _align_product_kabsch_to_reactant(
-                reactant, cand_pos, n_slab=0, n_core_mobile=n_core
-            )
-            for _ in range(3):
-                next_order, _ = _hungarian_species_order(
-                    ref_core,
-                    cand_pos[:n_core],
-                    nums_i,
-                    cand_nums[:n_core],
-                    squared=True,
+            # Seed permutation from proper or reflected frame, then apply ONLY
+            # proper SO(3) Kabsch rotations to original unreflected coordinates.
+            cand_pos, cand_nums = base_p.copy(), base_n.copy()
+            query_core = (base_p[:n_core] - c_prod0) @ seed_rot.T + c_ref
+            for step in range(4):
+                order, _ = _hungarian_species_order(
+                    ref_core, query_core, nums_i, cand_nums[:n_core], squared=True
                 )
-                if np.array_equal(next_order, np.arange(n_core)):
+                if step > 0 and np.array_equal(order, identity_order):
                     break
-                cand_pos[:n_core] = cand_pos[:n_core][next_order]
-                cand_nums[:n_core] = cand_nums[:n_core][next_order]
+                cand_pos[:n_core] = cand_pos[:n_core][order]
+                cand_nums[:n_core] = cand_nums[:n_core][order]
                 cand_pos = _align_product_kabsch_to_reactant(
                     reactant, cand_pos, n_slab=0, n_core_mobile=n_core
                 )
+                query_core = cand_pos[:n_core]
             diff = cand_pos[:n_core] - ref_core
             ssd = float(np.sum(diff * diff))
             if ssd < best_ssd - 1e-12:
-                best_ssd = ssd
-                best_pos = cand_pos
-                best_nums = cand_nums
+                best_ssd, best_pos, best_nums = ssd, cand_pos, cand_nums
     return best_pos, best_nums
 
 
@@ -1318,17 +1302,7 @@ def _overlay_product_core(
     core_fp_i: np.ndarray | None = None,
     core_fp_j: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Permute product core onto reactant; Kabsch-overlay gas mobile atoms.
-
-    Shared by TS pairing and NEB endpoint prep. Layout is
-    ``[slab | core | adsorbate]``. Adsorbate atoms are not permuted. On a slab
-    they take the same lattice translation as the core. Gas adsorbates ride
-    the core Kabsch.
-
-    Gas (``n_slab == 0``): fingerprint correspondence, core-derived rigid
-    motion (translation if ``n_core == 1``), spatial rematch, re-Kabsch.
-    Slab: spatial match in the lab frame; no 3D Kabsch.
-    """
+    """Permute product core onto reactant and overlay mobile atoms (Kabsch gas / spatial slab)."""
     pos_j = np.asarray(pos_j, dtype=float).copy()
     nums_j = np.asarray(nums_j, dtype=int).copy()
     n_slab = max(0, int(n_slab))
@@ -1422,17 +1396,29 @@ def _pair_overlay_metrics(
 
     mic_cell, mic_pbc = _pair_mic_context(atoms_i, use_mic, n_slab=n_slab)
     pos_i = np.asarray(atoms_i.get_positions(), dtype=float)
-    overlay_extra: dict[str, Any] = {}
-    if fp_cache is not None and n_slab == 0 and n_core > 0 and n_core <= n_atoms:
-        for tag_key, src_atoms in (("core_fp_i", atoms_i), ("core_fp_j", atoms_j)):
-            ck = (id(src_atoms), 0, n_core)
-            cached_fp = fp_cache.get(ck)
-            if cached_fp is None:
-                cached_fp = _local_distance_fingerprints(
-                    src_atoms[:n_core], cell=mic_cell, pbc=mic_pbc
-                )
-                fp_cache[ck] = cached_fp
-            overlay_extra[tag_key] = cached_fp
+
+    def _cached_fp(
+        src_atoms: Atoms, block_atoms: Atoms, start: int, stop: int
+    ) -> np.ndarray | None:
+        if fp_cache is None:
+            return None
+        ck = (id(src_atoms), start, stop)
+        fp = fp_cache.get(ck)
+        if fp is None:
+            fp = _local_distance_fingerprints(block_atoms, cell=mic_cell, pbc=mic_pbc)
+            fp_cache[ck] = fp
+        return fp
+
+    core_fp_i = (
+        _cached_fp(atoms_i, atoms_i[:n_core], 0, n_core)
+        if (n_slab == 0 and 0 < n_core <= n_atoms)
+        else None
+    )
+    core_fp_j = (
+        _cached_fp(atoms_j, atoms_j[:n_core], 0, n_core)
+        if (n_slab == 0 and 0 < n_core <= n_atoms)
+        else None
+    )
 
     pos_j, nums_j = _overlay_product_core(
         atoms_i,
@@ -1443,7 +1429,8 @@ def _pair_overlay_metrics(
         mic_cell=mic_cell,
         mic_pbc=mic_pbc,
         max_lattice_shift=max_lattice_shift,
-        **overlay_extra,
+        core_fp_i=core_fp_i,
+        core_fp_j=core_fp_j,
     )
 
     def _mic_norms(dlt: np.ndarray) -> np.ndarray:
@@ -1473,36 +1460,34 @@ def _pair_overlay_metrics(
             cell=atoms_i.cell,
             pbc=atoms_i.pbc,
         )
-        ads_fp_i: np.ndarray | None = None
-        ads_fp_j: np.ndarray | None = None
-        if fp_cache is not None:
-            for src_atoms, block_atoms, is_i in (
-                (atoms_i, ads_i, True),
-                (atoms_j, ads_j, False),
-            ):
-                ak = (id(src_atoms), a0, a1)
-                fp = fp_cache.get(ak)
-                if fp is None:
-                    fp = _local_distance_fingerprints(
-                        block_atoms, cell=mic_cell, pbc=mic_pbc
-                    )
-                    fp_cache[ak] = fp
-                if is_i:
-                    ads_fp_i = fp
-                else:
-                    ads_fp_j = fp
         matched_ads, _matched_ads_nums = _permute_atoms_block_to_match(
             ads_i,
             ads_j,
             mic_cell=mic_cell,
             mic_pbc=mic_pbc,
-            fp1=ads_fp_i,
-            fp2=ads_fp_j,
+            fp1=_cached_fp(atoms_i, ads_i, a0, a1),
+            fp2=_cached_fp(atoms_j, ads_j, a0, a1),
         )
         hop = _mic_norms(matched_ads - pos_i[a0:a1])
         ads_hop = float(np.max(hop))
 
     return core_rms, ads_hop
+
+
+def _core_rms_against_reactant(
+    ref_pos: np.ndarray,
+    prod_pos: np.ndarray,
+    *,
+    n_slab: int,
+    n_core: int,
+    mic_cell: np.ndarray | None,
+    mic_pbc: np.ndarray | None,
+) -> float:
+    """Return core RMS displacement (MIC when periodic) between product and reactant."""
+    dlt = prod_pos[n_slab : n_slab + n_core] - ref_pos[n_slab : n_slab + n_core]
+    if mic_cell is not None and mic_pbc is not None:
+        dlt, _ = find_mic_fast(dlt, mic_cell, mic_pbc)
+    return float(np.sqrt(np.mean(np.sum(dlt * dlt, axis=1))))
 
 
 def align_and_polish_frozen_core_pair(
@@ -1517,11 +1502,11 @@ def align_and_polish_frozen_core_pair(
 
     When ``prod_ep`` came from a frozen-core GO database (``core_rms <= 1e-4 Å``),
     this snaps ``[n_slab : n_slab + n_core]`` to exact bit-identity with zero
-    force evaluations. When ``prod_ep`` came from a flexible-core database
-    (``core_rms > 1e-4 Å``), it snaps the core and runs a short constrained
-    adsorbate polish (up to 80 FIRE steps with ``[fixed_slab | core]`` frozen) so
-    the product endpoint is stationary on the frozen-core PES and carries an
-    updated ``scgo_frozen_core_product_energy`` reference energy.
+    force evaluations while preserving cached energy. When ``prod_ep`` came from
+    a flexible-core database (``core_rms > 1e-4 Å``), it snaps the core and runs
+    a short constrained adsorbate polish (up to 80 FIRE steps with
+    ``[fixed_slab | core]`` frozen) so the product endpoint is stationary on the
+    frozen-core PES and carries an updated ``scgo_frozen_core_product_energy``.
     """
     if not (
         neb_cfg.freeze_core_geometry
@@ -1535,11 +1520,14 @@ def align_and_polish_frozen_core_pair(
         return react_ep, prod_ep
 
     i0, i1 = n_slab_i, n_slab_i + n_core_i
+    orig_prod_pos = np.asarray(prod_ep.get_positions(), dtype=float)
+    orig_prod_nums = np.asarray(prod_ep.numbers, dtype=int)
+    cached_prod_energy = extract_energy_from_atoms(prod_ep)
     mic_cell, mic_pbc = _mic_matching_context(react_ep, n_slab=n_slab_i)
     pos_j, nums_j = _overlay_product_core(
         react_ep,
-        np.asarray(prod_ep.get_positions(), dtype=float),
-        np.asarray(prod_ep.numbers, dtype=int),
+        orig_prod_pos,
+        orig_prod_nums,
         n_slab=n_slab_i,
         n_core=n_core_i,
         mic_cell=mic_cell,
@@ -1547,10 +1535,14 @@ def align_and_polish_frozen_core_pair(
         max_lattice_shift=int(neb_cfg.neb_surface_max_lattice_shift),
     )
     ref_pos = np.asarray(react_ep.get_positions(), dtype=float)
-    dlt = pos_j[i0:i1] - ref_pos[i0:i1]
-    if mic_cell is not None and mic_pbc is not None:
-        dlt, _ = find_mic_fast(dlt, mic_cell, mic_pbc)
-    core_rms = float(np.sqrt(np.mean(np.sum(dlt * dlt, axis=1))))
+    core_rms = _core_rms_against_reactant(
+        ref_pos,
+        pos_j,
+        n_slab=n_slab_i,
+        n_core=n_core_i,
+        mic_cell=mic_cell,
+        mic_pbc=mic_pbc,
+    )
 
     fixed_slab = (
         _fixed_atom_mask(react_ep)[:n_slab_i]
@@ -1573,6 +1565,9 @@ def align_and_polish_frozen_core_pair(
     attach_core_fixatoms(prod_ep, n_slab=n_slab_i, n_core=n_core_i)
 
     if core_rms <= FROZEN_CORE_SNAP_TOL_A:
+        if cached_prod_energy is not None and math.isfinite(float(cached_prod_energy)):
+            e_f = float(cached_prod_energy)
+            set_tags(prod_ep, potential_energy=e_f, raw_score=-e_f)
         return react_ep, prod_ep
 
     _clear_cached_energy_tags(prod_ep)
@@ -1650,3 +1645,239 @@ def _reorder_product_to_match_reactant(
     product.set_positions(product.get_positions()[mapping], apply_constraint=False)
     product.numbers = product.numbers[mapping]
     return product.get_positions()
+
+
+def align_endpoints_for_interpolation(
+    a1_copy: Atoms,
+    a2_copy: Atoms,
+    *,
+    n_slab: int = 0,
+    n_core_mobile: int | None = None,
+    n_adsorbate_mobile: int | None = None,
+    adsorbate_fragment_lengths: list[int] | None = None,
+    surface_cell_remap: bool = True,
+    neb_surface_max_lattice_shift: int = 1,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+    allow_symmetry_copies: bool = True,
+    freeze_core_geometry: bool = False,
+    align_fn: Callable[..., tuple[np.ndarray, bool]] = align_product_for_neb,
+) -> bool:
+    """Align ``a2_copy`` onto ``a1_copy`` in-place and return ``moiety_breaks_mic``."""
+    orig_a2_pos = a2_copy.get_positions().copy()
+    orig_a2_nums = a2_copy.numbers.copy()
+    orig_a2_cell = _cell_array(a2_copy.cell).copy()
+
+    n_slab_i = int(n_slab)
+    n_atom = len(a1_copy)
+    surface_pbc = _requires_surface_pbc_alignment(a1_copy, n_slab=n_slab_i)
+    mic_cell, mic_pbc = _mic_matching_context(a1_copy, n_slab=n_slab_i)
+    mobile_a1: list[int] = []
+    if surface_pbc:
+        anchor_a1 = set(range(n_slab_i)) | extract_fixatoms_indices(a1_copy)
+        mobile_a1 = [idx for idx in range(n_atom) if idx not in anchor_a1]
+        if len(mobile_a1) >= 2:
+            compacted_r = _compact_bonded_positions(
+                a1_copy[mobile_a1],
+                pbc=_pbc_for_mic_alignment(a1_copy.pbc),
+                connectivity_factor=connectivity_factor,
+            )
+            r_pos = a1_copy.get_positions().copy()
+            if bool(np.any(np.abs(compacted_r - r_pos[mobile_a1]) > 1e-8)):
+                r_pos[mobile_a1] = compacted_r
+                a1_copy.set_positions(r_pos, apply_constraint=False)
+                _clear_cached_energy_tags(a1_copy)
+        react_edges: set[tuple[int, int]] | None = _mobile_bond_edge_set(
+            a1_copy, mobile_a1, connectivity_factor, use_mic=True
+        )
+    else:
+        react_edges = None
+
+    align_kw: dict[str, Any] = {
+        "n_slab": n_slab_i,
+        "surface_cell_remap": surface_cell_remap,
+        "surface_max_lattice_shift": neb_surface_max_lattice_shift,
+        "allow_symmetry_copies": allow_symmetry_copies,
+        "connectivity_factor": connectivity_factor,
+        "react_edges": react_edges,
+    }
+    used_symmetry_copy = False
+    if (
+        n_core_mobile is not None
+        and n_adsorbate_mobile is not None
+        and n_slab_i + int(n_core_mobile) + int(n_adsorbate_mobile) == n_atom
+    ):
+        n_core_b, n_ads_b = int(n_core_mobile), int(n_adsorbate_mobile)
+        if n_core_b == 0:
+            _match_adsorbate_block(
+                a1_copy,
+                a2_copy,
+                n_slab_i,
+                0,
+                n_ads_b,
+                mic_cell=mic_cell,
+                mic_pbc=mic_pbc,
+                adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+            )
+            if surface_pbc:
+                pos_j, used_symmetry_copy = align_fn(
+                    a1_copy, a2_copy.get_positions(), n_core_mobile=0, **align_kw
+                )
+                a2_copy.set_positions(pos_j, apply_constraint=False)
+        else:
+            core_sl = slice(n_slab_i, n_slab_i + n_core_b)
+            core_already_aligned = (
+                freeze_core_geometry
+                and np.array_equal(a2_copy.numbers[core_sl], a1_copy.numbers[core_sl])
+                and _core_rms_against_reactant(
+                    a1_copy.get_positions(),
+                    a2_copy.get_positions(),
+                    n_slab=n_slab_i,
+                    n_core=n_core_b,
+                    mic_cell=mic_cell,
+                    mic_pbc=mic_pbc,
+                )
+                <= FROZEN_CORE_SNAP_TOL_A
+            )
+            if core_already_aligned:
+                pos_j = a2_copy.get_positions().copy()
+                nums_j = np.asarray(a2_copy.numbers, dtype=int).copy()
+            else:
+                pos_j, nums_j = _overlay_product_core(
+                    a1_copy,
+                    a2_copy.get_positions(),
+                    np.asarray(a2_copy.numbers, dtype=int),
+                    n_slab=n_slab_i,
+                    n_core=n_core_b,
+                    mic_cell=mic_cell,
+                    mic_pbc=mic_pbc,
+                    max_lattice_shift=neb_surface_max_lattice_shift,
+                )
+            if surface_pbc and not freeze_core_geometry:
+                pos_j, used_symmetry_copy = align_fn(
+                    a1_copy,
+                    pos_j,
+                    n_core_mobile=n_core_b,
+                    core_only_components=True,
+                    **align_kw,
+                )
+            if freeze_core_geometry:
+                pos_j = pos_j.copy()
+                pos_j[core_sl] = a1_copy.get_positions()[core_sl]
+            a2_copy.set_positions(pos_j, apply_constraint=False)
+            a2_copy.numbers = nums_j
+            _match_adsorbate_block(
+                a1_copy,
+                a2_copy,
+                n_slab_i,
+                n_core_b,
+                n_ads_b,
+                mic_cell=mic_cell,
+                mic_pbc=mic_pbc,
+                adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+            )
+            if surface_pbc and n_ads_b > 0:
+                ads_mask = np.zeros(n_atom, dtype=bool)
+                ads_mask[n_slab_i + n_core_b : n_slab_i + n_core_b + n_ads_b] = True
+                anchor_mask = _anchor_mask(
+                    a1_copy, n_slab=n_slab_i, fixed_mask=_fixed_atom_mask(a1_copy)
+                )
+                pbc_mic_arr = _pbc_for_mic_alignment(a1_copy.pbc)
+                axis_a, axis_b = _inplane_periodic_axes(pbc_mic_arr)
+                ads_components = _mobile_intact_components(
+                    a1_copy,
+                    a2_copy.get_positions(),
+                    mobile_mask=ads_mask,
+                    connectivity_factor=connectivity_factor,
+                    react_edges=react_edges,
+                )
+                a2_copy.set_positions(
+                    _collective_mobile_lattice_snap(
+                        a1_copy.get_positions(),
+                        a2_copy.get_positions(),
+                        _cell_array(a1_copy.cell),
+                        pbc_mic_arr,
+                        ads_components,
+                        axis_a=axis_a,
+                        axis_b=axis_b,
+                        max_shift=neb_surface_max_lattice_shift,
+                        enable_cell_remap=surface_cell_remap,
+                        score_mask=ads_mask,
+                        anchor_mask=anchor_mask,
+                    ),
+                    apply_constraint=False,
+                )
+    else:
+        pos_j = _reorder_product_to_match_reactant(
+            a1_copy,
+            a2_copy,
+            n_slab=n_slab_i,
+            max_lattice_shift=neb_surface_max_lattice_shift,
+        )
+        pos_j, used_symmetry_copy = align_fn(
+            a1_copy, pos_j, n_core_mobile=n_core_mobile, **align_kw
+        )
+        if not surface_pbc:
+            n_fit = (
+                int(n_core_mobile)
+                if n_core_mobile is not None and int(n_core_mobile) > 0
+                else n_atom
+            )
+            pos_j, nums_j = _rematch_gas_core_and_kabsch(
+                a1_copy,
+                pos_j,
+                np.asarray(a2_copy.numbers, dtype=int),
+                n_core=n_fit,
+                include_fingerprint_seed=False,
+            )
+            a2_copy.numbers = nums_j
+        a2_copy.set_positions(pos_j, apply_constraint=False)
+
+    if surface_pbc:
+        a2_copy.set_cell(a1_copy.cell)
+        a2_copy.pbc = a1_copy.pbc
+
+    # Unwrap mobile atoms into reactant's continuous R^3 frame so linear seeding
+    # never splits intact moieties across PBC, while intra-image IDPP stays periodic.
+    pre_unwrap = a2_copy.get_positions().copy()
+    unwrapped = consistent_product_positions(
+        a1_copy,
+        pre_unwrap,
+        n_slab=n_slab_i,
+        connectivity_factor=connectivity_factor,
+        max_lattice_shift=int(neb_surface_max_lattice_shift),
+        react_edges=react_edges,
+    )
+    moiety_unwrapped = bool(np.any(np.abs(unwrapped - pre_unwrap) > 1e-8))
+    if moiety_unwrapped:
+        a2_copy.set_positions(unwrapped, apply_constraint=False)
+        a2_copy.info["scgo_moiety_unwrapped"] = True
+
+    # Check ALL aligned mobile atoms on surface_pbc directly (including moieties
+    # already placed outside the MIC Voronoi cell by _align_product_surface_pbc).
+    moiety_breaks_mic = False
+    if surface_pbc and mobile_a1:
+        moiety_breaks_mic = unwrap_breaks_mic(
+            a1_copy.get_positions()[mobile_a1],
+            a2_copy.get_positions()[mobile_a1],
+            cell=a1_copy.cell,
+            pbc=a1_copy.pbc,
+        )
+        if moiety_breaks_mic:
+            a2_copy.info["scgo_moiety_breaks_mic"] = True
+    if used_symmetry_copy:
+        a2_copy.info["scgo_symmetry_copy"] = True
+
+    a2_transformed = (
+        used_symmetry_copy
+        or moiety_unwrapped
+        or not np.array_equal(a2_copy.numbers, orig_a2_nums)
+        or not np.allclose(a2_copy.get_positions(), orig_a2_pos, atol=1e-12)
+        or not np.allclose(_cell_array(a2_copy.cell), orig_a2_cell, atol=1e-12)
+    )
+    if a2_transformed:
+        _clear_cached_energy_tags(a2_copy)
+    if a1_copy.constraints and a2_copy.constraints:
+        _align_fixbondlengths_to_reactant(a2_copy, a1_copy.constraints)
+    return moiety_breaks_mic

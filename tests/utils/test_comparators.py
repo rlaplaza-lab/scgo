@@ -89,66 +89,34 @@ def test_resolve_structure_mic_gas_vs_surface() -> None:
 # --- Composition mismatch handling -------------------------------------------
 
 
-def test_looks_like_false_for_same_elements_different_counts() -> None:
-    """Au2Pt vs AuPt2: same element set, different counts -> not similar."""
-    a1 = Atoms("Au2Pt", positions=POSITIONS)
-    a2 = Atoms("AuPt2", positions=POSITIONS)
+@pytest.mark.parametrize(
+    ("s1", "s2"),
+    [("Au2Pt", "AuPt2"), ("Pt3", "Au3")],
+)
+def test_looks_like_false_for_mismatched_compositions(s1: str, s2: str) -> None:
+    """Mismatched compositions return False and (inf, inf) instead of raising."""
     comp = PureInteratomicDistanceComparator()
-
+    a1, a2 = Atoms(s1, positions=POSITIONS), Atoms(s2, positions=POSITIONS)
     assert comp.looks_like(a1, a2) is False
-
     cum_diff, max_diff = comp.get_differences(a1, a2)
-    assert math.isinf(cum_diff)
-    assert math.isinf(max_diff)
+    assert math.isinf(cum_diff) and math.isinf(max_diff)
 
 
-def test_looks_like_false_for_disjoint_elements() -> None:
-    """Pt3 vs Au3 (disjoint elements) returns False instead of raising."""
-    a1 = Atoms("Pt3", positions=POSITIONS)
-    a2 = Atoms("Au3", positions=POSITIONS)
+def test_same_composition_and_mixed_pool_dedup() -> None:
+    """Identical/distinct same-composition verdicts and mixed-composition pool dedup."""
     comp = PureInteratomicDistanceComparator()
-
-    assert comp.looks_like(a1, a2) is False
-
-
-def test_same_composition_comparison_still_works() -> None:
-    """Identical / distinct same-composition structures keep their verdicts."""
     a1 = Atoms("Au2Pt", positions=POSITIONS)
-    same = a1.copy()
-    different = Atoms(
-        "Au2Pt", positions=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [2.5, 4.3, 0.0]]
-    )
-    comp = PureInteratomicDistanceComparator()
+    diff = Atoms("Au2Pt", positions=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [2.5, 4.3, 0.0]])
+    assert bool(comp.looks_like(a1, a1.copy())) is True
+    assert bool(comp.looks_like(a1, diff)) is False
 
-    assert bool(comp.looks_like(a1, same)) is True
-    assert bool(comp.looks_like(a1, different)) is False
-
-
-def test_ga_style_population_dedup_does_not_crash() -> None:
-    """GA-style looks_like over a mixed-composition pool must not raise."""
     pool = [
-        Atoms("Au2Pt", positions=POSITIONS),
-        Atoms("AuPt2", positions=POSITIONS),
-        Atoms("Pt3", positions=POSITIONS),
-        Atoms("Au2Pt", positions=POSITIONS),
+        Atoms(sym, positions=POSITIONS) for sym in ("Au2Pt", "AuPt2", "Pt3", "Au2Pt")
     ]
-    for i, atoms in enumerate(pool):
-        atoms.info["confid"] = i
-
-    comp = PureInteratomicDistanceComparator()
-
-    def _count_matches(a: Atoms) -> int:
-        n = 0
-        for b in pool:
-            if a.info.get("confid") == b.info.get("confid"):
-                continue
-            if comp.looks_like(a, b):
-                n += 1
-        return n
-
-    counts = [_count_matches(a) for a in pool]
-
-    # Only the two identical Au2Pt entries match each other.
+    counts = [
+        sum(1 for j, b in enumerate(pool) if j != i and comp.looks_like(a, b))
+        for i, a in enumerate(pool)
+    ]
     assert counts == [1, 0, 0, 1]
 
 
@@ -470,40 +438,55 @@ def _shift_middle_atom_zero_sum(atoms: Atoms) -> None:
     assert float(pos.sum()) == pytest.approx(coord_sum)
 
 
-def test_sorted_dist_cache_invalidates_zero_sum_inplace_edit() -> None:
+def test_caches_invalidate_on_zero_sum_inplace_edit() -> None:
     atoms = _pt4_cluster()
     first = get_sorted_dist_list(atoms)
+    blocks = ComparatorBlocks.from_ranges([("deposit", 0, len(atoms))])
+    first_blk = get_block_distance_units(atoms, mic=False, blocks=blocks)
     _shift_middle_atom_zero_sum(atoms)
+
     refreshed = get_sorted_dist_list(atoms)
     assert refreshed is not first
     forced = _compute_sorted_dist_list(atoms, mic=False)
     assert set(refreshed) == set(forced)
-    for elem in forced:
-        assert np.allclose(refreshed[elem], forced[elem])
+    for k in forced:
+        assert np.allclose(refreshed[k], forced[k])
+
+    refreshed_blk = get_block_distance_units(atoms, mic=False, blocks=blocks)
+    assert refreshed_blk is not first_blk
+    forced_blk = _compute_block_distance_units(atoms, False, blocks)
+    assert set(refreshed_blk) == set(forced_blk)
+    for k in forced_blk:
+        assert np.allclose(refreshed_blk[k], forced_blk[k])
 
 
-def test_block_distance_cache_invalidates_zero_sum_inplace_edit() -> None:
-    atoms = _pt4_cluster()
-    blocks = ComparatorBlocks.from_ranges([("deposit", 0, len(atoms))])
-    first = get_block_distance_units(atoms, mic=False, blocks=blocks)
-    _shift_middle_atom_zero_sum(atoms)
-    refreshed = get_block_distance_units(atoms, mic=False, blocks=blocks)
-    assert refreshed is not first
-    forced = _compute_block_distance_units(atoms, False, blocks)
-    assert set(refreshed) == set(forced)
-    for key in forced:
-        assert np.allclose(refreshed[key], forced[key])
-
-
-def test_heteronuclear_gas_cluster_comparator_detects_cross_element_moves() -> None:
+@pytest.mark.parametrize(
+    ("formula", "positions", "moves", "min_max_diff"),
+    [
+        (
+            "PtPdCoAg",
+            [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]],
+            [(3, 2, 11.5)],
+            5.0,
+        ),
+        (
+            "Pt2CoPd",
+            [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.2, 2.0, 0.0], [1.2, 0.0, 2.0]],
+            [(2, 1, 8.0), (3, 2, 8.0)],
+            3.0,
+        ),
+    ],
+)
+def test_heteronuclear_gas_cluster_comparator_detects_cross_element_moves(
+    formula: str,
+    positions: list[list[float]],
+    moves: list[tuple[int, int, float]],
+    min_max_diff: float,
+) -> None:
     """Non-block production comparator distinguishes heteronuclear geometries (F1)."""
     from scgo.algorithms.search_context import resolve_run_uniqueness_comparator
 
-    # All-singleton heteronuclear cluster
-    a1 = Atoms(
-        "PtPdCoAg",
-        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]],
-    )
+    a1 = Atoms(formula, positions=positions)
     comp, _settings, blocks = resolve_run_uniqueness_comparator(
         system_type="gas_cluster",
         n_atoms=len(a1),
@@ -520,39 +503,11 @@ def test_heteronuclear_gas_cluster_comparator_detects_cross_element_moves() -> N
     )
     assert blocks is None
     a2 = a1.copy()
-    a2.positions[3, 2] = 11.5
+    for atom_idx, axis, val in moves:
+        a2.positions[atom_idx, axis] = val
     assert comp.looks_like(a1, a2) is False
     cum_diff, max_diff = comp.get_differences(a1, a2)
-    assert cum_diff > 0.0
-    assert max_diff > 5.0
-
-    # Partial-singleton cluster with identical homonuclear Pt-Pt distance
-    b1 = Atoms(
-        "Pt2CoPd",
-        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.2, 2.0, 0.0], [1.2, 0.0, 2.0]],
-    )
-    comp_b, _, blocks_b = resolve_run_uniqueness_comparator(
-        system_type="gas_cluster",
-        n_atoms=len(b1),
-        surface_config=None,
-        adsorbate_definition=None,
-        comparator_tol=0.05,
-        comparator_pair_cor_max="auto",
-        comparator_component_weights=None,
-        comparator_cross_weight=1.0,
-        comparator_n_top=None,
-        effective_n_top=len(b1),
-        mic=False,
-        symbols=b1.get_chemical_symbols(),
-    )
-    assert blocks_b is None
-    b2 = b1.copy()
-    b2.positions[2, 1] = 8.0
-    b2.positions[3, 2] = 8.0
-    assert comp_b.looks_like(b1, b2) is False
-    b_cum, b_max = comp_b.get_differences(b1, b2)
-    assert b_cum > 0.0
-    assert b_max > 3.0
+    assert cum_diff > 0.0 and max_diff > min_max_diff
 
 
 def test_comparator_parameter_guards_and_dedup_cache_marker_strip() -> None:

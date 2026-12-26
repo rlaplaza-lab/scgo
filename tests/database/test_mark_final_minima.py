@@ -334,3 +334,48 @@ def test_mark_final_minima_empty_db_paths_and_missing_paths_no_orphan(
     )
     assert missing_summary["rows_updated"] == 0
     assert not missing_db.exists()
+
+
+def test_mark_final_minima_deduplicates_duplicate_row_id_entries(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    """Duplicate entries resolving to the same DB row keep the first rank/filename and count once."""
+    db_path = tmp_path / "dup_entries.db"
+    with connect(str(db_path)) as db:
+        db.write(
+            pt2_atoms,
+            relaxed=True,
+            key_value_pairs={
+                "run_id": "run_dup",
+                "raw_score": 5.0,
+                "final_id": "fid-same",
+            },
+        )
+    stamp_db(db_path)
+
+    tagged = pt2_atoms.copy()
+    set_tags(tagged, run_id="run_dup")
+    summary = mark_final_minima_in_db(
+        [
+            {
+                "atoms": tagged,
+                "final_id": "fid-same",
+                "rank": 1,
+                "final_written": "rank1.xyz",
+            },
+            {
+                "atoms": tagged,
+                "final_id": "fid-same",
+                "rank": 2,
+                "final_written": "rank2_dup.xyz",
+            },
+        ],
+        base_dir=tmp_path,
+        db_paths=[db_path],
+    )
+    assert summary["rows_updated"] == 1
+    assert summary["details"] == {str(db_path): 1}
+    kvps = list(_iter_system_kvps(db_path))
+    assert len(kvps) == 1
+    assert kvps[0]["final_rank"] == 1
+    assert kvps[0]["final_written"] == "rank1.xyz"

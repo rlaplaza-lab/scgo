@@ -24,6 +24,15 @@ _MLIP_STACKS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
 )
 
 
+def missing_mlip_extra_msg(pkg: str, extra: str) -> str:
+    """Build a consistent missing-dependency error message for an MLIP extra."""
+    others = " or ".join(f"[{key}]" for key, *_ in _MLIP_STACKS if key != extra)
+    return (
+        f"{pkg} is not installed. Install with: pip install 'scgo[{extra}]' "
+        f"(do not combine with the {others} extras in the same environment)."
+    )
+
+
 _TORCH_WEIGHTS_ONLY_ENV_KEYS: tuple[str, ...] = (
     "TORCH_FORCE_WEIGHTS_ONLY_LOAD",
     "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD",

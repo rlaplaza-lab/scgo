@@ -154,21 +154,23 @@ def build_blmin_from_zs(
     return out
 
 
+def symbols_to_atomic_numbers(symbols: Iterable[str]) -> list[int]:
+    """Convert element symbols to atomic numbers, raising on unknown symbols."""
+    zs: list[int] = []
+    for s in symbols:
+        sym = str(s)
+        z = atomic_numbers.get(sym)
+        if z is None:
+            raise SCGOValidationError(f"Unknown element symbol: {sym!r}")
+        zs.append(int(z))
+    return zs
+
+
 def build_blmin(
     symbols: Iterable[str], ratio: float = BLMIN_RATIO_DEFAULT
 ) -> dict[tuple[int, int], float]:
     """Build an ASE-compatible blmin table for the given element symbols."""
-    zs: list[int] = []
-    for s in symbols:
-        sym = str(s)
-        try:
-            z = atomic_numbers[sym]
-        except KeyError as exc:
-            raise SCGOValidationError(
-                f"Unknown element symbol: {sym}. Could not build blmin table."
-            ) from exc
-        zs.append(z)
-    return build_blmin_from_zs(zs, ratio)
+    return build_blmin_from_zs(symbols_to_atomic_numbers(symbols), ratio)
 
 
 def covalent_radii_array(symbols: Sequence[str]) -> np.ndarray:

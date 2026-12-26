@@ -46,6 +46,7 @@ from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    effective_clash_factor,
 )
 
 _MIN_CORE_RMS = 0.09
@@ -107,7 +108,7 @@ def _solve_clash_free_linear_step(
     _radii, iu, ju, r_sum = pair_radii_and_sums(zs)
     dx = x0[iu] - x0[ju]
     dv = v[iu] - v[ju]
-    d_min_sq = (r_sum * float(clash_ratio)) ** 2
+    d_min_sq = (r_sum * effective_clash_factor(float(clash_ratio))) ** 2
 
     a = np.sum(dv * dv, axis=1)
     b = np.sum(dx * dv, axis=1)

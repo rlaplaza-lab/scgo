@@ -199,32 +199,10 @@ def build_point_group_representation(
         )
         return rep, pos.copy()
 
-    sym_pos: np.ndarray | None = None
-    try:
-        out = molsymm.symmetrize(
-            zs,
-            np.asfortranarray(pos, dtype=np.float64),
-            pg,
-            primary=tol_f,
-        )
-        sym_pos = np.asarray(out.positions, dtype=np.float64)
-    except RuntimeError:
-        # Linear cores (Dinfh / Cinfv) legitimately contain finite axial subgroups
-        # (e.g. D2h, C2v) that molsymm.symmetrize omits from its subgroup table;
-        # fall through to molsymm.analyze on ``pos`` to check linear fallback.
-        pass
-
-    if sym_pos is not None and pg in ("Cinfv", "Dinfh"):
-        lin_rep = _linear_group_representation(zs, sym_pos, pg, tol_f)
-        if lin_rep is None:
-            return None
-        return lin_rep, sym_pos
-
-    probe_pos = sym_pos if sym_pos is not None else pos
     try:
         analysis = molsymm.analyze(
             zs,
-            np.asfortranarray(probe_pos, dtype=np.float64),
+            np.asfortranarray(pos, dtype=np.float64),
             primary=tol_f,
         )
     except RuntimeError:
@@ -232,16 +210,36 @@ def build_point_group_representation(
 
     detected = normalize_point_group(str(analysis.point_group))
     if detected in ("Cinfv", "Dinfh") and contains_required_point_group(detected, pg):
-        lin_rep = _linear_group_representation(zs, probe_pos, detected, tol_f)
+        target_lin = pg if pg in ("Cinfv", "Dinfh") else detected
+        if target_lin != pg:
+            logger.debug(
+                "build_point_group_representation: linear geometry detected as %s "
+                "(requested %s); engaging linear supergroup lock.",
+                target_lin,
+                pg,
+            )
+        lin_rep = _linear_group_representation(zs, pos, target_lin, tol_f)
         if lin_rep is not None:
-            return lin_rep, lin_rep.project_positions(probe_pos)
+            return lin_rep, lin_rep.project_positions(pos)
+        try:
+            _rms, raw_lin = analysis.symmetrize()
+            lin_pos = np.asarray(raw_lin, dtype=np.float64)
+        except RuntimeError:
+            return None
+        lin_rep = _linear_group_representation(zs, lin_pos, target_lin, tol_f)
+        if lin_rep is not None:
+            return lin_rep, lin_rep.project_positions(lin_pos)
         return None
-    if sym_pos is None:
+    if pg in ("Cinfv", "Dinfh"):
         return None
 
     try:
         _select_point_group_on_analysis(analysis, pg)
+        _rms, raw_sym_pos = analysis.symmetrize()
     except (RuntimeError, SCGOValidationError):
+        return None
+    sym_pos = np.asarray(raw_sym_pos, dtype=np.float64)
+    if sym_pos.shape != (n, 3) or not np.all(np.isfinite(sym_pos)):
         return None
 
     ops, center = world_group_ops_and_center(analysis, sym_pos)

@@ -13,6 +13,9 @@ Design note:
 
 from __future__ import annotations
 
+import sys
+from typing import Any
+
 from ase.calculators.calculator import Calculator
 
 from scgo.constants import normalize_calculator_name
@@ -21,6 +24,63 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.utils.mlip_extras import is_module_available
+
+_TORCH_OR_MLIP_MODULE_PREFIXES: tuple[str, ...] = (
+    "torch",
+    "torch_sim",
+    "mace",
+    "fairchem",
+    "metatomic",
+    "upet",
+    "sevenn",
+    "chgnet",
+    "orb_models",
+    "mattersim",
+    "nequip",
+    "allegro",
+    "scgo.calculators.mace_helpers",
+    "scgo.calculators.uma_helpers",
+    "scgo.calculators.upet_helpers",
+    "scgo.calculators.torchsim_helpers",
+    "scgo.calculators.dispersion",
+)
+
+
+def is_gpu_or_torch_calculator(calculator: Calculator) -> bool:
+    """Return True when ``calculator`` is GPU- or PyTorch/MLIP-backed."""
+    torch_mod = sys.modules.get("torch")
+    nn_module = (
+        getattr(getattr(torch_mod, "nn", None), "Module", None)
+        if torch_mod is not None
+        else None
+    )
+    seen: set[int] = set()
+    cur: Any = calculator
+    while cur is not None and id(cur) not in seen and len(seen) < 8:
+        seen.add(id(cur))
+        mod = getattr(type(cur), "__module__", "") or ""
+        if any(
+            mod == prefix or mod.startswith(f"{prefix}.")
+            for prefix in _TORCH_OR_MLIP_MODULE_PREFIXES
+        ):
+            return True
+        for attr in ("device", "_device"):
+            dev = getattr(cur, attr, None)
+            if dev is not None:
+                dev_s = str(dev).strip().lower()
+                if any(tok in dev_s for tok in ("cuda", "mps", "gpu", "xpu")):
+                    return True
+        if nn_module is not None:
+            for attr in ("model", "predictor"):
+                if isinstance(getattr(cur, attr, None), nn_module):
+                    return True
+            models = getattr(cur, "models", None)
+            if isinstance(models, (list, tuple)) and any(
+                isinstance(m, nn_module) for m in models
+            ):
+                return True
+        cur = getattr(cur, "_inner", None)
+    return False
 
 
 def _normalized_name_supports_torchsim_batched_neb(normalized_name: str) -> bool:

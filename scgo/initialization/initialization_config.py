@@ -110,9 +110,6 @@ SEED_COMBINATION_STRATEGY_COUNT = (
     5  # 0=Boltzmann, 1=low-energy, 2=high-energy, 3=mid-energy, 4=random
 )
 
-# Number of growth order strategies available
-GROWTH_ORDER_STRATEGY_COUNT = 6  # 0=random, 1=by_element, 2=alternating, 3=size_based, 4=element_clustering, 5=composition_balance
-
 # Metropolis allocation scaling parameters
 # These control logarithmic scaling for strategy allocation
 TEMPLATE_BASE_PCT = 0.10  # Base percentage for template allocation

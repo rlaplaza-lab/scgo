@@ -35,11 +35,7 @@ def validate_combined_cluster_structure(
     check_connectivity: bool = True,
     use_mic: bool = False,
 ) -> tuple[bool, str]:
-    """Validate core + adsorbate structure (clashes and connectivity).
-
-    Public alias of ``validate_cluster_structure`` in
-    ``scgo.initialization.geometry_helpers``.
-    """
+    """Validate core + adsorbate structure (alias of ``validate_cluster_structure``)."""
     return validate_cluster_structure(
         atoms,
         min_distance_factor,

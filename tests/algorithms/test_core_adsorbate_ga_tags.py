@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
-from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
 from scgo.algorithms.ga_operators import (
     create_ga_pairing,
@@ -18,6 +17,7 @@ from scgo.algorithms.partition_metadata import (
 )
 from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
 from scgo.system_types import AdsorbateDefinition
+from tests.helpers import blmin_for_atoms
 
 
 def test_apply_mobile_core_ads_tags() -> None:
@@ -201,14 +201,10 @@ def test_create_mutation_operators_two_block_tags_omit_distort() -> None:
         adsorbate_fragment_lengths=[2],
     )
     tmpl = Atoms(symbols=comp, positions=np.zeros((4, 3)), pbc=False)
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, list({int(z) for z in tmpl.get_atomic_numbers()})),
-        ratio_of_covalent_radii=0.7,
-    )
     ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=4,
-        blmin=blmin,
+        blmin=blmin_for_atoms(tmpl),
         rng=np.random.default_rng(0),
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
@@ -227,14 +223,10 @@ def test_create_mutation_operators_freeze_omits_ads_distort_ops() -> None:
         adsorbate_fragment_lengths=[2, 2],
     )
     tmpl = Atoms(symbols=comp, positions=np.zeros((6, 3)), pbc=False)
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, list({int(z) for z in tmpl.get_atomic_numbers()})),
-        ratio_of_covalent_radii=0.7,
-    )
     _ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=6,
-        blmin=blmin,
+        blmin=blmin_for_atoms(tmpl),
         rng=np.random.default_rng(1),
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,

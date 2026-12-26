@@ -170,8 +170,8 @@ def get_or_compute_surface_site_candidates(
 
 def _core_to_analysis_frame(
     core: Atoms, *, tol: float
-) -> tuple[list[np.ndarray], Callable[[np.ndarray], np.ndarray]] | None:
-    """Return ``(operations, to_frame)`` for ``core``, or ``None`` if C1/failed."""
+) -> tuple[list[np.ndarray], np.ndarray, np.ndarray] | None:
+    """Return ``(operations, center, q_mat)`` for ``core``, or ``None`` if C1/failed."""
     zs = [int(_symbol_to_z[s]) for s in core.get_chemical_symbols()]
     pos = np.asarray(core.get_positions(), dtype=np.float64)
     try:
@@ -191,7 +191,7 @@ def _core_to_analysis_frame(
         return None
     q_mat, center = fit_world_frame(frame, pos)
     ops = [np.asarray(R, dtype=np.float64) for R in analysis.operations]
-    return ops, lambda x: (x - center) @ q_mat
+    return ops, center, q_mat
 
 
 def dedupe_sites_by_point_group_orbits(
@@ -209,7 +209,7 @@ def dedupe_sites_by_point_group_orbits(
     mapped = _core_to_analysis_frame(core, tol=tol)
     if mapped is None:
         return sites
-    ops, to_frame = mapped
+    ops, center, q_mat = mapped
     ops_arr = np.asarray(ops, dtype=np.float64)  # (|G|, 3, 3)
     match_tol_sq = (float(tol) * 10.0) ** 2
 
@@ -218,16 +218,23 @@ def dedupe_sites_by_point_group_orbits(
         if not candidates:
             continue
         kept: list[SurfaceSiteCandidate] = []
-        seen_buf = np.empty((len(candidates), 3), dtype=np.float64)
+        seen_anchor = np.empty((len(candidates), 3), dtype=np.float64)
+        seen_normal = np.empty((len(candidates), 3), dtype=np.float64)
         n_seen = 0
         for cand in candidates:
-            anchor_f = to_frame(np.asarray(cand.anchor, dtype=np.float64))
-            orbit = np.einsum("gij,j->gi", ops_arr, anchor_f)  # (|G|, 3)
+            anchor_f = (np.asarray(cand.anchor, dtype=np.float64) - center) @ q_mat
+            normal_f = normalize_or(np.asarray(cand.normal, dtype=np.float64)) @ q_mat
+            anchor_orbit = np.einsum("gij,j->gi", ops_arr, anchor_f)  # (|G|, 3)
+            normal_orbit = np.einsum("gij,j->gi", ops_arr, normal_f)  # (|G|, 3)
             if n_seen > 0:
-                diffs = orbit[:, None, :] - seen_buf[None, :n_seen, :]
-                if bool(np.any(np.einsum("gki,gki->gk", diffs, diffs) <= match_tol_sq)):
+                diffs_a = anchor_orbit[:, None, :] - seen_anchor[None, :n_seen, :]
+                diffs_n = normal_orbit[:, None, :] - seen_normal[None, :n_seen, :]
+                a_match = np.einsum("gki,gki->gk", diffs_a, diffs_a) <= match_tol_sq
+                n_match = np.einsum("gki,gki->gk", diffs_n, diffs_n) <= match_tol_sq
+                if bool(np.any(a_match & n_match)):
                     continue
-            seen_buf[n_seen] = anchor_f
+            seen_anchor[n_seen] = anchor_f
+            seen_normal[n_seen] = normal_f
             n_seen += 1
             kept.append(cand)
         out[site_type] = kept
@@ -342,10 +349,7 @@ def compute_surface_site_candidates(
             else:
                 _add_bilateral("vertex", pos[i], site_index=i)
         if len(verts) >= 2:
-            ref = np.array([1.0, 0.0, 0.0])
-            if abs(float(np.dot(ref, plane_n))) > 0.9:
-                ref = np.array([0.0, 1.0, 0.0])
-            e1 = normalize_or(np.cross(plane_n, ref))
+            e1 = perpendicular_unit(plane_n)
             e2 = normalize_or(np.cross(plane_n, e1))
             centered = pos[verts] - com
             order = [
@@ -757,12 +761,16 @@ def planar_layer_site_candidates(
         except QhullError:
             vor_shared = None
 
+    pair_thresh_by_sym = {
+        (sym_a, sym_b): pair_bond_threshold(rad_a, rad_b, sym_a, sym_b, cf)
+        for sym_a, rad_a in unique_species_radii.items()
+        for sym_b, rad_b in unique_species_radii.items()
+    }
     max_bond_by_sym = {
         sym: max(
-            pair_bond_threshold(rad, r_other, sym, sym_other, cf)
-            for sym_other, r_other in unique_species_radii.items()
+            pair_thresh_by_sym[(sym, sym_other)] for sym_other in unique_species_radii
         )
-        for sym, rad in unique_species_radii.items()
+        for sym in unique_species_radii
     }
     edges: set[tuple[int, int, int, int]] = set()
 
@@ -777,9 +785,7 @@ def planar_layer_site_candidates(
         if d_2d > max_2d:
             return
         d_3d = float(np.hypot(d_2d, float(pos[j, axis] - pos[i, axis])))
-        p_thresh = pair_bond_threshold(
-            float(radii[i]), float(radii[j]), symbols[i], symbols[j], cf
-        )
+        p_thresh = pair_thresh_by_sym[(symbols[i], symbols[j])]
         if d_3d > (max(p_thresh, max_2d) if allow_ridge else p_thresh):
             return
         if i < j:

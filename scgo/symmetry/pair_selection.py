@@ -5,15 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import molsymm
 import numpy as np
 from ase import Atoms
 from numpy.random import Generator
 
+from scgo.exceptions import SCGOValidationError
 from scgo.symmetry._frames import validated_linear_axis, world_group_ops_and_center
 from scgo.symmetry.analyze import (
     _atomic_numbers_from_atoms,
+    _prepare_molsymm_positions,
+    _select_point_group_on_analysis,
+    _validate_tol,
     resolve_core_bounds,
-    try_molsymm_analysis_for_core,
 )
 from scgo.symmetry.policy import INFINITE_POINT_GROUPS, normalize_point_group
 from scgo.symmetry.representatives import (
@@ -26,7 +30,7 @@ from scgo.system_types.composition import AdsorbateDefinition
 from scgo.utils.cache import BoundedLRUCache
 
 _CACHE_MISS: Any = object()
-_RecordKey = tuple[bytes, bytes, tuple[int, ...] | None, bool]
+_RecordKey = tuple[bytes, bytes, bool, tuple[int, ...]]
 _AU_RECORD_CACHE: BoundedLRUCache[tuple[bytes, bytes, str, float], AuRecord | None] = (
     BoundedLRUCache(256)
 )
@@ -45,8 +49,8 @@ def _record_cache_key(record: AuRecord) -> _RecordKey:
     return (
         np.ascontiguousarray(record.positions, dtype=np.float64).tobytes(),
         np.asarray(record.atomic_numbers, dtype=np.int64).tobytes(),
-        tuple(record.representatives) if record.representatives is not None else None,
         bool(record.infinite),
+        tuple(record.representatives) if record.representatives is not None else (),
     )
 
 
@@ -59,7 +63,6 @@ class AuRecord:
     representatives: tuple[int, ...] | None
     infinite: bool
     multiplicities: tuple[int, ...] | None = None
-    shell_radii: np.ndarray | None = None
     com: np.ndarray | None = None
     ops_world: np.ndarray | None = None
     symmetry_center: np.ndarray | None = None
@@ -88,8 +91,14 @@ def au_record(
     if len(core) == 0:
         return None
     pos = np.ascontiguousarray(core.get_positions(), dtype=np.float64)
+    if not np.all(np.isfinite(pos)):
+        return None
     nums = np.ascontiguousarray(core.get_atomic_numbers(), dtype=np.int64)
-    tol_f = float(tol)
+    try:
+        tol_f = _validate_tol(tol)
+        zs = _atomic_numbers_from_atoms(core)
+    except SCGOValidationError:
+        return None
     cache_key = (pos.tobytes(), nums.tobytes(), pg, tol_f)
     cached = _AU_RECORD_CACHE.get(cache_key, _CACHE_MISS)
     if cached is not _CACHE_MISS:
@@ -97,7 +106,6 @@ def au_record(
 
     record: AuRecord | None = None
     if pg in INFINITE_POINT_GROUPS:
-        zs = _atomic_numbers_from_atoms(core)
         linear = validated_linear_axis(
             pos, point_group=pg, tol=tol_f, atomic_numbers=zs
         )
@@ -111,34 +119,24 @@ def au_record(
                 com=_freeze(com),
             )
     else:
-        ctx = try_molsymm_analysis_for_core(
-            atoms,
-            n_slab=n_slab,
-            n_core=n_core,
-            adsorbate_definition=adsorbate_definition,
-            tol=tol_f,
-            point_group=pg,
-        )
-        if ctx is None:
-            return _AU_RECORD_CACHE.put(cache_key, None)
-        analysis, _s, _e = ctx
         try:
+            f_pos = _prepare_molsymm_positions(pos, len(zs))
+            analysis = molsymm.analyze(zs, f_pos, primary=tol_f)
+            _select_point_group_on_analysis(analysis, pg)
             frag = analysis.fragmentation()
-        except RuntimeError:
+        except (RuntimeError, SCGOValidationError):
             return _AU_RECORD_CACHE.put(cache_key, None)
         reps = [int(i) for i in frag.representatives]
         if reps:
             com = pos.mean(axis=0)
-            shell_radii = np.linalg.norm(pos[reps] - com, axis=1)
             mults = _representative_multiplicities(analysis, frag, tol=tol_f)
             ops_world, sym_center = world_group_ops_and_center(analysis, pos)
             record = AuRecord(
                 positions=_freeze(pos),
-                atomic_numbers=tuple(_atomic_numbers_from_atoms(core)),
+                atomic_numbers=tuple(zs),
                 representatives=tuple(reps),
                 infinite=False,
                 multiplicities=tuple(mults),
-                shell_radii=_freeze(shell_radii),
                 com=_freeze(com),
                 ops_world=_freeze(ops_world),
                 symmetry_center=_freeze(sym_center),
@@ -178,8 +176,6 @@ def _matched_coords(
         record_b.representatives,
         mults_a=record_a.multiplicities,
         mults_b=record_b.multiplicities,
-        radii_a=record_a.shell_radii,
-        radii_b=record_b.shell_radii,
         ops_a=record_a.ops_world,
         ops_b=record_b.ops_world,
         center_a=record_a.symmetry_center,
@@ -203,7 +199,9 @@ def paired_rmsd(
     if pg is None:
         return float("inf")
     tol_f = float(tol)
-    cache_key = (_record_cache_key(record_a), _record_cache_key(record_b), pg, tol_f)
+    key_a = _record_cache_key(record_a)
+    key_b = _record_cache_key(record_b)
+    cache_key = (min(key_a, key_b), max(key_a, key_b), pg, tol_f)
     cached = _PAIRED_RMSD_CACHE.get(cache_key, _CACHE_MISS)
     if cached is not _CACHE_MISS:
         return cached

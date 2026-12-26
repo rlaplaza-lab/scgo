@@ -54,7 +54,7 @@ from scgo.initialization.initialization_config import (
 )
 from scgo.metadata.atoms import set_tags
 from scgo.system_types import AdsorbateDefinition
-from tests.helpers import blmin_for_atoms, build_pt111_slab
+from tests.helpers import blmin_for_atoms, build_pt111_slab, pt4_td_atoms
 
 PERMISSIVE_BLMIN = {(z1, z2): 0.5 for z1 in (1, 8, 78, 79) for z2 in (1, 8, 78, 79)}
 
@@ -183,70 +183,52 @@ def test_anisotropic_rattle_mutation_runs_on_small_cluster(
     assert displacement > 1e-6, f"Mutation must displace atoms, got {displacement}"
 
 
-def test_breathing_mutation_moves_only_targeted_tag_group(rng: Generator) -> None:
-    """``target_tags`` gates which atoms the breathing mutation scales."""
+@pytest.mark.parametrize("op_kind", ["breathing", "flattening"])
+def test_target_tags_gates_breathing_and_flattening(
+    op_kind: str, rng: Generator
+) -> None:
+    """``target_tags`` gates which atoms breathing/flattening distort."""
     atoms = _tagged_core_adsorbate()
-    core = slice(0, 4)
-    ads = slice(4, 8)
+    slices = {0: slice(0, 4), 1: slice(4, 8)}
 
-    def build(target_tags: list[int]) -> BreathingMutation:
-        return BreathingMutation(
-            PERMISSIVE_BLMIN,
-            len(atoms),
-            scale_min=0.94,
-            scale_max=1.06,
-            test_dist_to_slab=False,
-            target_tags=target_tags,
-            system_type="gas_cluster_adsorbate",
-            rng=rng,
+    for target, frozen in ((0, 1), (1, 0)):
+        mut = (
+            BreathingMutation(
+                PERMISSIVE_BLMIN,
+                len(atoms),
+                scale_min=0.94,
+                scale_max=1.06,
+                test_dist_to_slab=False,
+                target_tags=[target],
+                system_type="gas_cluster_adsorbate",
+                rng=rng,
+            )
+            if op_kind == "breathing"
+            else FlatteningMutation(
+                PERMISSIVE_BLMIN,
+                len(atoms),
+                test_dist_to_slab=False,
+                target_tags=[target],
+                system_type="gas_cluster_adsorbate",
+                rng=rng,
+            )
         )
-
-    out_core = build([0]).mutate(atoms.copy())
-    assert out_core is not None
-    # Breathing never re-centres, so the frozen adsorbate must be untouched.
-    assert np.array_equal(out_core.get_positions()[ads], atoms.get_positions()[ads])
-    assert (
-        np.linalg.norm(out_core.get_positions()[core] - atoms.get_positions()[core])
-        > 1e-6
-    )
-
-    out_ads = build([1]).mutate(atoms.copy())
-    assert out_ads is not None
-    assert np.array_equal(out_ads.get_positions()[core], atoms.get_positions()[core])
-    assert (
-        np.linalg.norm(out_ads.get_positions()[ads] - atoms.get_positions()[ads]) > 1e-6
-    )
-
-
-def test_flattening_mutation_moves_only_targeted_tag_group(rng: Generator) -> None:
-    """``target_tags`` gates which atoms the flattening mutation projects."""
-    atoms = _tagged_core_adsorbate()
-    core = slice(0, 4)
-    ads = slice(4, 8)
-
-    def build(target_tags: list[int]) -> FlatteningMutation:
-        return FlatteningMutation(
-            PERMISSIVE_BLMIN,
-            len(atoms),
-            test_dist_to_slab=False,
-            target_tags=target_tags,
-            system_type="gas_cluster_adsorbate",
-            rng=rng,
-        )
-
-    out_core = build([0]).mutate(atoms.copy())
-    assert out_core is not None
-    disp = out_core.get_positions() - atoms.get_positions()
-    # Gas-phase flattening re-centres the mutant, so the frozen adsorbate may
-    # only be shifted rigidly (identical displacement for every tag-1 atom).
-    assert np.allclose(disp[ads] - disp[ads][0], 0.0, atol=1e-10)
-    assert not np.allclose(disp[core] - disp[core][0], 0.0, atol=1e-6)
-
-    out_ads = build([1]).mutate(atoms.copy())
-    assert out_ads is not None
-    disp_ads = out_ads.get_positions() - atoms.get_positions()
-    assert np.allclose(disp_ads[core] - disp_ads[core][0], 0.0, atol=1e-10)
-    assert not np.allclose(disp_ads[ads] - disp_ads[ads][0], 0.0, atol=1e-6)
+        out = mut.mutate(atoms.copy())
+        assert out is not None
+        disp = out.get_positions() - atoms.get_positions()
+        if op_kind == "breathing":
+            assert np.array_equal(
+                out.get_positions()[slices[frozen]],
+                atoms.get_positions()[slices[frozen]],
+            )
+            assert np.linalg.norm(disp[slices[target]]) > 1e-6
+        else:
+            assert np.allclose(
+                disp[slices[frozen]] - disp[slices[frozen]][0], 0.0, atol=1e-10
+            )
+            assert not np.allclose(
+                disp[slices[target]] - disp[slices[target]][0], 0.0, atol=1e-6
+            )
 
 
 def _fail_until_call(n_calls: int) -> Any:
@@ -260,67 +242,29 @@ def _fail_until_call(n_calls: int) -> Any:
     return fake_atoms_too_close
 
 
-def test_rattle_accepts_a_later_try(
-    monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
+@pytest.mark.parametrize("cls", [RattleMutation, AnisotropicRattleMutation])
+def test_rattle_variants_accept_later_try_and_return_none_when_exhausted(
+    cls: type, monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
 ) -> None:
-    """A valid geometry found after several clashes must still be accepted."""
-    # The tenth try is inside the 16-attempt schedule (half-strength tier).
+    """Rattle variants keep retrying through half-strength tier and return None if exhausted."""
     checker = _fail_until_call(10)
     monkeypatch.setattr(_MutationContext, "self_clashes_pos", checker)
-    mut = RattleMutation(
-        {(78, 78): 0.5},
-        3,
-        test_dist_to_slab=False,
-        system_type="gas_cluster",
-        rng=rng,
+    mut = cls(
+        {(78, 78): 0.5}, 3, test_dist_to_slab=False, system_type="gas_cluster", rng=rng
     )
     out = mut.mutate(pt3_atoms.copy())
-    assert out is not None
-    assert len(out) == len(pt3_atoms)
-    assert mut.last_attempt_count == 10
-    assert checker.calls == 10
+    assert out is not None and len(out) == len(pt3_atoms)
+    assert mut.last_attempt_count == 10 and checker.calls == 10
 
-
-def test_rattle_returns_none_when_never_valid(
-    monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
-) -> None:
     monkeypatch.setattr(_MutationContext, "self_clashes_pos", lambda *a, **k: True)
-    mut = RattleMutation(
-        {(78, 78): 0.5},
-        3,
-        test_dist_to_slab=False,
-        system_type="gas_cluster",
-        rng=rng,
-    )
     assert mut.mutate(pt3_atoms.copy()) is None
     assert mut.last_attempt_count == 16
 
 
-def test_anisotropic_rattle_accepts_a_later_try(
-    monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
-) -> None:
-    checker = _fail_until_call(10)
-    monkeypatch.setattr(_MutationContext, "self_clashes_pos", checker)
-    mut = AnisotropicRattleMutation(
-        {(78, 78): 0.5},
-        3,
-        test_dist_to_slab=False,
-        system_type="gas_cluster",
-        rng=rng,
-    )
-    out = mut.mutate(pt3_atoms.copy())
-    assert out is not None
-    assert len(out) == len(pt3_atoms)
-    assert mut.last_attempt_count == 10
-    assert checker.calls == 10
-
-
-def test_permutation_accepts_success_on_final_pair(
+def test_permutation_retries_until_final_pair_and_returns_none_when_exhausted(
     monkeypatch: pytest.MonkeyPatch, au2pt2_atoms: Atoms, rng: Generator
 ) -> None:
     """Incremental application keeps trying candidate pairs after clashes."""
-    # Au2Pt2 yields four valid swap pairs; each rejected pair checks clash 3x
-    # (initial, relief gate, post-relief), so call 10 is the 4th (final) pair.
     checker = _fail_until_call(10)
     monkeypatch.setattr(_MutationContext, "self_clashes_pos", checker)
     mut = PermutationMutation(
@@ -332,23 +276,9 @@ def test_permutation_accepts_success_on_final_pair(
         rng=rng,
     )
     out = mut.mutate(au2pt2_atoms.copy())
-    assert out is not None
-    assert len(out) == len(au2pt2_atoms)
-    assert checker.calls == 10
+    assert out is not None and len(out) == len(au2pt2_atoms) and checker.calls == 10
 
-
-def test_permutation_returns_none_when_never_valid(
-    monkeypatch: pytest.MonkeyPatch, au2pt2_atoms: Atoms, rng: Generator
-) -> None:
     monkeypatch.setattr(_MutationContext, "self_clashes_pos", lambda *a, **k: True)
-    mut = PermutationMutation(
-        n_top=4,
-        probability=0.5,
-        test_dist_to_slab=False,
-        blmin=PERMISSIVE_BLMIN,
-        system_type="gas_cluster",
-        rng=rng,
-    )
     assert mut.mutate(au2pt2_atoms.copy()) is None
 
 
@@ -700,16 +630,17 @@ def test_anisotropic_rattle_accepts_after_one_reconnect(
     assert not np.allclose(out.get_positions(), atoms.get_positions())
 
 
-def test_rattle_of_one_tagged_fragment_changes_internal_distances(
+def test_rattle_of_one_untagged_core_group_changes_internal_distances(
     rng: Generator,
 ) -> None:
+    """With use_tags=True on a gas_cluster, tag-0 core atoms still break rigid translation."""
     atoms = Atoms(
         "Pt3",
         positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.2, 0.0]],
         cell=[20.0, 20.0, 20.0],
         pbc=False,
     )
-    atoms.set_tags([1, 1, 1])
+    atoms.set_tags([0, 0, 0])
     atoms.center()
     blmin = blmin_for_atoms(atoms, ratio=0.5)
     mut = RattleMutation(
@@ -1965,22 +1896,6 @@ def test_fragment_reposition_uses_run_connectivity_factor(
     assert seen.get("connectivity_factor") == factor
 
 
-def _pt4_valid() -> tuple[Atoms, dict[Any, float]]:
-    atoms = Atoms(
-        "Pt4",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.6, 0.0, 0.0],
-            [1.3, 2.25, 0.0],
-            [1.3, 0.75, 2.12],
-        ],
-    )
-    atoms.center(vacuum=8.0)
-    blmin = blmin_for_atoms(atoms)
-    assert not atoms_too_close(atoms, blmin)
-    return atoms, blmin
-
-
 def _tight_pt3_oh_on_slab() -> tuple[Atoms, dict[Any, float], int]:
     """Pt3-OH with Pt-O inside the 1.2 covalent cutoff and above the steric floor."""
     slab = build_pt111_slab(size=(4, 4, 2), vacuum=6.0, pbc=(True, True, False))
@@ -2006,7 +1921,8 @@ def _tight_pt3_oh_on_slab() -> tuple[Atoms, dict[Any, float], int]:
 
 
 def test_flattening_skips_identity_and_changes_geometry(rng: Generator) -> None:
-    atoms, blmin = _pt4_valid()
+    atoms = pt4_td_atoms()
+    blmin = blmin_for_atoms(atoms)
     mut = FlatteningMutation(
         blmin,
         len(atoms),
@@ -2589,3 +2505,145 @@ def test_rattle_few_atom_kick_stretches_short_steps_when_strength_le_floor(
         float(np.max(np.linalg.norm(delta - np.median(delta, axis=0), axis=1)))
         >= 0.6 - 1e-6
     )
+
+
+def test_allow_cluster_fragmentation_propagates_to_all_standard_operators() -> None:
+    comp = ["Au", "Au", "Pt", "Pt"]
+    blmin = build_blmin(comp, ratio=0.7)
+    ops, _ = create_mutation_operators(
+        comp,
+        len(comp),
+        blmin,
+        rng=default_rng(0),
+        system_type="gas_cluster",
+        allow_cluster_fragmentation=True,
+    )
+    assert ops and all(
+        bool(getattr(op, "allow_disconnected_mobile", False)) for op in ops
+    )
+
+
+def test_rattle_use_tags_preserves_rigid_moieties_on_gas_cluster() -> None:
+    """Rattle & AnisotropicRattle with use_tags=True on gas_cluster must not shatter rigid tags."""
+    single_oh = Atoms(
+        "OH", positions=[[0, 0, 0], [0, 0, 0.96]], cell=[12] * 3, tags=[1, 1]
+    )
+    blmin_oh = blmin_for_atoms(single_oh)
+    for cls in (RattleMutation, AnisotropicRattleMutation):
+        op = cls(
+            blmin_oh,
+            2,
+            "gas_cluster",
+            use_tags=True,
+            test_dist_to_slab=False,
+            rng=default_rng(0),
+        )
+        assert op.mutate(single_oh.copy()) is None
+
+    two_oh = Atoms(
+        "OHOH",
+        positions=[[0, 0, 0], [0, 0, 0.96], [2.4, 0, 0], [2.4, 0, 0.96]],
+        cell=[14] * 3,
+        tags=[1, 1, 2, 2],
+    )
+    for cls in (RattleMutation, AnisotropicRattleMutation):
+        op = cls(
+            blmin_for_atoms(two_oh),
+            4,
+            "gas_cluster",
+            use_tags=True,
+            test_dist_to_slab=False,
+            rng=default_rng(1),
+        )
+        op.allow_disconnected_mobile = True
+        out = op.mutate(two_oh.copy())
+        assert out is not None
+        assert out.get_distance(0, 1) == pytest.approx(0.96, abs=1e-6)
+        assert out.get_distance(2, 3) == pytest.approx(0.96, abs=1e-6)
+
+
+def test_projection_shift_averaging_and_iterative_tag_aware_reconnection() -> None:
+    """Rigid-moiety shifts are averaged (not over-accumulated) and >=3 fragments reconnect preserving tags."""
+    # 1) 4-atom rigid tag=1 moiety clashing simultaneously with slab -> 1-step shift is averaged, not 4x!
+    slab = Atoms("Pt4", positions=[[0, 0, 0], [2, 0, 0], [0, 2, 0], [2, 2, 0]])
+    mob = np.array([[0, 0, 1.0], [2, 0, 1.0], [0, 2, 1.0], [2, 2, 1.0]])
+    blmin = {(78, 78): 2.0}
+    proj = project_steric_and_connectivity(
+        mob,
+        np.full(4, 78, dtype=int),
+        blmin,
+        tags=np.ones(4, dtype=int),
+        use_tags=True,
+        split_tag_zero=False,
+        slab=slab,
+        test_dist_to_slab=True,
+        max_steps=1,
+        margin=0.0,
+        max_displacement=20.0,
+    )
+    # Each atom needs +1.0 A along z; averaged over 4 atoms -> z == 2.0 (not 5.0!)
+    np.testing.assert_allclose(proj[:, 2], 2.0, atol=1e-6)
+
+    # 2) Three disconnected components (Pt2 core + two stretched OH moieties) reconnect iteratively
+    # while keeping intra-tag O-H distances unchanged.
+    three_comp = Atoms(
+        "Pt2OHOH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [7.0, 0.0, 0.0],
+            [
+                7.0,
+                0.0,
+                1.6,
+            ],  # intentionally > OH cutoff to verify tag-edge preservation
+            [-5.0, 0.0, 0.0],
+            [-5.0, 0.0, 1.6],
+        ],
+        cell=[25, 25, 25],
+        tags=[0, 0, 1, 1, 2, 2],
+    )
+    rec = project_steric_and_connectivity(
+        three_comp.get_positions(),
+        three_comp.get_atomic_numbers(),
+        blmin_for_atoms(three_comp),
+        cell=three_comp.cell,
+        pbc=three_comp.pbc,
+        tags=three_comp.get_tags(),
+        use_tags=True,
+        split_tag_zero=True,
+        check_connectivity=True,
+        max_steps=6,
+        max_displacement=15.0,
+    )
+    assert np.linalg.norm(rec[3] - rec[2]) == pytest.approx(1.6, abs=1e-6)
+    assert np.linalg.norm(rec[5] - rec[4]) == pytest.approx(1.6, abs=1e-6)
+    # Both OH moieties pulled into bonding range of the Pt2 core.
+    assert (
+        float(np.min(np.linalg.norm(rec[2:4, None, :] - rec[None, :2, :], axis=2)))
+        < 3.0
+    )
+    assert (
+        float(np.min(np.linalg.norm(rec[4:6, None, :] - rec[None, :2, :], axis=2)))
+        < 3.0
+    )
+
+
+def test_permutation_and_shell_swap_track_last_attempt_count() -> None:
+    alloy = Atoms(
+        "AuPt3",
+        positions=[[0, 0, 0], [2.6, 0, 0], [1.3, 2.25, 0], [1.3, 0.75, 2.1]],
+        cell=[15, 15, 15],
+    )
+    blmin = blmin_for_atoms(alloy)
+    for op in (
+        PermutationMutation(4, "gas_cluster", blmin=blmin, rng=default_rng(0)),
+        ShellSwapMutation(4, "gas_cluster", blmin=blmin, rng=default_rng(0)),
+    ):
+        op.last_attempt_count = 99
+        out = op.mutate(alloy.copy())
+        assert out is not None
+        assert 1 <= op.last_attempt_count < 99
+        # Single-species early exit resets counter to 0.
+        assert op.mutate(pt4_td_atoms()) is None
+        assert op.last_attempt_count == 0

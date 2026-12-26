@@ -11,6 +11,7 @@ from ase.data import atomic_numbers, covalent_radii
 from numpy.random import Generator
 
 from scgo.cluster_adsorbate.sites import (
+    SurfaceSiteCandidate,
     clear_surface_site_cache,
     compute_surface_site_candidates,
     count_site_candidates,
@@ -20,6 +21,7 @@ from scgo.cluster_adsorbate.sites import (
     get_or_compute_surface_site_candidates,
     planar_layer_site_candidates,
 )
+from tests.helpers import planar_co4_square, water_c2v_atoms
 
 
 def test_planar_layer_site_candidates_for_graphene() -> None:
@@ -216,17 +218,7 @@ def test_sites_from_degenerate_linear_and_yz_planar_co4_cores() -> None:
     assert len(linear_sites["edge"]) == 6
     assert len(linear_sites["facet"]) == 0
 
-    s = a / np.sqrt(2.0)
-    planar_co4 = Atoms(
-        "Co4",
-        positions=[
-            [0.0, -s, 0.0],
-            [0.0, 0.0, -s],
-            [0.0, s, 0.0],
-            [0.0, 0.0, s],
-        ],
-        pbc=False,
-    )
+    planar_co4 = planar_co4_square()
     planar_sites = compute_surface_site_candidates(planar_co4)
     assert count_site_candidates(planar_sites) > 0
     assert len(planar_sites["facet"]) == 2
@@ -301,6 +293,28 @@ def test_site_cache_distinguishes_heterometallic_species_when_deduping() -> None
     )
     assert len(homo_sites["vertex"]) == 1
     assert len(hetero_sites["vertex"]) > len(homo_sites["vertex"])
+
+
+@pytest.mark.requires_molsymm
+def test_dedupe_sites_by_point_group_orbits_compares_normals() -> None:
+    """Inequivalent normals at the same anchor are preserved; equivalent ones collapse."""
+    water = water_c2v_atoms()  # C2v keeps z invariant, maps +x <-> -x
+    origin = np.zeros(3, dtype=float)
+    from typing import Literal
+
+    raw: dict[Literal["vertex", "edge", "facet"], list[SurfaceSiteCandidate]] = {
+        "vertex": [
+            SurfaceSiteCandidate("vertex", origin, np.array([0.0, 0.0, 1.0])),
+            SurfaceSiteCandidate("vertex", origin, np.array([0.0, 0.0, -1.0])),
+            SurfaceSiteCandidate("vertex", origin, np.array([1.0, 0.0, 0.0])),
+            SurfaceSiteCandidate("vertex", origin, np.array([-1.0, 0.0, 0.0])),
+        ],
+        "edge": [],
+        "facet": [],
+    }
+    deduped = dedupe_sites_by_point_group_orbits(raw, water, tol=1e-2)
+    # +z and -z stay distinct; +x and -x collapse to 1 -> 3 total candidates.
+    assert len(deduped["vertex"]) == 3
 
 
 @pytest.mark.requires_molsymm

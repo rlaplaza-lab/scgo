@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -159,25 +159,15 @@ class RunTSContext:
 
 
 @dataclass(frozen=True)
-class _GOTSPreamble:
-    system_type: SystemType
-    resolved_surface: SurfaceSystemConfig | None
-    go_mat: dict[str, Any]
-    ts_mat: dict[str, Any]
-    seed: int | None
-    ts_kwargs: dict[str, Any]
-    ts_base: dict[str, Any] | None = None
-    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None
-
-
-@dataclass(frozen=True)
-class _TSPreamble:
+class _WorkflowPreamble:
     system_type: SystemType
     resolved_surface: SurfaceSystemConfig | None
     ts_mat: dict[str, Any]
     ts_base: dict[str, Any] | None
     seed: int | None
     ts_kwargs: dict[str, Any]
+    go_mat: dict[str, Any] = field(default_factory=dict)
+    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None
 
 
 @contextmanager
@@ -205,15 +195,7 @@ def _optimizer_write_timing_json_enabled(params: dict[str, Any]) -> bool:
 
 
 def _copy_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Shallow-copy params with isolated per-slot ``optimizer_params`` dicts.
-
-    The top-level dict is copied shallowly, and each ``optimizer_params[algo]``
-    slot is copied as a new dict so callers can mutate slot keys without leaking
-    back into the source. Heavy, identity-sensitive values (``relaxer`` — which
-    aliases under ``deepcopy`` — and a top-level frozen ``surface_config``) are
-    shared by reference, matching the prior behavior and avoiding any cloning of
-    torch models or slab configs.
-    """
+    """Shallow-copy params with isolated per-slot ``optimizer_params`` dicts (sharing heavy objects)."""
     if params is None:
         return {}
     out = dict(params)
@@ -358,27 +340,46 @@ def _resolve_adsorbate_composition_for_params(
     )
 
 
+def _validate_cluster_adsorbate_config(
+    value: Any, *, label: str
+) -> ClusterAdsorbateConfig | None:
+    if value is not None and not isinstance(value, ClusterAdsorbateConfig):
+        raise SCGOValidationError(
+            f"{label} must be a ClusterAdsorbateConfig or None, got {type(value).__name__}."
+        )
+    return value
+
+
 def _validate_and_merge_cluster_adsorbate_config(
     go_ca: Any,
     ts_ca: Any,
 ) -> ClusterAdsorbateConfig | None:
     """Validate optional GO/TS ``cluster_adsorbate_config`` values and return the merged config."""
-    if go_ca is not None and not isinstance(go_ca, ClusterAdsorbateConfig):
-        raise SCGOValidationError(
-            "go_params['cluster_adsorbate_config'] must be a ClusterAdsorbateConfig "
-            f"or None, got {type(go_ca).__name__}."
-        )
-    if ts_ca is not None and not isinstance(ts_ca, ClusterAdsorbateConfig):
-        raise SCGOValidationError(
-            "ts_params['cluster_adsorbate_config'] must be a ClusterAdsorbateConfig "
-            f"or None, got {type(ts_ca).__name__}."
-        )
-    if go_ca is not None and ts_ca is not None and go_ca != ts_ca:
+    go_cfg = _validate_cluster_adsorbate_config(
+        go_ca, label="go_params['cluster_adsorbate_config']"
+    )
+    ts_cfg = _validate_cluster_adsorbate_config(
+        ts_ca, label="ts_params['cluster_adsorbate_config']"
+    )
+    if go_cfg is not None and ts_cfg is not None and go_cfg != ts_cfg:
         raise SCGOValidationError(
             "go_params['cluster_adsorbate_config'] and "
             "ts_params['cluster_adsorbate_config'] must match when both are set."
         )
-    return go_ca if go_ca is not None else ts_ca
+    return go_cfg if go_cfg is not None else ts_cfg
+
+
+def _validate_resolved_common_params(merged: Mapping[str, Any], *, kind: str) -> None:
+    _validate_cluster_adsorbate_config(
+        merged.get("cluster_adsorbate_config"),
+        label=f"{kind}_params['cluster_adsorbate_config']",
+    )
+    ck = merged.get("calculator_kwargs")
+    if ck is not None and not isinstance(ck, Mapping):
+        raise SCGOValidationError(
+            f"{kind}_params['calculator_kwargs'] must be a mapping or None, "
+            f"got {type(ck).__name__}."
+        )
 
 
 def _validate_go_ts_param_coherence(
@@ -387,16 +388,18 @@ def _validate_go_ts_param_coherence(
     ts_params: dict[str, Any],
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
+    _surface_validated: bool = False,
 ) -> ClusterAdsorbateConfig | None:
     """Validate GO/TS params coherence against run-level system definition."""
-    resolve_and_validate_surface_config(
-        system_type,
-        [
-            ("surface_config", surface_config),
-            ("go_params['surface_config']", go_prepared.get("surface_config")),
-            ("ts_params['surface_config']", ts_params.get("surface_config")),
-        ],
-    )
+    if not _surface_validated:
+        resolve_and_validate_surface_config(
+            system_type,
+            [
+                ("surface_config", surface_config),
+                ("go_params['surface_config']", go_prepared.get("surface_config")),
+                ("ts_params['surface_config']", ts_params.get("surface_config")),
+            ],
+        )
     raw_top_freeze = go_prepared.get("freeze_core_geometry", False)
     top_freeze = False if raw_top_freeze is None else raw_top_freeze
     top_ref_core = go_prepared.get("reference_core")
@@ -460,11 +463,12 @@ def _resolve_go_params(
     *,
     surface_config: SurfaceSystemConfig | None = None,
 ) -> dict[str, Any]:
-    """Merge GO params with defaults, validate keys/slots, and inject ``surface_config``."""
+    """Merge GO params with defaults, validate keys/slots/types, and inject ``surface_config``."""
     merged = initialize_params(go_params)
     _validate_top_level_keys(merged)
     _reject_slot_identity_keys(merged)
     _validate_optimizer_rng(merged)
+    _validate_resolved_common_params(merged, kind="go")
     if surface_config is not None and merged.get("surface_config") is None:
         merged["surface_config"] = surface_config
     return merged
@@ -477,13 +481,14 @@ def _resolve_ts_params(
     surface_config: SurfaceSystemConfig | None = None,
     go_params: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Merge TS params with defaults; align calculator with already-merged GO when provided."""
+    """Merge TS params with defaults; validate types and align calculator with GO."""
     merged = initialize_ts_params(
         ts_params,
         system_type=system_type,
         surface_config=surface_config,
         go_params=go_params,
     )
+    _validate_resolved_common_params(merged, kind="ts")
     if surface_config is not None and merged.get("surface_config") is None:
         merged["surface_config"] = surface_config
     return merged
@@ -518,6 +523,16 @@ def _default_go_ts_output_path(
     return path
 
 
+def _check_unique_campaign_keys(keys: Sequence[str], campaign_name: str) -> None:
+    """Raise ``SCGOValidationError`` if ``keys`` contains duplicates."""
+    if len(set(keys)) != len(keys):
+        dupes = list(dict.fromkeys(k for k in keys if keys.count(k) > 1))
+        raise SCGOValidationError(
+            f"Duplicate campaign path_key(s) in {campaign_name}: {dupes}. "
+            "Each campaign item must resolve to a unique path key."
+        )
+
+
 def _run_campaign_loop[T, R](
     items: Sequence[T],
     *,
@@ -531,12 +546,7 @@ def _run_campaign_loop[T, R](
 ) -> dict[str, R]:
     """Run per-composition campaign steps with uniform recoverable error isolation."""
     keys = [key_fn(i, item) for i, item in enumerate(items)]
-    if len(set(keys)) != len(keys):
-        dupes = list(dict.fromkeys(k for k in keys if keys.count(k) > 1))
-        raise SCGOValidationError(
-            f"Duplicate campaign path_key(s) in {campaign_name}: {dupes}. "
-            "Each campaign item must resolve to a unique path key."
-        )
+    _check_unique_campaign_keys(keys, campaign_name)
 
     results: dict[str, R] = {}
     total = len(items)
@@ -842,22 +852,30 @@ def _prepare_run_go_campaign_context(
     )
 
 
-def _finalize_ts_preamble(
+def _prepare_ts_workflow_preamble(
     *,
-    st: SystemType,
-    resolved_surface: SurfaceSystemConfig | None,
+    context: str,
+    system_type: SystemType | None,
+    surface_config: SurfaceSystemConfig | None,
     ts_params: Mapping[str, Any] | None,
-    go_mat: dict[str, Any] | None,
     seed: int | None,
-    verbosity: int,
-) -> tuple[
-    dict[str, Any],
-    dict[str, Any] | None,
-    int | None,
-    dict[str, Any],
-    ClusterAdsorbateConfig | None,
-]:
-    """Resolve TS params/base/seed/kwargs (plus GO/TS coherence when ``go_mat`` is set)."""
+    verbosity: int = 1,
+    go_params: Mapping[str, Any] | None = None,
+    include_go: bool = False,
+) -> _WorkflowPreamble:
+    """Resolve and validate TS or GO+TS workflow preamble; callers own composition."""
+    st, resolved_surface = _open_system_preamble(
+        context=context,
+        system_type=system_type,
+        surface_config=surface_config,
+        go_params=go_params if include_go else None,
+        ts_params=ts_params,
+    )
+    go_mat = (
+        _resolve_go_params(go_params, surface_config=resolved_surface)
+        if include_go
+        else None
+    )
     ts_mat = _resolve_ts_params(
         ts_params,
         system_type=st,
@@ -865,14 +883,17 @@ def _finalize_ts_preamble(
         go_params=go_mat,
     )
     eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=go_mat, ts_params=ts_mat)
-    cluster_cfg: ClusterAdsorbateConfig | None = None
-    if go_mat is not None:
-        cluster_cfg = _validate_go_ts_param_coherence(
+    cluster_cfg = (
+        _validate_go_ts_param_coherence(
             go_prepared=go_mat,
             ts_params=ts_mat,
             system_type=st,
             surface_config=resolved_surface,
+            _surface_validated=True,
         )
+        if go_mat is not None
+        else None
+    )
     ts_base = (
         initialize_ts_params(
             None,
@@ -886,7 +907,18 @@ def _finalize_ts_preamble(
     ts_kwargs = coerce_ts_params_to_runner_kwargs(
         ts_mat, system_type=st, surface_config=resolved_surface
     )
-    return ts_mat, ts_base, eff_seed, ts_kwargs, cluster_cfg
+    if not include_go:
+        ts_kwargs.pop("system_type", None)
+    return _WorkflowPreamble(
+        system_type=st,
+        resolved_surface=resolved_surface,
+        ts_mat=ts_mat,
+        ts_base=ts_base,
+        seed=eff_seed,
+        ts_kwargs=ts_kwargs,
+        go_mat=go_mat if go_mat is not None else {},
+        cluster_adsorbate_config=cluster_cfg,
+    )
 
 
 def _prepare_go_ts_preamble(
@@ -898,33 +930,17 @@ def _prepare_go_ts_preamble(
     ts_params: Mapping[str, Any] | None,
     seed: int | None,
     verbosity: int = 1,
-) -> _GOTSPreamble:
+) -> _WorkflowPreamble:
     """Resolve and validate GO+TS params. Callers own adsorbate composition."""
-    st, resolved_surface = _open_system_preamble(
+    return _prepare_ts_workflow_preamble(
         context=context,
         system_type=system_type,
         surface_config=surface_config,
-        ts_params=ts_params,
         go_params=go_params,
-    )
-    go_mat = _resolve_go_params(go_params, surface_config=resolved_surface)
-    ts_mat, ts_base, eff_seed, ts_kwargs, cluster_cfg = _finalize_ts_preamble(
-        st=st,
-        resolved_surface=resolved_surface,
         ts_params=ts_params,
-        go_mat=go_mat,
         seed=seed,
         verbosity=verbosity,
-    )
-    return _GOTSPreamble(
-        st,
-        resolved_surface,
-        go_mat,
-        ts_mat,
-        eff_seed,
-        ts_kwargs,
-        ts_base,
-        cluster_cfg,
+        include_go=True,
     )
 
 
@@ -936,24 +952,17 @@ def _prepare_ts_preamble(
     ts_params: Mapping[str, Any] | None,
     seed: int | None,
     verbosity: int = 1,
-) -> _TSPreamble:
+) -> _WorkflowPreamble:
     """Resolve and validate TS params. Callers own adsorbate composition."""
-    st, resolved_surface = _open_system_preamble(
+    return _prepare_ts_workflow_preamble(
         context=context,
         system_type=system_type,
         surface_config=surface_config,
         ts_params=ts_params,
-    )
-    ts_mat, ts_base, eff_seed, ts_kwargs, _cluster_cfg = _finalize_ts_preamble(
-        st=st,
-        resolved_surface=resolved_surface,
-        ts_params=ts_params,
-        go_mat=None,
         seed=seed,
         verbosity=verbosity,
+        include_go=False,
     )
-    ts_kwargs.pop("system_type", None)
-    return _TSPreamble(st, resolved_surface, ts_mat, ts_base, eff_seed, ts_kwargs)
 
 
 def _prepare_run_go_ts_context(

@@ -7,7 +7,7 @@ strategies that operate on the current cluster geometry.
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Callable
 
 import numpy as np
@@ -62,8 +62,8 @@ from .geometry_helpers import (
 )
 from .initialization_config import (
     BLMIN_RATIO_DEFAULT,
+    BOND_REPAIR_INSET,
     CONNECTIVITY_FACTOR,
-    GROWTH_ORDER_STRATEGY_COUNT,
     KDTREE_THRESHOLD,
     MASS_FIRST_PLACEMENT_PROB,
     MAX_CONNECTIVITY_RETRIES,
@@ -91,19 +91,10 @@ def _record_placement_failure(error_msg: str) -> None:
 
 # Growth order strategy implementations
 def _group_atoms_by_element(atoms_to_add: list[str]) -> dict[str, list[str]]:
-    """Group atoms by element symbol.
-
-    Args:
-        atoms_to_add: List of element symbols to group
-
-    Returns:
-        Dictionary mapping element symbol to list of occurrences
-    """
+    """Group atoms by element symbol."""
     element_groups: dict[str, list[str]] = {}
     for atom in atoms_to_add:
-        if atom not in element_groups:
-            element_groups[atom] = []
-        element_groups[atom].append(atom)
+        element_groups.setdefault(atom, []).append(atom)
     return element_groups
 
 
@@ -119,66 +110,62 @@ def _growth_order_random(
 def _growth_order_by_element(
     atoms_to_add: list[str], rng: np.random.Generator
 ) -> list[str]:
-    """Strategy 1: Group by element, add all of one element first.
-
-    Args:
-        atoms_to_add: List of element symbols to add
-        rng: Random number generator for shuffling element order
-
-    Returns:
-        List of element symbols grouped by element type
-    """
+    """Strategy 1: Group by element (shuffled or count-sorted order)."""
     element_groups = _group_atoms_by_element(atoms_to_add)
-    element_order = list(element_groups.keys())
-    rng.shuffle(element_order)
+    if len(element_groups) <= 1:
+        return _growth_order_random(atoms_to_add, rng)
+    if int(rng.integers(0, 2)) == 0:
+        element_order = list(element_groups.keys())
+        rng.shuffle(element_order)
+    else:
+        element_order = sorted(
+            element_groups.keys(), key=lambda e: len(element_groups[e]), reverse=True
+        )
     return [atom for element in element_order for atom in element_groups[element]]
 
 
 def _growth_order_alternating(
     atoms_to_add: list[str], rng: np.random.Generator
 ) -> list[str]:
-    """Strategy 2: Interleave elements to promote mixing.
-
-    Args:
-        atoms_to_add: List of element symbols to add
-        rng: Random number generator (unused, kept for API consistency)
-
-    Returns:
-        List of element symbols with interleaved element types
-    """
+    """Strategy 2: Round-robin element interleaving to promote mixing."""
     element_groups = _group_atoms_by_element(atoms_to_add)
+    if len(element_groups) <= 1:
+        return _growth_order_random(atoms_to_add, rng)
     max_len = max(len(group) for group in element_groups.values())
-    return [
-        element_groups[element][i]
-        for i in range(max_len)
-        for element in element_groups
-        if i < len(element_groups[element])
-    ]
+    result: list[str] = []
+    for i in range(max_len):
+        element_order = list(element_groups.keys())
+        rng.shuffle(element_order)
+        result.extend(
+            element_groups[element][i]
+            for element in element_order
+            if i < len(element_groups[element])
+        )
+    return result
 
 
-def _atomic_mass(symbol: str) -> float:
-    return float(atomic_masses[atomic_numbers[symbol]])
+def _growth_order_by_size(
+    atoms_to_add: list[str], rng: np.random.Generator
+) -> list[str]:
+    """Strategy 3: Sort by covalent radius (ascending or descending)."""
+    reverse = int(rng.integers(0, 2)) == 0
+    return sorted(atoms_to_add, key=get_covalent_radius, reverse=reverse)
 
 
 def _growth_order_by_mass(
     atoms_to_add: list[str], rng: np.random.Generator
 ) -> list[str]:
-    """Place heavier element groups first; shuffle within each element group.
-
-    All randomness is drawn from ``rng`` so callers with paired generators
-    get identical placement orders for the same seed.
-    """
+    """Place heavier element groups first; shuffle within each element group."""
     element_groups = _group_atoms_by_element(atoms_to_add)
     if len(element_groups) <= 1:
-        shuffled = list(atoms_to_add)
-        rng.shuffle(shuffled)
-        return shuffled
+        return _growth_order_random(atoms_to_add, rng)
 
-    mass_by_element = {element: _atomic_mass(element) for element in element_groups}
-    mass_tiers = sorted(set(mass_by_element.values()), reverse=True)
-
+    mass_by_element = {
+        element: float(atomic_masses[atomic_numbers[element]])
+        for element in element_groups
+    }
     result: list[str] = []
-    for mass in mass_tiers:
+    for mass in sorted(set(mass_by_element.values()), reverse=True):
         tier_elements = [
             element for element in element_groups if mass_by_element[element] == mass
         ]
@@ -190,131 +177,25 @@ def _growth_order_by_mass(
     return result
 
 
+_GROWTH_ORDER_STRATEGIES: tuple[
+    Callable[[list[str], np.random.Generator], list[str]], ...
+] = (
+    _growth_order_random,
+    _growth_order_by_element,
+    _growth_order_alternating,
+    _growth_order_by_size,
+)
+
+
 def _sample_atoms_to_add_order(
     atoms_to_add: list[str],
     rng: np.random.Generator,
-    *,
-    base_composition: list[str] | None = None,
-    target_composition: list[str] | None = None,
 ) -> list[str]:
-    """Sample a placement order: mass-biased by default, exploratory otherwise.
-
-    Consumes randomness only from ``rng``. Each call advances the generator
-    state, so paired RNGs with the same seed yield identical orders.
-    """
+    """Sample a placement order: mass-biased by default, exploratory otherwise."""
     if rng.random() < MASS_FIRST_PLACEMENT_PROB:
         return _growth_order_by_mass(atoms_to_add, rng)
-
-    n_strategies = (
-        GROWTH_ORDER_STRATEGY_COUNT
-        if base_composition is not None and target_composition is not None
-        else GROWTH_ORDER_STRATEGY_COUNT - 1
-    )
-    strategy = int(rng.integers(0, n_strategies))
-    return _apply_growth_order_strategy(
-        atoms_to_add,
-        strategy,
-        rng,
-        base_composition=base_composition,
-        target_composition=target_composition,
-    )
-
-
-def _growth_order_by_size(
-    atoms_to_add: list[str], rng: np.random.Generator
-) -> list[str]:
-    """Strategy 3: Sort by atomic size (covalent radius).
-
-    Args:
-        atoms_to_add: List of element symbols to add
-        rng: Random number generator for selecting sort direction
-
-    Returns:
-        List of element symbols sorted by covalent radius
-    """
-    size_direction = rng.integers(0, 2)  # 0=larger first, 1=smaller first
-    atoms_with_sizes = [(atom, get_covalent_radius(atom)) for atom in atoms_to_add]
-    atoms_with_sizes.sort(key=lambda x: x[1], reverse=(size_direction == 0))
-    return [atom for atom, _ in atoms_with_sizes]
-
-
-def _growth_order_element_clustering(
-    atoms_to_add: list[str], rng: np.random.Generator
-) -> list[str]:
-    """Strategy 4: Maximize or minimize element clustering.
-
-    Args:
-        atoms_to_add: List of element symbols to add
-        rng: Random number generator for selecting clustering preference
-
-    Returns:
-        List of element symbols ordered to maximize or minimize clustering
-    """
-    element_counts = get_composition_counts(atoms_to_add)
-
-    if len(element_counts) <= 1:
-        # Single element - keep random order
-        return atoms_to_add
-
-    cluster_preference = rng.integers(0, 2)  # 0=maximize clustering, 1=minimize
-    element_groups = _group_atoms_by_element(atoms_to_add)
-
-    if cluster_preference == 0:
-        # Maximize clustering: add all of one element, then all of next
-        element_order = sorted(
-            element_groups.keys(),
-            key=lambda e: len(element_groups[e]),
-            reverse=True,
-        )
-        return [atom for element in element_order for atom in element_groups[element]]
-
-    # Minimize clustering: maximize interleaving
-    max_len = max(len(group) for group in element_groups.values())
-    result: list[str] = []
-    for i in range(max_len):
-        # Shuffle element order each iteration for more dispersion
-        element_order = list(element_groups.keys())
-        rng.shuffle(element_order)
-        result.extend(
-            element_groups[element][i]
-            for element in element_order
-            if i < len(element_groups[element])
-        )
-    return result
-
-
-def _growth_order_by_composition_balance(
-    atoms_to_add: list[str],
-    base_composition: list[str],
-    target_composition: list[str],
-    rng: np.random.Generator,
-) -> list[str]:
-    """Strategy 5: Order growth by largest element deficit (counts in ``atoms_to_add``)."""
-    if not base_composition or not target_composition:
-        return _growth_order_random(atoms_to_add, rng)
-
-    deficits = Counter(atoms_to_add)
-    deficit_groups: dict[int, list[str]] = defaultdict(list)
-    for atom in atoms_to_add:
-        deficit_groups[deficits[atom]].append(atom)
-
-    result: list[str] = []
-    for deficit in sorted(deficit_groups, reverse=True):
-        group = deficit_groups[deficit]
-        rng.shuffle(group)
-        result.extend(group)
-    return result
-
-
-# Growth order strategy dispatch table
-_GROWTH_ORDER_STRATEGIES: dict[int, Callable[..., list[str]]] = {
-    0: _growth_order_random,
-    1: _growth_order_by_element,
-    2: _growth_order_alternating,
-    3: _growth_order_by_size,
-    4: _growth_order_element_clustering,
-    5: _growth_order_by_composition_balance,
-}
+    strategy = int(rng.integers(0, len(_GROWTH_ORDER_STRATEGIES)))
+    return _GROWTH_ORDER_STRATEGIES[strategy](atoms_to_add, rng)
 
 
 def _raise_if_connectivity_below_steric_floor(
@@ -351,6 +232,13 @@ _PACK_MAX_STEPS = 28
 _PACK_STRICT_STEPS = 22
 _PACK_PUSH_GAIN = 0.52
 _PACK_PULL_GAIN = 0.48
+_PACK_HI_TARGET_SCALE = 0.96
+_PACK_LO_TARGET_SCALE = 1.02
+_PACK_SAFE_CAP_INSET = BOND_REPAIR_INSET
+_PACK_DESIRED_FLOOR_CLASH_MULT = 1.18
+_PACK_DESIRED_FLOOR_TARGET_MULT = 0.92
+_PACK_PULL_RATIO_THRESHOLD = 0.98
+_OUTWARD_RAY_MIX = 0.35
 
 
 def _pack_spherical_soft_spheres(
@@ -418,8 +306,8 @@ def _pack_spherical_soft_spheres(
     u_rad = np.sort(rng.uniform(0.05, 1.0, size=n)) ** (1.0 / 3.0)
     pos = dirs * (sphere_r * u_rad[:, None])
 
-    hi_target = d_bond * 0.96
-    lo_target = np.minimum(d_min * 1.02, hi_target)
+    hi_target = d_bond * _PACK_HI_TARGET_SCALE
+    lo_target = np.minimum(d_min * _PACK_LO_TARGET_SCALE, hi_target)
     d_target = np.clip(
         (radii[:, None] + radii[None, :]) * scale_eff, lo_target, hi_target
     )
@@ -428,8 +316,11 @@ def _pack_spherical_soft_spheres(
     min_upper = d_min[iu, ju]
     d_bond_upper = d_bond[iu, ju]
     inv_bond_upper = 1.0 / d_bond_upper
-    safe_cap = np.minimum(d_target[iu, ju], d_bond_upper * 0.94)
-    desired_floor = np.maximum(min_upper * 1.18, d_target[iu, ju] * 0.92)
+    safe_cap = np.minimum(d_target[iu, ju], d_bond_upper * _PACK_SAFE_CAP_INSET)
+    desired_floor = np.maximum(
+        min_upper * _PACK_DESIRED_FLOOR_CLASH_MULT,
+        d_target[iu, ju] * _PACK_DESIRED_FLOOR_TARGET_MULT,
+    )
     safe_min_upper = np.maximum(
         np.minimum(min_upper * 1.01, safe_cap), np.minimum(desired_floor, safe_cap)
     )
@@ -470,7 +361,7 @@ def _pack_spherical_soft_spheres(
             np.add.at(disp, cj, -pushes)
 
         for u_i, v_i, ratio_w in mst_edges_w:
-            if ratio_w > 0.98:
+            if ratio_w > _PACK_PULL_RATIO_THRESHOLD:
                 vec = pos[v_i] - pos[u_i]
                 d_val = float(np.linalg.norm(vec))
                 if d_val > 1e-12:
@@ -538,7 +429,7 @@ def _select_outward_surface_anchor_and_direction(
         out_hat = outward / out_norm
         if float(np.dot(ray, out_hat)) < 0.0:
             ray = ray - 2.0 * float(np.dot(ray, out_hat)) * out_hat
-        ray = 0.65 * ray + 0.35 * out_hat
+        ray = (1.0 - _OUTWARD_RAY_MIX) * ray + _OUTWARD_RAY_MIX * out_hat
         ray /= max(float(np.linalg.norm(ray)), 1e-12)
     return anchor_idx, ray
 
@@ -552,38 +443,6 @@ def _sample_connectivity_anchored_position(
     """Return a point at ``bond_distance`` from ``anchor_pos`` along ``direction``."""
     ray = random_unit_vector(rng) if direction is None else direction
     return anchor_pos + ray * bond_distance
-
-
-def _apply_growth_order_strategy(
-    atoms_to_add: list[str],
-    strategy: int,
-    rng: np.random.Generator,
-    base_composition: list[str] | None = None,
-    target_composition: list[str] | None = None,
-) -> list[str]:
-    """Apply a growth order strategy to atoms_to_add list.
-
-    Args:
-        atoms_to_add: List of element symbols to add
-        strategy: Strategy index (0-5)
-        rng: Random number generator
-        base_composition: Current composition (required for strategy 5)
-        target_composition: Target composition (required for strategy 5)
-
-    Returns:
-        Reordered list of atoms to add
-    """
-    strategy_func = _GROWTH_ORDER_STRATEGIES.get(strategy, _growth_order_random)
-
-    # Strategy 5 requires base and target composition
-    if strategy == 5:
-        if base_composition is None or target_composition is None:
-            # Fallback to random if compositions not provided
-            return _growth_order_random(atoms_to_add, rng)
-        return strategy_func(atoms_to_add, base_composition, target_composition, rng)
-
-    # Other strategies only need atoms_to_add and rng
-    return strategy_func(atoms_to_add, rng)
 
 
 def random_spherical(
@@ -874,12 +733,7 @@ def grow_from_seed(
     if not atoms_to_add:
         final_atoms: Atoms | None = base_atoms
     else:
-        atoms_to_add = _sample_atoms_to_add_order(
-            atoms_to_add,
-            rng,
-            base_composition=base_composition,
-            target_composition=target_composition,
-        )
+        atoms_to_add = _sample_atoms_to_add_order(atoms_to_add, rng)
         final_atoms = _add_atoms_to_cluster_iteratively(
             base_atoms=base_atoms,
             atoms_to_add=atoms_to_add,

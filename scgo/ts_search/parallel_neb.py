@@ -282,7 +282,6 @@ def run_parallel_neb_search(
 
     if active_bands:
         active_relaxer = _ensure_relaxer()
-        t_batch0 = perf_counter()
         band_cap = normalize_parallel_neb_band_cap(parallel_neb_max_bands)
         atom_budget = neb_cfg.parallel_neb_max_batch_atoms
         if band_cap is not None and band_cap < len(active_bands):
@@ -309,9 +308,11 @@ def run_parallel_neb_search(
         for band_i, steps_b in enumerate(neb_step_budgets):
             groups_by_steps.setdefault(steps_b, []).append(band_i)
 
-        neb_outputs: list[Any] = [None] * len(active_bands)
-        try:
-            for group_steps, group_indices in groups_by_steps.items():
+        _force_fn, _hessian_fn = _make_neb_hessian_evaluators(relaxer=active_relaxer)
+        neb_batch_s = 0.0
+        for group_steps, group_indices in groups_by_steps.items():
+            t_group0 = perf_counter()
+            try:
                 group_outs = active_relaxer.relax_neb_bands(
                     [active_bands[k] for k in group_indices],
                     fmax=float(neb_cfg.neb_fmax),
@@ -322,55 +323,48 @@ def run_parallel_neb_search(
                     max_concurrent_bands=band_cap,
                     max_batch_atoms=atom_budget,
                 )
-                if len(group_outs) != len(group_indices):
-                    raise SCGORuntimeError(
-                        f"Parallel NEB returned {len(group_outs)} output(s) for "
-                        f"{len(group_indices)} submitted band(s)"
-                    )
-                for idx_k, out_k in zip(group_indices, group_outs, strict=True):
-                    neb_outputs[idx_k] = out_k
-        finally:
-            release_gpu_memory(logger=logger)
-        neb_batch_s = perf_counter() - t_batch0
-
-        _force_fn, _hessian_fn = _make_neb_hessian_evaluators(relaxer=active_relaxer)
-
-        for (pair_ord, i, j), out in zip(neb_meta, neb_outputs, strict=True):
-            if out is None:
+            finally:
+                release_gpu_memory(logger=logger)
+            group_neb_s = perf_counter() - t_group0
+            neb_batch_s += group_neb_s
+            if len(group_outs) != len(group_indices):
                 raise SCGORuntimeError(
-                    f"Parallel NEB returned None output for pair {i}_{j}"
+                    f"Parallel NEB returned {len(group_outs)} output(s) for "
+                    f"{len(group_indices)} submitted band(s)"
                 )
-            band_res = pair_results[pair_ord]
-            if band_res is None:
-                raise SCGOValidationError(_MISSING_PAIR_RESULT)
-            apply_torchsim_band_output(
-                band_res,
-                out,
-                neb_cfg=neb_cfg,
-                force_fn=_force_fn,
-                hessian_fn=_hessian_fn,
-                require_first_order_saddle=eff_require_first_order_saddle,
-                hessian_max_mobile=eff_hessian_max_mobile,
-                error_tracker=session.error_tracker,
-                log=logger,
-                verbosity=verbosity,
-            )
 
+            group_n = len(group_indices)
+            group_neb_each = group_neb_s / group_n
+            for idx_k, out_k in zip(group_indices, group_outs, strict=True):
+                pair_ord, i, j = neb_meta[idx_k]
+                if out_k is None:
+                    raise SCGORuntimeError(
+                        f"Parallel NEB returned None output for pair {i}_{j}"
+                    )
+                band_res = pair_results[pair_ord]
+                if band_res is None:
+                    raise SCGOValidationError(_MISSING_PAIR_RESULT)
+                apply_torchsim_band_output(
+                    band_res,
+                    out_k,
+                    neb_cfg=neb_cfg,
+                    force_fn=_force_fn,
+                    hessian_fn=_hessian_fn,
+                    require_first_order_saddle=eff_require_first_order_saddle,
+                    hessian_max_mobile=eff_hessian_max_mobile,
+                    error_tracker=session.error_tracker,
+                    log=logger,
+                    verbosity=verbosity,
+                )
+                group_wall_each = (perf_counter() - t_group0) / group_n
+                band_res["timings_s"] = {
+                    "kind": "neb",
+                    "total_wall_avg_s": group_wall_each,
+                    "neb_optimization_avg_s": group_neb_each,
+                    "cpu_non_relax_avg_s": max(0.0, group_wall_each - group_neb_each),
+                }
+                session.finalize_and_save_result(band_res, i, j)
         wall_total = perf_counter() - t_parallel0
-        n_active = len(active_bands)
-        neb_each = neb_batch_s / n_active
-        wall_each = wall_total / n_active
-        for pair_ord, i, j in neb_meta:
-            pair_res = pair_results[pair_ord]
-            if pair_res is None:
-                raise SCGOValidationError(_MISSING_PAIR_RESULT)
-            pair_res["timings_s"] = {
-                "kind": "neb",
-                "total_wall_avg_s": wall_each,
-                "neb_optimization_avg_s": neb_each,
-                "cpu_non_relax_avg_s": max(0.0, wall_each - neb_each),
-            }
-            session.finalize_and_save_result(pair_res, i, j)
     else:
         neb_batch_s = 0.0
         wall_total = perf_counter() - t_parallel0

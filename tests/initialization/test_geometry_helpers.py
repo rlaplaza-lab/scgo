@@ -258,10 +258,8 @@ class TestGenerateBatchPositionsOnConvexHull:
             atoms, n_candidates=100, bond_distance=2.0, rng=rng
         )
 
-        # Should not exceed actual number of facets
-        # Octahedron has 8 facets, but we might get fewer due to selection
-        assert len(candidates) <= 100
-        assert len(candidates) > 0
+        # Octahedron has 8 facets; batch size must not exceed actual facet count
+        assert 0 < len(candidates) <= 8
 
     def test_batch_size_limited_by_request(self, rng: Generator) -> None:
         """Test that batch size is limited by n_candidates parameter."""
@@ -824,3 +822,26 @@ def test_clean_seed_atoms_strips_stale_db_metadata(pt2_atoms: Atoms) -> None:
     assert get_tag(cleaned, "final_unique_minimum") is None
     assert get_tag(cleaned, "scgo_source_db") == "prev.db"
     assert get_tag(cleaned, "scgo_source_run_id") == "run_1"
+
+
+def test_rotate_atoms_randomly_returns_defensive_copy(pt3_atoms: Atoms) -> None:
+    """rotate_atoms_randomly isolates positions, symbols, and nested info tags."""
+    from scgo.initialization.geometry_helpers import rotate_atoms_randomly
+
+    base = pt3_atoms.copy()
+    base.info["template_type"] = "icosahedron"
+    set_tags(base, point_group="Ih", tag_a=1)
+
+    first = rotate_atoms_randomly(base, np.random.default_rng(0))
+    expected_pos = first.get_positions().copy()
+    first.positions += 100.0
+    first.symbols[0] = "Au"
+    first.info["template_type"] = "mutated"
+    first.info["key_value_pairs"]["tag_a"] = 999
+
+    second = rotate_atoms_randomly(base, np.random.default_rng(0))
+    assert np.allclose(second.get_positions(), expected_pos)
+    assert second.get_chemical_symbols() == ["Pt", "Pt", "Pt"]
+    assert second.info["template_type"] == "icosahedron"
+    assert get_tag(second, "point_group") == "Ih"
+    assert get_tag(second, "tag_a") == 1

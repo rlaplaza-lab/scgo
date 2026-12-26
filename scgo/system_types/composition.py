@@ -172,13 +172,21 @@ class AdsorbateDefinition:
             fragment_bond_axis=bond_axis,
             check_sum=True,
         )
-        return cls(
-            core_symbols=core or [],
-            adsorbate_symbols=ads or [],
-            adsorbate_fragment_lengths=lengths or [],
-            fragment_anchor_index=anchor,
-            fragment_bond_axis=norm_axis,
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "core_symbols", list(core) if core else [])
+        object.__setattr__(obj, "adsorbate_symbols", list(ads) if ads else [])
+        object.__setattr__(
+            obj,
+            "adsorbate_fragment_lengths",
+            [int(x) for x in lengths] if lengths else [],
         )
+        object.__setattr__(
+            obj,
+            "fragment_anchor_index",
+            int(anchor) if anchor is not None else None,
+        )
+        object.__setattr__(obj, "fragment_bond_axis", norm_axis)
+        return obj
 
     @property
     def n_core(self) -> int:
@@ -476,6 +484,11 @@ def validate_adsorbate_definition(
     _core_list, ads_list = validate_composition_against_adsorbate(
         composition, adsorbate_definition, context=context
     )
+    if not ads_list:
+        raise SCGOValidationError(
+            f"{prefix}adsorbate_definition['adsorbate_symbols'] must be non-empty "
+            f"when system_type={system_type!r}."
+        )
 
     _validate_adsorbate_fields(
         adsorbate_symbols=ads_list,

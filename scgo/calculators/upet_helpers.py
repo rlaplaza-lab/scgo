@@ -28,6 +28,7 @@ from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
+    missing_mlip_extra_msg,
     package_version_at_least,
 )
 
@@ -35,10 +36,7 @@ logger = get_logger(__name__)
 
 _METATOMIC_PATCH_LOCK = threading.Lock()
 
-_MISSING_UPET_MSG = (
-    "upet is not installed. Install with: pip install 'scgo[upet]' "
-    "(do not combine with the [mace] or [uma] extras in the same environment)."
-)
+_MISSING_UPET_MSG = missing_mlip_extra_msg("upet", "upet")
 
 
 def _patch_metatomic_neighbors_module(mod_name: str) -> None:
@@ -110,10 +108,15 @@ def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
     @functools.wraps(orig_compute)
     def _compat_compute(self: Any, systems: Any) -> Any:
         can_use_nvalchemi = has_nvalchemi and all(
-            system.device.type == "cuda"
-            and (bool(system.pbc.all()) or not bool(system.pbc.any()))
-            for system in systems
+            system.device.type == "cuda" for system in systems
         )
+        if can_use_nvalchemi and systems:
+            import torch
+
+            pbcs = torch.stack([system.pbc for system in systems], dim=0)
+            can_use_nvalchemi = bool(
+                (pbcs.all(dim=-1) | ~pbcs.any(dim=-1)).all().item()
+            )
         if can_use_nvalchemi:
             systems = compute_nvalchemi(
                 systems=systems,
@@ -199,7 +202,12 @@ def _patch_metatomic_torchsim_pbc_locked() -> None:
 
     @functools.wraps(orig_forward)
     def _compat_forward(self: Any, state: Any, *args: Any, **kwargs: Any) -> Any:
-        n_systems = int(state.row_vector_cell.shape[0])
+        raw_n_systems = getattr(state, "n_systems", None)
+        n_systems = int(
+            raw_n_systems
+            if raw_n_systems is not None
+            else state.row_vector_cell.shape[0]
+        )
         pbc_dev = (
             state.cell.device if state.cell is not None else state.positions.device
         )

@@ -119,8 +119,9 @@ def test_mixed_pair_overrides_element() -> None:
     ],
 )
 def test_normalize_rejects_invalid(bad_spec: object, match: str) -> None:
-    with pytest.raises(SCGOValidationError, match=match):
+    with pytest.raises(SCGOValidationError, match=match) as exc_info:
         normalize_connectivity_factor(bad_spec)  # type: ignore[arg-type]
+    assert "connectivity_factor connectivity_factor" not in str(exc_info.value)
 
 
 def test_normalized_connectivity_factor_invariants_and_pickle() -> None:

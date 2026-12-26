@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from ase.db import connect
 
 from scgo.database.registry import get_registry
@@ -247,5 +248,8 @@ def test_registry_root_non_searches_dir_and_bounded_ref_memory(
             base_dir=tmp_path,
         )
         assert len(refs) == 3
+        assert [a.get_potential_energy() for a in refs] == pytest.approx(
+            [-19.0, -18.0, -17.0]
+        )
     finally:
         clear_registry()

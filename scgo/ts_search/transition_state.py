@@ -35,6 +35,7 @@ from scgo.system_types import (
 from scgo.ts_search.neb_checkpoint import (
     _UNEXPECTED_PAIR_ERRORS,
     _UNSET,
+    UnexpectedPairErrorTracker,
     _detach_result_calculators,
     _resolve_saddle_gate_opts,
     _Unset,
@@ -42,7 +43,6 @@ from scgo.ts_search.neb_checkpoint import (
     _validate_safe_id,
     make_ts_result_from_config,
 )
-from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
 from scgo.ts_search.neb_execution import (
     apply_torchsim_band_output,
     finalize_neb_band_result,
@@ -55,7 +55,7 @@ from scgo.ts_search.neb_finalize import (
 from scgo.ts_search.neb_interpolation import (
     _ConstrainedNEB,
     build_ts_torchsim_relaxer,
-    interpolate_kwargs_from_neb_config,
+    build_validated_neb_band_from_cfg,
     interpolate_path,
     neb_stage1_schedule,
     neb_stage2_step_budget,
@@ -135,6 +135,7 @@ def find_transition_state(
     hessian_max_mobile: int | None | _Unset = _UNSET,
     reference_reactant_energy: float | None = None,
     reference_product_energy: float | None = None,
+    error_tracker: UnexpectedPairErrorTracker | None = None,
 ) -> dict[str, Any]:
     """Run NEB to locate a transition state between two structures."""
     eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
@@ -172,15 +173,9 @@ def find_transition_state(
             neb_prescreen_clash_distance=neb_prescreen_clash_distance,
             min_saddle_prominence=min_saddle_prominence,
             neb_max_spurious_barrier=neb_max_spurious_barrier,
-            layer_cluster_threshold_ang=None,
             neb_interpolation_bond_tolerance_a=neb_interpolation_bond_tolerance_a,
-            adsorbate_definition=None,
             connectivity_factor=connectivity_factor,  # type: ignore[arg-type]
-            allow_cluster_fragmentation=False,
-            allow_adsorbate_surface_detachment=False,
-            enforce_adsorbate_subgraph_integrity=True,
             system_type=eff_system_type or "gas_cluster",
-            surface_config=None,
             torchsim_params=eff_torchsim_params,
             ts_target_mode=normalize_cluster_adsorbate_target_mode(
                 ts_target_mode, param_name="ts_target_mode"
@@ -198,6 +193,14 @@ def find_transition_state(
     validate_atoms(atoms1)
     validate_atoms(atoms2)
 
+    _validate_neb_endpoint_species(
+        atoms1,
+        atoms2,
+        require_same_order=(
+            not eff_cfg.neb_align_endpoints and prebuilt_images is None
+        ),
+    )
+
     if use_torchsim:
         if is_uma_like_calculator(calculator):
             require_torchsim_fairchem()
@@ -208,14 +211,6 @@ def find_transition_state(
     else:
         validate_calculator_attached(atoms1, "NEB reactant")
         validate_calculator_attached(atoms2, "NEB product")
-
-    _validate_neb_endpoint_species(
-        atoms1,
-        atoms2,
-        require_same_order=(
-            not eff_cfg.neb_align_endpoints and prebuilt_images is None
-        ),
-    )
 
     if trajectory is None:
         trajectory = os.path.join(output_dir, f"neb_{pair_id}.traj")
@@ -286,33 +281,18 @@ def find_transition_state(
             eff_cfg.neb_interpolation_method,
             verbosity=verbosity,
         )
-        geom_already_verified = False
-        if prebuilt_images is not None:
-            images = list(prebuilt_images)
-            geom_already_verified = bool(
-                images and images[-1].info.get("scgo_band_geom_verified")
-            )
-            if not geom_already_verified:
-                apply_endpoint_constraints_to_band(images, atoms1, atoms2)
-        else:
-            interp_kw = interpolate_kwargs_from_neb_config(
-                eff_cfg, rng=rng, verbosity=verbosity
-            )
-            interp_kw["system_type"] = eff_system_type
-            images = interpolate_path(atoms1, atoms2, **interp_kw)
-        if not geom_already_verified:
-            validate_initial_neb_path(
-                images,
-                n_slab=eff_cfg.n_slab,
-                mic=eff_cfg.neb_interpolation_mic,
-                max_endpoint_mismatch=eff_cfg.max_endpoint_mismatch,
-                clash_distance=eff_cfg.neb_prescreen_clash_distance,
-                system_type=eff_system_type,
-                n_core_mobile=eff_cfg.n_core_mobile,
-                ts_target_mode=eff_cfg.ts_target_mode,
-                freeze_core_geometry=bool(eff_cfg.freeze_core_geometry),
-                pair_ads_hop_max=eff_cfg.pair_ads_hop_max,
-            )
+        images = build_validated_neb_band_from_cfg(
+            atoms1,
+            atoms2,
+            eff_cfg,
+            rng=rng,
+            verbosity=verbosity,
+            prebuilt_band=prebuilt_images,
+            prepare_endpoints=False,
+            system_type_override=eff_system_type,
+            interpolate_fn=interpolate_path,
+            validate_path_fn=validate_initial_neb_path,
+        )
         energy_already_verified = bool(
             images and images[-1].info.get("scgo_band_energy_verified")
         )
@@ -354,17 +334,13 @@ def find_transition_state(
             _band_energies, use_two_stage = prescreen_single_band_energy(
                 images,
                 result,
+                neb_cfg=eff_cfg,
                 use_torchsim=True,
                 relaxer=ts_relaxer,
                 reference_reactant_energy=reactant_energy,
                 reference_product_energy=product_energy,
-                max_endpoint_mismatch=eff_cfg.max_endpoint_mismatch,
-                min_saddle_prominence=eff_cfg.min_saddle_prominence,
-                max_spurious_barrier=eff_cfg.neb_max_spurious_barrier,
                 energy_already_verified=energy_already_verified,
-                climb=eff_cfg.neb_climb,
                 steps_budget=resolved_steps,
-                n_adsorbate_mobile=eff_cfg.n_adsorbate_mobile,
             )
             log_debug_v(
                 logger,
@@ -397,6 +373,7 @@ def find_transition_state(
                 hessian_fn=_hessian_fn,
                 require_first_order_saddle=eff_require_first_order_saddle,
                 hessian_max_mobile=eff_hessian_max_mobile,
+                error_tracker=error_tracker,
                 log=logger,
                 verbosity=verbosity,
                 label="TorchSim NEB",
@@ -418,17 +395,13 @@ def find_transition_state(
             _band_energies, use_two_stage = prescreen_single_band_energy(
                 images,
                 result,
+                neb_cfg=eff_cfg,
                 use_torchsim=False,
                 relaxer=None,
                 reference_reactant_energy=reactant_energy,
                 reference_product_energy=product_energy,
-                max_endpoint_mismatch=eff_cfg.max_endpoint_mismatch,
-                min_saddle_prominence=eff_cfg.min_saddle_prominence,
-                max_spurious_barrier=eff_cfg.neb_max_spurious_barrier,
                 energy_already_verified=energy_already_verified,
-                climb=eff_cfg.neb_climb,
                 steps_budget=resolved_steps,
-                n_adsorbate_mobile=eff_cfg.n_adsorbate_mobile,
             )
             neb = _ConstrainedNEB(
                 images,
@@ -438,12 +411,11 @@ def find_transition_state(
                 allow_shared_calculator=shared_calc,
             )
             opt_logfile = None if verbosity <= 1 else sys.stdout
-            if use_two_stage:
-                stage1_cap, stage1_fmax = neb_stage1_schedule(
-                    resolved_steps, eff_cfg.neb_fmax, backend="ase"
-                )
-            else:
-                stage1_cap, stage1_fmax = resolved_steps, float(eff_cfg.neb_fmax)
+            stage1_cap, stage1_fmax = (
+                neb_stage1_schedule(resolved_steps, eff_cfg.neb_fmax, backend="ase")
+                if use_two_stage
+                else (resolved_steps, float(eff_cfg.neb_fmax))
+            )
 
             log_debug_v(
                 logger,
@@ -458,12 +430,6 @@ def find_transition_state(
             if use_two_stage:
                 neb.climb = True
                 stage2_steps = neb_stage2_step_budget(resolved_steps, steps_taken)
-                log_debug_v(
-                    logger,
-                    "Enabling climbing image for second NEB stage (%d steps)",
-                    stage2_steps,
-                    verbosity=verbosity,
-                )
                 stage2_kwargs: dict[str, Any] = {
                     "trajectory": trajectory,
                     "logfile": opt_logfile,
@@ -507,6 +473,7 @@ def find_transition_state(
                 hessian_fn=_hessian_fn,
                 require_first_order_saddle=eff_require_first_order_saddle,
                 hessian_max_mobile=eff_hessian_max_mobile,
+                error_tracker=error_tracker,
                 verbosity=verbosity,
                 log=logger,
                 label="NEB",
@@ -521,13 +488,6 @@ def find_transition_state(
                 result["barrier_height"],
                 verbosity=verbosity,
             )
-            if use_torchsim:
-                log_debug_v(
-                    logger,
-                    "  GPU-batched force calls: %s",
-                    result.get("force_calls"),
-                    verbosity=verbosity,
-                )
 
     except SCGOValidationError as e:
         result["error"] = str(e)
@@ -538,7 +498,8 @@ def find_transition_state(
         result["status"] = "failed"
         result["neb_converged"] = False
         result["error"] = str(e)
-        result["_unexpected_error"] = e
+        if error_tracker is not None:
+            error_tracker.record(e)
         if is_cuda_oom_error(e):
             release_gpu_memory(logger=logger)
             log_warning_v(

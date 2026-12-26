@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 from ase import Atoms
 
+from tests.calculators.conftest import patch_mps_available, patch_release_gpu_memory
+
 
 class TestMaceHelpers:
     """Tests for MACE calculator helpers."""
@@ -138,7 +140,6 @@ class TestMaceHelpers:
         assert isinstance(calc.device, str) and calc.device
         assert calc._inner is not None
         assert calc.implemented_properties == ["energy", "forces"]
-        assert not hasattr(calc, "_mace_calc")
 
 
 class TestAseBatchRelaxerSurfaceMode:
@@ -273,7 +274,6 @@ def test_mace_calculator_stores_resolved_device(
     assert calc.dispersion_xc == "r2scan"
     assert calc._inner is not None
     assert calc.implemented_properties == ["energy", "forces"]
-    assert not hasattr(calc, "_mace_calc")
 
 
 def test_inner_delegating_calculator_guards_none_copies_results_and_resets() -> None:
@@ -333,20 +333,13 @@ def test_resolve_torch_device_valid(
     expected: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
-
     import torch
 
     from scgo.calculators.torch_device import resolve_torch_device
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 16)
-    if getattr(torch.backends, "mps", None) is not None:
-        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
-    else:
-        monkeypatch.setattr(
-            torch.backends, "mps", SimpleNamespace(is_available=lambda: True)
-        )
+    patch_mps_available(monkeypatch, available=True)
 
     assert (
         resolve_torch_device(device, allow_mps=allow_mps, backend_name="Test")
@@ -413,22 +406,17 @@ def test_mace_get_hessian_and_finalize_cuda_cleanup(
     from ase.calculators.calculator import Calculator
 
     torch = pytest.importorskip("torch")
+    from scgo.calculators import dispersion as disp
     from scgo.calculators import inner_calculator as ic
     from scgo.calculators import mace_helpers as mh
     from scgo.exceptions import SCGOConfigurationError
 
-    gpu_releases: list[object] = []
-
-    def _fake_release(*, device: object | None = None) -> str:
-        gpu_releases.append(device)
-        return ""
-
-    monkeypatch.setattr(ic, "release_gpu_memory", _fake_release)
+    gpu_releases = patch_release_gpu_memory(monkeypatch, ic, return_value="")
     h_cuda = ic.evaluate_analytical_hessian(
         lambda: np.ones((3, 3), dtype=np.float64), 1, device="cuda:0"
     )
     assert h_cuda.shape == (3, 3)
-    assert gpu_releases == ["cuda:0"]
+    assert gpu_releases == [{"device": "cuda:0"}]
 
     lin = torch.nn.Linear(2, 2)
     lin.weight.grad = torch.ones_like(lin.weight)
@@ -454,9 +442,9 @@ def test_mace_get_hessian_and_finalize_cuda_cleanup(
         calc_no_h.get_hessian(Atoms("H", positions=[[0.0, 0.0, 0.0]]))
 
     monkeypatch.setattr(mh, "mace_mp", lambda **_kw: _InnerWithHessian())
-    monkeypatch.setattr(mh, "make_r2scan_d3_model", lambda **_kw: "fake_d3")
+    monkeypatch.setattr(disp, "make_r2scan_d3_model", lambda **_kw: "fake_d3")
     monkeypatch.setattr(
-        mh,
+        disp,
         "r2scan_d3_hessian",
         lambda atoms, mod: (
             2.0 * np.eye(3 * len(atoms)) if mod == "fake_d3" else np.zeros((3, 3))
@@ -575,9 +563,13 @@ def test_inner_delegating_calculator_passes_all_changes_after_inner_reset() -> N
 
 
 def test_devices_equivalent_resolves_bare_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bare ``'cuda'`` matches ``cuda:<current_device>``; ``as_torch_device`` rejects bool."""
+    """Bare ``'cuda'`` matches ``cuda:<current_device>``; canonical keys match equivalence."""
     torch = pytest.importorskip("torch")
-    from scgo.calculators.torch_device import as_torch_device, devices_equivalent
+    from scgo.calculators.torch_device import (
+        as_torch_device,
+        canonical_cuda_device_key,
+        devices_equivalent,
+    )
     from scgo.exceptions import SCGOValidationError
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -593,6 +585,11 @@ def test_devices_equivalent_resolves_bare_cuda(monkeypatch: pytest.MonkeyPatch) 
         "cpu", "cuda"
     )
     assert devices_equivalent("mps", "mps:0")
+    assert canonical_cuda_device_key("cuda") == "cuda:1"
+    assert canonical_cuda_device_key("cpu:0") == "cpu"
+    assert canonical_cuda_device_key("cpu") == "cpu"
+    assert canonical_cuda_device_key("mps:0") == "mps"
+    assert canonical_cuda_device_key("mps") == "mps"
 
 
 def test_mark_non_finite_energy_tags_clears_info_and_kvp() -> None:

@@ -142,66 +142,72 @@ def test_from_dict_raises_on_missing_path_key(tmp_path):
         load_run_dir_record(str(broken_dir))
 
 
+def _run_tracking_trials(
+    composition,
+    output_dir,
+    rng,
+    *,
+    optimizer="bh",
+    gok=None,
+    run_id=None,
+    clean=False,
+):
+    return run_trials(
+        composition=composition,
+        global_optimizer=optimizer,
+        global_optimizer_kwargs=gok or {"niter": 1, "system_type": "gas_cluster"},
+        output_dir=str(output_dir),
+        calculator_for_global_optimization=EMT(),
+        validate_with_hessian=False,
+        rng=rng,
+        verbosity=0,
+        run_id=run_id,
+        clean=clean,
+    )
+
+
 def test_slab_target_metadata(tmp_path, rng):
     """Slab-target runs record a non-empty ``formula`` equal to ``path_key``."""
     surface_config = make_defected_graphite_surface_config(
         slab_layers=2, slab_repeat_xy=1, n_vacancies=1, seed=0
     )
-    output_dir = str(tmp_path / "defected_graphite_searches")
+    output_dir = tmp_path / "defected_graphite_searches"
     run_id = "run_20250124_143022_123456"
-
-    run_trials(
-        composition=[],
-        global_optimizer="ga",
-        global_optimizer_kwargs={
+    _run_tracking_trials(
+        [],
+        output_dir,
+        rng,
+        optimizer="ga",
+        gok={
             "niter": 1,
             "niter_local_relaxation": 1,
             "population_size": 2,
             "system_type": "surface",
             "surface_config": surface_config,
         },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
         run_id=run_id,
         clean=True,
     )
-
-    loaded = load_run_dir_record(str(Path(output_dir) / run_id))
+    loaded = load_run_dir_record(str(output_dir / run_id))
     assert loaded is not None
-    assert loaded.path_key, "path_key must be persisted and non-empty"
-    assert loaded.formula, "slab-target formula must never be empty"
-    assert loaded.formula == loaded.path_key
-    assert loaded.path_key == surface_config.name == "defected_graphite"
+    assert (
+        loaded.path_key == loaded.formula == surface_config.name == "defected_graphite"
+    )
 
 
 def test_run_metadata_includes_run_params(tmp_path, rng):
     """Run_trials should write run parameters to metadata.json."""
-    output_dir = str(tmp_path / "Pt3_searches")
+    output_dir = tmp_path / "Pt3_searches"
     run_id = "run_20250124_143022_123456"
-
-    run_trials(
-        composition=["Pt", "Pt", "Pt"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "niter_local_relaxation": 1,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
+    _run_tracking_trials(
+        ["Pt", "Pt", "Pt"],
+        output_dir,
+        rng,
+        gok={"niter": 1, "niter_local_relaxation": 1, "system_type": "gas_cluster"},
         run_id=run_id,
-        clean=False,
     )
-
-    loaded = load_run_dir_record(str(Path(output_dir) / run_id))
-    assert loaded is not None
-    assert isinstance(loaded.params, dict)
+    loaded = load_run_dir_record(str(output_dir / run_id))
+    assert loaded is not None and isinstance(loaded.params, dict)
     assert loaded.params.get("global_optimizer") == "bh"
     assert loaded.params.get("validate_with_hessian") is False
 
@@ -238,18 +244,25 @@ def test_extract_minima_from_database_file(tmp_path):
     # Full database testing is covered by integration tests
 
 
-def test_extract_minima_leaves_db_unchanged(test_database):
+def test_extract_minima_leaves_db_unchanged(tmp_path):
     """Default extraction only annotates returned Atoms, leaving DB rows unchanged."""
-    from scgo.database import extract_minima_from_database_file
+    import sqlite3
 
-    db_path = test_database
+    from ase import Atoms
+
+    from scgo.database import extract_minima_from_database_file
+    from tests.helpers import PT2_DIMER_POSITIONS, write_minima_db
+
+    db_path = str(
+        write_minima_db(
+            tmp_path / "test.db",
+            [(Atoms("Pt2", positions=PT2_DIMER_POSITIONS), 10.0)],
+        )
+    )
     run_id = "run_no_persist"
 
     minima = extract_minima_from_database_file(db_path, run_id)
     assert minima, "Expected minima to be returned from test DB"
-
-    # DB should remain unchanged (no run_id written into key_value_pairs)
-    import sqlite3
 
     with sqlite3.connect(db_path) as conn:
         cur = conn.execute(
@@ -310,45 +323,19 @@ def test_result_merging_across_runs(tmp_path, rng, pt4_tetrahedron, monkeypatch)
         lambda *_a, **_kw: next(seeds),
     )
 
-    # First run: relaxes Pt4 tetrahedron (niter=0 -> pure local relaxation)
-    results1 = run_trials(
-        composition=composition,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "dr": 0.01,
-            "temperature": 0.0,
-            "niter_local_relaxation": 80,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
-        run_id="run_20250124_143022",
-        clean=False,
+    bh_gok = {
+        "niter": 1,
+        "dr": 0.01,
+        "temperature": 0.0,
+        "niter_local_relaxation": 80,
+        "system_type": "gas_cluster",
+    }
+    results1 = _run_tracking_trials(
+        composition, output_dir, rng, gok=bh_gok, run_id="run_20250124_143022"
     )
     assert len(results1) == 1
-
-    # Second run: relaxes Pt4 square-planar isomer and merges Run 1 DB
-    results2 = run_trials(
-        composition=composition,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "dr": 0.01,
-            "temperature": 0.0,
-            "niter_local_relaxation": 80,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
-        run_id="run_20250125_091500",
-        clean=False,
+    results2 = _run_tracking_trials(
+        composition, output_dir, rng, gok=bh_gok, run_id="run_20250125_091500"
     )
 
     assert len(results2) == 2
@@ -374,40 +361,23 @@ def test_clean_mode(tmp_path, rng):
     composition = ["H", "H"]
     output_dir = str(tmp_path / "H2_searches")
 
-    # First run
-    run_trials(
-        composition=composition,
-        global_optimizer="simple",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "system_type": "gas_cluster",
-            "connectivity_factor": 1.6,
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
+    h2_gok = {"niter": 1, "system_type": "gas_cluster", "connectivity_factor": 1.6}
+    _run_tracking_trials(
+        composition,
+        output_dir,
+        rng,
+        optimizer="simple",
+        gok=h2_gok,
         run_id="run_20250124_143022",
-        clean=False,
     )
-
-    # Second run with clean=True (should ignore first run)
-    results2 = run_trials(
-        composition=composition,
-        global_optimizer="simple",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "system_type": "gas_cluster",
-            "connectivity_factor": 1.6,
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
+    results2 = _run_tracking_trials(
+        composition,
+        output_dir,
+        rng,
+        optimizer="simple",
+        gok=h2_gok,
         run_id="run_20250125_091500",
-        clean=True,  # Clean mode - ignore previous
+        clean=True,
     )
 
     # Should not load previous results when clean=True:
@@ -432,41 +402,31 @@ def test_composition_isolation(tmp_path, rng):
     """Test that results from different compositions don't interfere."""
     # H2/H3 with a 1.6 factor so EMT's long H–H bond passes the gate; this exercises
     # composition-isolated output dirs, not a specific metal.
-    run_trials(
-        composition=["H", "H"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={
+    _run_tracking_trials(
+        ["H", "H"],
+        tmp_path / "H2_searches",
+        rng,
+        gok={
             "niter": 2,
             "niter_local_relaxation": 20,
             "system_type": "gas_cluster",
             "connectivity_factor": 1.6,
         },
-        output_dir=str(tmp_path / "H2_searches"),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
         run_id="run_20250124_143022",
-        clean=False,
     )
-
-    run_trials(
-        composition=["H", "H", "H"],
-        global_optimizer="ga",
-        global_optimizer_kwargs={
+    _run_tracking_trials(
+        ["H", "H", "H"],
+        tmp_path / "H3_searches",
+        rng,
+        optimizer="ga",
+        gok={
             "niter": 1,
             "niter_local_relaxation": 20,
             "population_size": 4,
             "system_type": "gas_cluster",
             "connectivity_factor": 1.6,
         },
-        output_dir=str(tmp_path / "H3_searches"),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
         run_id="run_20250124_143022",
-        clean=False,
     )
 
     h2_dir = tmp_path / "H2_searches"

@@ -14,7 +14,6 @@ import tests.constants as _tc
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import is_scgo_db
 from scgo.metadata.run_dir import get_run_directories, load_run_dir_record
-from scgo.param_presets import get_ts_search_params
 from scgo.system_types import SystemType
 
 # Re-exported for `from tests.helpers import ...` (single source: _tc).
@@ -219,27 +218,6 @@ def gas_fixture_atoms(
     return atoms
 
 
-def emt_ts_search_kwargs(
-    system_type: SystemType,
-    *,
-    surface_config=None,
-    parallel: bool = False,
-    torchsim: bool = False,
-) -> dict:
-    """Shared EMT TS kwargs used by runner/integration smoke tests."""
-    kwargs = {
-        **get_ts_search_params(
-            system_type=system_type,
-            surface_config=surface_config,
-            calculator="EMT",
-            calculator_kwargs={},
-        ),
-        "use_parallel_neb": parallel,
-        "use_torchsim": torchsim,
-    }
-    return kwargs
-
-
 def adsorbates_oh(*, n: int = 1) -> list[Atoms]:
     return [
         Atoms(
@@ -265,34 +243,14 @@ class MockRelaxer:
 
 
 def positions_equal(a: Atoms, b: Atoms, tolerance: float = 1e-6) -> bool:
-    """Check if two Atoms objects have the same positions within tolerance.
-
-    Args:
-        a: First Atoms object to compare
-        b: Second Atoms object to compare
-        tolerance: Maximum allowed difference in positions (default: 1e-6)
-
-    Returns:
-        True if positions are equal within tolerance, False otherwise
-
-    Note:
-        This function only compares positions, not other properties like
-        chemical symbols, cell, or other attributes.
-    """
-    if len(a) != len(b):
-        return False
-    return np.allclose(a.get_positions(), b.get_positions(), atol=tolerance)
+    """Return True if ``a`` and ``b`` have matching positions within ``tolerance``."""
+    return len(a) == len(b) and bool(
+        np.allclose(a.get_positions(), b.get_positions(), atol=tolerance)
+    )
 
 
 def create_paired_rngs(seed: int):
-    """Create two RNGs with the same seed for reproducibility testing.
-
-    Args:
-        seed: Integer seed for both RNGs
-
-    Returns:
-        Tuple of (rng1, rng2) both initialized with the same seed
-    """
+    """Create two identically seeded NumPy RNGs."""
     return np.random.default_rng(seed), np.random.default_rng(seed)
 
 
@@ -408,21 +366,10 @@ def compare_minima_lists(
     rtol=REPRODUCIBILITY_RTOL,
     atol=REPRODUCIBILITY_ATOL,
 ):
-    """Compare two lists of minima (energy, atoms) tuples.
-
-    Args:
-        minima1: First list of (energy, atoms) tuples
-        minima2: Second list of (energy, atoms) tuples
-        rtol: Relative tolerance for energy comparison
-        atol: Absolute tolerance for energy comparison
-
-    Returns:
-        True if lists are equal (order-independent), False otherwise
-    """
+    """Order-independent equality check for two ``(energy, Atoms)`` minima lists."""
     if len(minima1) != len(minima2):
         return False
 
-    # Sort by energy to make comparison order-independent
     minima1_sorted = sorted(minima1, key=lambda x: x[0])
     minima2_sorted = sorted(minima2, key=lambda x: x[0])
 
@@ -442,16 +389,7 @@ def compare_minima_lists(
 
 
 def setup_test_atoms(atoms: Atoms, cell_size: float = 10.0, pbc: bool = False) -> Atoms:
-    """Set up standard cell and pbc for test Atoms objects.
-
-    Args:
-        atoms: Atoms object to configure
-        cell_size: Size of the cell (default: 10.0)
-        pbc: Periodic boundary conditions (default: False)
-
-    Returns:
-        The same Atoms object with cell and pbc configured
-    """
+    """Configure cubic cell and PBC on ``atoms`` in-place and return it."""
     atoms.set_cell([cell_size, cell_size, cell_size])
     atoms.set_pbc(pbc)
     return atoms
@@ -467,40 +405,17 @@ def create_test_atoms(
     cell_size: float = 10.0,
     pbc: bool = False,
 ) -> Atoms:
-    """Create test atoms with optional calculator and metadata.
-
-    This is the unified factory for all test atom creation, consolidating
-    create_atoms_with_calc() and create_atoms_with_info() functionality.
-
-    Args:
-        composition: Chemical composition (list or formula string)
-        positions: Optional atom positions (uses defaults if None)
-        calc: Optional calculator (uses EMT() if None and metadata provided)
-        raw_score: Optional energy for metadata
-        trial: Optional trial number for metadata
-        cell_size: Cell size (default: 10.0)
-        pbc: Periodic boundary conditions (default: False)
-
-    Returns:
-        Atoms object configured for testing
-    """
-    # Create atoms with positions if provided
-    if positions is None:
-        atoms = Atoms(composition)
-    else:
-        atoms = Atoms(composition, positions=positions)
-
-    # Attach calculator if provided
+    """Create test Atoms with optional calculator, cell, and metadata tags."""
+    atoms = (
+        Atoms(composition)
+        if positions is None
+        else Atoms(composition, positions=positions)
+    )
     if calc is not None:
         atoms.calc = calc
     elif raw_score is not None or trial is not None:
-        # If metadata provided but no calc, use EMT for consistency
         atoms.calc = EMT()
-
-    # Set up test environment
     setup_test_atoms(atoms, cell_size=cell_size, pbc=pbc)
-
-    # Stamp structure tags if provided
     if raw_score is not None or trial is not None:
         kwargs = {}
         if raw_score is not None:
@@ -508,7 +423,6 @@ def create_test_atoms(
         if trial is not None:
             kwargs["trial_id"] = trial
         set_tags(atoms, **kwargs)
-
     return atoms
 
 
@@ -521,29 +435,7 @@ def run_algorithm_reproducibility_test(
     output_suffix_1: str = "run1",
     output_suffix_2: str = "run2",
 ) -> tuple[list, list]:
-    """Run algorithm reproducibility test by executing twice with the same NumPy seed.
-
-    SCGO algorithms consume only the explicit ``rng`` argument; callers should
-    not rely on Python's global ``random`` module for reproducibility.
-
-    Args:
-        algorithm_func: The algorithm function to test (bh_go or ga_go)
-        composition: Chemical composition list
-        seed: Random seed for reproducibility
-        tmp_path: Pytest tmp_path fixture for output directories
-        algorithm_params: Parameters to pass to the algorithm function
-        output_suffix_1: Suffix for first run output directory
-        output_suffix_2: Suffix for second run output directory
-
-    Returns:
-        Tuple of (minima1, minima2) from the two runs
-
-    Example:
-        >>> minima1, minima2 = run_algorithm_reproducibility_test(
-        ...     bh_go, ["Pt", "Pt", "Pt"], 123, tmp_path,
-        ...     {"niter": 3, "dr": 0.2, "temperature": 0.01}
-        ... )
-    """
+    """Run ``bh_go``/``ga_go`` twice with identical explicit RNG and different global seeds."""
     from scgo.algorithms import ga_go
     from scgo.initialization import create_initial_cluster
 
@@ -601,24 +493,7 @@ def create_preparedb(
     population_size: int | None = None,
     **prepare_kwargs,
 ):
-    """Create a PrepareDB instance for testing.
-
-    This helper reduces duplication in database tests by extracting the common
-    pattern of creating a PrepareDB with the correct stoichiometry.
-
-    Args:
-        atoms: Atoms object to use as simulation cell and for stoichiometry
-        db_path: Path to the database file (Path or string)
-        population_size: Optional population size forwarded to PrepareDB
-        **prepare_kwargs: Any additional keyword args forwarded to PrepareDB
-
-    Returns:
-        PrepareDB instance configured for the given atoms
-
-    Example:
-        >>> db = create_preparedb(pt3_atoms, tmp_path / "test.db", population_size=10)
-        >>> db.add_unrelaxed_candidate(test_atoms, description="test")
-    """
+    """Create and register a ``PrepareDB`` for ``atoms`` at ``db_path``."""
     from ase_ga.data import PrepareDB
 
     all_atom_numbers = [int(num) for num in atoms.get_atomic_numbers()]
@@ -643,17 +518,7 @@ def create_preparedb(
 
 
 def mark_test_minima_as_final(db_path: Path | str) -> None:
-    """Mark all relaxed minima in a test DB as final_unique_minimum.
-
-    TS runs require final-tagged minima from GO. Call this after add_relaxed_step
-    in test fixtures that need run_transition_state_search to find minima.
-
-    Uses ASE db.update() to keep index tables (number_key_values, etc.) in sync.
-    Also adds scgo_metadata so discover_db_files() includes this DB.
-
-    Args:
-        db_path: Path to the database file.
-    """
+    """Mark all relaxed minima in ``db_path`` as ``final_unique_minimum`` and stamp DB."""
     db_path = Path(db_path)
     if not db_path.exists():
         return
@@ -735,26 +600,7 @@ def assert_cluster_valid(
     connectivity_factor: float | None = None,
     check_connectivity: bool | None = None,
 ) -> None:
-    """Assert that a cluster satisfies all standard invariants.
-
-    This helper reduces duplication in tests by consolidating common validation
-    patterns: composition match, connectivity, and no clashes.
-
-    Args:
-        atoms: Atoms object to validate
-        expected_composition: Expected chemical composition list
-        min_distance_factor: Minimum distance factor for clash checking
-            (default: BLMIN_RATIO_DEFAULT, matching the 0.7 production steric floor)
-        connectivity_factor: Connectivity factor to use (default: None uses CONNECTIVITY_FACTOR)
-        check_connectivity: Whether to check connectivity (default: None auto-detects from atom count)
-
-    Raises:
-        AssertionError: If any invariant is violated
-
-    Example:
-        >>> atoms = create_initial_cluster(["Pt", "Pt"], rng=rng)
-        >>> assert_cluster_valid(atoms, ["Pt", "Pt"])
-    """
+    """Assert composition match, connectivity, and clash-free validity of ``atoms``."""
     from scgo.initialization import is_cluster_connected
     from scgo.initialization.geometry_helpers import validate_cluster_structure
     from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
@@ -1620,26 +1466,7 @@ def run_batch_connectivity_test(
     connectivity_factor: float | None = None,
     composition_label: str = "",
 ) -> None:
-    """Run batch connectivity test with uniqueness check.
-
-    This helper reduces duplication in batch connectivity tests by consolidating
-    the common pattern of generating multiple samples, checking connectivity,
-    and verifying uniqueness.
-
-    Args:
-        composition: Target chemical composition
-        mode: Initialization mode name (for error messages)
-        n_atoms: Expected number of atoms
-        rng: Random number generator used to draw per-sample seeds
-        create_atoms_func: Function that creates atoms: (comp, mode, rng) -> Atoms
-        n_samples: Number of samples to generate (default: BATCH_TEST_SAMPLES)
-        uniqueness_threshold: Minimum uniqueness ratio (default: UNIQUENESS_THRESHOLD)
-        connectivity_factor: Connectivity factor to use (default: None uses CONNECTIVITY_FACTOR)
-        composition_label: Label for composition type in error messages (e.g., "bimetallic")
-
-    Raises:
-        pytest.fail: If connectivity or uniqueness checks fail
-    """
+    """Generate ``n_samples`` clusters and assert connectivity and uniqueness ratio."""
     import pytest
 
     from scgo.initialization import get_structure_diagnostics, is_cluster_connected
@@ -1708,13 +1535,6 @@ def run_batch_connectivity_test(
         f"only {len(unique_signatures)}/{n_samples} "
         f"({uniqueness_ratio:.1%}) unique structures in {mode} mode batch test"
     )
-
-
-def _make_minima_atoms(raw_score: float, run_id: str) -> Atoms:
-    """Create a Pt atom with the metadata required by ``filter_unique_minima``."""
-    atoms = Atoms("Pt", positions=[[0, 0, 0]])
-    atoms.info = {"key_value_pairs": {"raw_score": raw_score, "run_id": run_id}}
-    return atoms
 
 
 def _pt3_with_calc() -> tuple[Atoms, Any]:

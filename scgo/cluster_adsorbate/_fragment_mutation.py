@@ -26,7 +26,6 @@ from scgo.cluster_adsorbate.helpers import (
     resolve_fragment_anchor_and_bond_axis,
     resolve_fragment_local_anchor_and_bond_axis,
 )
-from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.surface.validation import (
     effective_deposit_validation_policy,
@@ -93,6 +92,7 @@ class _FragmentMutation(MutationOperator):
         verbose: bool = False,
         surface_normal_axis: int = 2,
         layer_cluster_threshold_ang: float | str | None = "auto",
+        adsorption_height_min: float | None = None,
         allow_cluster_fragmentation: bool = False,
         allow_adsorbate_surface_detachment: bool = False,
         enforce_adsorbate_subgraph_integrity: bool = True,
@@ -112,6 +112,7 @@ class _FragmentMutation(MutationOperator):
         self.cluster_adsorbate_config = cluster_adsorbate_config
         self.surface_normal_axis = surface_normal_axis
         self.layer_cluster_threshold_ang = layer_cluster_threshold_ang
+        self.adsorption_height_min = adsorption_height_min
         self.allow_cluster_fragmentation = bool(allow_cluster_fragmentation)
         self.allow_adsorbate_surface_detachment = bool(
             allow_adsorbate_surface_detachment
@@ -213,10 +214,8 @@ class _FragmentMutation(MutationOperator):
                 _FRAGMENT_MUTATION_MAX_ATTEMPTS,
             ),
             "random_spin_about_normal": True,
-            "blmin_ratio": max(base.blmin_ratio, BLMIN_RATIO_DEFAULT),
-            "structure_min_distance_factor": max(
-                base.structure_min_distance_factor, BLMIN_RATIO_DEFAULT
-            ),
+            "blmin_ratio": base.effective_blmin_ratio,
+            "structure_min_distance_factor": base.effective_min_distance_factor,
             "structure_connectivity_factor": cf,
         }
         if structure_check_connectivity is not None:
@@ -275,6 +274,7 @@ class _FragmentMutation(MutationOperator):
             connectivity_factor=connectivity_factor,
             use_mic=use_mic,
             mobile_symbols=mobile_symbols or None,
+            adsorption_height_min=self.adsorption_height_min,
             layer_cluster_threshold_ang=self.layer_cluster_threshold_ang,
         )
 
@@ -310,14 +310,9 @@ class _FragmentMutation(MutationOperator):
             n_core_mobile=n_core_mobile,
             adsorbate_fragment_lengths=adsorbate_fragment_lengths,
         )
-        min_dist_factor = max(
-            float(
-                resolve_cluster_adsorbate_config(
-                    self.cluster_adsorbate_config
-                ).structure_min_distance_factor
-            ),
-            BLMIN_RATIO_DEFAULT,
-        )
+        min_dist_factor = resolve_cluster_adsorbate_config(
+            self.cluster_adsorbate_config
+        ).effective_min_distance_factor
         ok, _msg = validate_supported_cluster_deposit(
             combined,
             n_slab,

@@ -22,15 +22,6 @@ from scgo.system_types.connectivity_factor import (
 )
 
 
-def _is_graph_connected(n: int, edge_i: np.ndarray, edge_j: np.ndarray) -> bool:
-    """True if ``n`` nodes form a single connected component under the given edges."""
-    if n <= 1:
-        return True
-    if len(edge_i) < n - 1:
-        return False
-    return len(union_find_components(n, edge_i, edge_j)) <= 1
-
-
 def positions_geometry_ok(
     pos: np.ndarray,
     zs: list[int] | np.ndarray,
@@ -57,7 +48,10 @@ def positions_geometry_ok(
     cf_norm = normalize_connectivity_factor(cf)
     bond_limits = bond_thresholds_for_pairs(radii, symbols, iu, ju, cf_norm)
     bonded = dists <= bond_limits
-    return _is_graph_connected(n, iu[bonded], ju[bonded])
+    edge_i = iu[bonded]
+    if len(edge_i) < n - 1:
+        return False
+    return len(union_find_components(n, edge_i, ju[bonded])) <= 1
 
 
 def child_geometry_ok(

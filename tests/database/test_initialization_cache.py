@@ -8,18 +8,14 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 
 import pytest
 from ase import Atoms
 
-from scgo.database import (
-    SCGODatabaseManager,
-    close_data_connection,
-    setup_database,
-)
+from scgo.database import SCGODatabaseManager
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.cache import UnifiedCache
+from tests.database.conftest import make_run_with_minima as _make_run_with_minima
 from tests.helpers import final_minima_kvp
 
 
@@ -114,37 +110,6 @@ def test_unified_cache_clear_prefix():
     assert c.get("db_manager", "/dir_a:k2") is None
     assert c.get("db_manager", "/dir_b:k1") == 3
     assert c.get("other_ns", "/dir_a:k1") == 4
-
-
-def _make_run_with_minima(
-    base_dir: Path,
-    n_rows: int,
-    *,
-    run_id: str = "run_20250101_000000_000000",
-    db_name: str = "ga_go.db",
-    enable_wal_mode: bool = False,
-) -> Path:
-    """Create ``base_dir/<run_id>/<db_name>`` holding ``n_rows`` final minima."""
-    run_dir = base_dir / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    template = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    da = setup_database(
-        run_dir,
-        db_name,
-        template,
-        initial_candidate=template,
-        enable_wal_mode=enable_wal_mode,
-    )
-    try:
-        for i in range(n_rows):
-            a = template.copy()
-            a.positions[1][0] += 0.05 * i
-            a.info["key_value_pairs"] = final_minima_kvp(-10.0 - i)
-            a.info["data"] = {"tag": f"row_{i}"}
-            da.add_relaxed_step(a)
-    finally:
-        close_data_connection(da)
-    return run_dir / db_name
 
 
 @pytest.mark.requires_cache_isolation
@@ -324,8 +289,6 @@ def test_manager_cache_metadata_folded_into_value(tmp_path):
         base_dir=tmp_path, enable_caching=True, cache_ttl_seconds=10
     )
     try:
-        assert not hasattr(manager, "_cache_entries")
-
         key = manager._make_cache_key("ref_structs", "run_*/*.db", "Pt2", 10)
         fp = manager._compute_files_fingerprint([])
         value = [("e", None)]
@@ -363,20 +326,12 @@ def test_load_reference_structures_edge_cases_and_early_exit(tmp_path):
 
     # Create two runs with 5 structures each; top-3 lowest energies should come back sorted.
     for run_idx, base_score in ((0, -10.0), (1, -5.0)):
-        run_dir = tmp_path / f"run_{run_idx:03d}"
-        run_dir.mkdir(parents=True)
-        template = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-        da = setup_database(run_dir, "ga_go.db", template, initial_candidate=template)
-        try:
-            for j in range(5):
-                a = template.copy()
-                a.positions[1][0] += 0.05 * j
-                # raw_score = -energy -> energy = -(base_score - j) = -base_score + j
-                a.info["key_value_pairs"] = final_minima_kvp(base_score - j)
-                a.info["data"] = {}
-                da.add_relaxed_step(a)
-        finally:
-            close_data_connection(da)
+        _make_run_with_minima(
+            tmp_path,
+            5,
+            run_id=f"run_{run_idx:03d}",
+            base_raw_score=base_score,
+        )
 
     refs = load_reference_structures(
         "run_*/*.db",

@@ -9,7 +9,7 @@ import math
 import os
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 from ase import Atoms
@@ -22,9 +22,11 @@ from scgo.database.connection import (
     apply_sqlite_pragmas,
     close_data_connection,
     get_connection,
-    open_data_connection_for_setup,
+    store_connection_pragma_cfg,
 )
 from scgo.database.constants import (
+    DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    DEFAULT_SQLITE_CACHE_SIZE_MB,
     DEFAULT_STREAM_CHUNK_SIZE,
     SYSTEMS_JSON_COLUMN,
 )
@@ -274,11 +276,13 @@ def setup_database(
                 with contextlib.suppress(OSError):
                     os.remove(aux_file)
 
-    def _prepare_schema() -> list[int]:
+    def _prepare_and_stamp() -> tuple[list[int], bool]:
         target_numbers = list(all_atom_numbers)
+        wal_active = False
         with ase_db_connect(db_file) as prep_db:
-            if getattr(prep_db, "connection", None) is not None:
-                apply_sqlite_pragmas(prep_db.connection)
+            conn = getattr(prep_db, "connection", None)
+            if conn is not None:
+                wal_active = apply_sqlite_pragmas(conn, wal_mode=enable_wal_mode)
             template_rows = list(prep_db.select(simulation_cell=True))
             n_templates = len(template_rows)
 
@@ -304,51 +308,53 @@ def setup_database(
                         f"{stored_stoich} does not match atoms_template "
                         f"{target_numbers}."
                     )
-                return stored_stoich
-
-            prep_db.write(
-                atoms_template,
-                data={"stoichiometry": target_numbers},
-                simulation_cell=True,
-            )
-
-            if initial_candidate is not None:
-                gaid = prep_db.write(
-                    initial_candidate,
-                    origin="StartingCandidateUnrelaxed",
-                    relaxed=0,
-                    generation=0,
-                    extinct=0,
+                resolved_numbers = stored_stoich
+            else:
+                prep_db.write(
+                    atoms_template,
+                    data={"stoichiometry": target_numbers},
+                    simulation_cell=True,
                 )
-                prep_db.update(gaid, gaid=gaid)
-                initial_candidate.info["confid"] = gaid
 
-            return target_numbers
+                if initial_candidate is not None:
+                    gaid = prep_db.write(
+                        initial_candidate,
+                        origin="StartingCandidateUnrelaxed",
+                        relaxed=0,
+                        generation=0,
+                        extinct=0,
+                    )
+                    prep_db.update(gaid, gaid=gaid)
+                    initial_candidate.info["confid"] = gaid
+
+                resolved_numbers = target_numbers
+
+            if conn is not None:
+                _create_database_indices_on_conn(
+                    conn,
+                    db_path=db_file,
+                    enable_expression_indexes=enable_expression_indexes,
+                )
+                _upsert_scgo_metadata_keys(
+                    conn, schema_version=CURRENT_DB_SCHEMA_VERSION
+                )
+
+            return resolved_numbers, wal_active
 
     try:
-        all_atom_numbers = database_retry(
-            _prepare_schema,
+        all_atom_numbers, wal_active = database_retry(
+            _prepare_and_stamp,
             config=PRESET_HPC,
-            operation_name=f"prepare database schema for {db_file}",
+            operation_name=f"setup database {db_file}",
         )
-
-        def _init_indices_and_stamp(conn: sqlite3.Connection) -> None:
-            _create_database_indices_on_conn(
-                conn,
-                db_path=db_file,
-                enable_expression_indexes=enable_expression_indexes,
+        da = DataConnection(db_file)
+        if getattr(da, "c", None) is not None:
+            store_connection_pragma_cfg(
+                da.c,
+                busy_timeout=DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+                cache_size_mb=DEFAULT_SQLITE_CACHE_SIZE_MB,
+                wal_active=wal_active,
             )
-            _upsert_scgo_metadata_keys(conn, schema_version=CURRENT_DB_SCHEMA_VERSION)
-
-        da = database_retry(
-            lambda: open_data_connection_for_setup(
-                db_file,
-                wal_mode=enable_wal_mode,
-                on_open=_init_indices_and_stamp,
-            ),
-            config=PRESET_HPC,
-            operation_name=f"setup database connection for {db_file}",
-        )
         invalidate_db_stamp_cache(db_file)
 
         if logger.isEnabledFor(logging.DEBUG):
@@ -371,41 +377,45 @@ def setup_database(
         raise DatabaseSetupError(f"Failed to setup database {db_file}: {e}") from e
 
 
-def _extract_structures_from_db(
+def extract_minima_from_database_file(
     db_path: str | Path,
     run_id: str,
     *,
-    iter_relaxed_kwargs: dict,
+    require_final: bool = True,
     source_db_relpath: str | None = None,
-    empty_log: Callable[[], None] | None = None,
 ) -> list[tuple[float, Atoms]]:
-    """Load relaxed structures from a stamped SCGO database file."""
-    db_path = str(db_path)
+    """Return minima from ``db_path`` annotated with ``run_id``."""
+    db_path_str = str(db_path)
 
-    if not os.path.exists(db_path):
+    if not os.path.exists(db_path_str):
         return []
 
-    if not is_scgo_db(db_path):
-        logger.debug("Skipping extract: not an SCGO database %s", db_path)
+    if not is_scgo_db(db_path_str):
+        logger.debug("Skipping extract: not an SCGO database %s", db_path_str)
         return []
 
     def _extract() -> list[tuple[float, Atoms]]:
-        with get_connection(db_path) as da:
-            out: list[tuple[float, Atoms]] = []
-            for energy, atoms in iter_relaxed_structures(
-                da,
-                Path(db_path),
-                chunk_size=DEFAULT_STREAM_CHUNK_SIZE,
-                **iter_relaxed_kwargs,
-            ):
-                out.append((float(energy), atoms))
+        with get_connection(db_path_str) as da:
+            out: list[tuple[float, Atoms]] = [
+                (float(energy), atoms)
+                for energy, atoms in iter_relaxed_structures(
+                    da,
+                    Path(db_path_str),
+                    chunk_size=DEFAULT_STREAM_CHUNK_SIZE,
+                    require_final_minimum=require_final,
+                    exclude_transition_states=True,
+                )
+            ]
 
-            if empty_log is not None and not out:
-                empty_log()
+            if require_final and not out:
+                logger.debug(
+                    "No final_unique_minimum-tagged rows in %s (require_final=True)",
+                    db_path_str,
+                )
 
             tag_kwargs: dict[str, str] = {
                 "run_id": run_id,
-                "source_db": os.path.basename(db_path),
+                "source_db": os.path.basename(db_path_str),
             }
             if source_db_relpath is not None:
                 tag_kwargs["source_db_relpath"] = source_db_relpath
@@ -417,39 +427,12 @@ def _extract_structures_from_db(
     try:
         return database_retry(
             _extract,
-            operation_name=f"extract structures from {db_path}",
+            operation_name=f"extract structures from {db_path_str}",
         )
     except (sqlite3.DatabaseError, OSError, ValueError, AttributeError) as e:
         raise SCGODatabaseError(
-            f"Failed to extract structures from {db_path}: {e}"
+            f"Failed to extract structures from {db_path_str}: {e}"
         ) from e
-
-
-def extract_minima_from_database_file(
-    db_path: str | Path,
-    run_id: str,
-    *,
-    require_final: bool = True,
-    source_db_relpath: str | None = None,
-) -> list[tuple[float, Atoms]]:
-    """Return minima from ``db_path`` annotated with ``run_id``."""
-    return _extract_structures_from_db(
-        db_path,
-        run_id,
-        iter_relaxed_kwargs={
-            "require_final_minimum": require_final,
-            "exclude_transition_states": True,
-        },
-        source_db_relpath=source_db_relpath,
-        empty_log=(
-            lambda: logger.debug(
-                "No final_unique_minimum-tagged rows in %s (require_final=True)",
-                db_path,
-            )
-        )
-        if require_final
-        else None,
-    )
 
 
 def load_previous_run_results(

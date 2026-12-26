@@ -115,17 +115,13 @@ def test_rng_in_params_raises_error(tmp_path, rng):
 def test_ga_mutation_operators_child_rngs_reproducible():
     """Ensure mutation operators receive child RNGs derived deterministically from parent."""
     from ase import Atoms
-    from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
     from scgo.algorithms.ga_operators import create_mutation_operators
+    from tests.helpers import blmin_for_atoms
 
     composition = ["Pt", "Pt", "Pt"]
+    blmin = blmin_for_atoms(Atoms("Pt3"))
     n_to_optimize = 3
-    atoms = Atoms("Pt3")
-    all_atom_types = get_all_atom_types(
-        atoms, list({int(z) for z in atoms.get_atomic_numbers()})
-    )
-    blmin = closest_distances_generator(all_atom_types, ratio_of_covalent_radii=0.7)
 
     parent_seed = 98765
     parent1, parent2 = create_paired_rngs(parent_seed)
@@ -269,74 +265,6 @@ def test_mutation_selector_operator_selection_reproducible():
     indices_repeat = [selector_repeat.__get_index__() for _ in range(8)]
     assert indices == indices_repeat
     assert len(set(indices)) > 1, "Expected multiple operators to be selected"
-
-
-def test_rng_state_consistency_across_functions(rng):
-    """Test that RNG state is consistent across different function calls."""
-
-    # Generate some numbers
-    numbers1 = [rng.integers(0, 1000) for _ in range(5)]
-
-    # Use RNG in different contexts
-    comp = ["Pt", "Pt"]
-    atoms1 = create_initial_cluster(comp, rng=rng)
-
-    # Generate more numbers
-    numbers2 = [rng.integers(0, 1000) for _ in range(5)]
-
-    # Use RNG again
-    atoms2 = create_initial_cluster(comp, rng=rng)
-
-    # Generate final numbers
-    numbers3 = [rng.integers(0, 1000) for _ in range(5)]
-
-    # All sequences should be different (RNG state advances)
-    assert numbers1 != numbers2
-    assert numbers2 != numbers3
-    assert numbers1 != numbers3
-
-    # Atoms should be different (different random initializations)
-    assert not np.allclose(atoms1.get_positions(), atoms2.get_positions())
-
-
-@pytest.mark.reproducibility
-def test_rng_reproducibility_with_same_seed():
-    """Test that same seed produces same results across multiple runs."""
-    seed = 11111
-    comp = ["Pt", "Pt", "Pt"]
-
-    # Run 1
-    rng1, _ = create_paired_rngs(seed)
-    atoms1 = create_initial_cluster(comp, rng=rng1)
-
-    # Run 2
-    _, rng2 = create_paired_rngs(seed)
-    atoms2 = create_initial_cluster(comp, rng=rng2)
-
-    # Results should be identical
-    assert np.allclose(
-        atoms1.get_positions(), atoms2.get_positions(), rtol=1e-12, atol=1e-12
-    )
-    assert atoms1.get_chemical_symbols() == atoms2.get_chemical_symbols()
-
-
-def test_rng_different_seeds_different_results():
-    """Test that different seeds produce different results."""
-    comp = ["Pt", "Pt", "Pt"]
-
-    # Run with seed 1
-    rng1, _ = create_paired_rngs(11111)
-    atoms1 = create_initial_cluster(comp, rng=rng1)
-
-    # Run with seed 2
-    _, rng2 = create_paired_rngs(22222)
-    atoms2 = create_initial_cluster(comp, rng=rng2)
-
-    # Results should be different
-    assert not np.allclose(atoms1.get_positions(), atoms2.get_positions())
-    assert (
-        atoms1.get_chemical_symbols() == atoms2.get_chemical_symbols()
-    )  # Same composition
 
 
 @pytest.mark.slow

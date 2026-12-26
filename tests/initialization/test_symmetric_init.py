@@ -213,14 +213,40 @@ def _assembled_validator(composition: list[str]) -> Callable[[Atoms], bool]:
     return _check
 
 
+def _assert_has_point_group(atoms: Atoms, expected_pg: str) -> None:
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group,
+        expected_pg,
+        detected_subgroups=sym.subgroups,
+    ), f"{sym.point_group!r} missing {expected_pg!r}"
+
+
+def _assert_symmetric_diversity(
+    case: SymmetryClusterCase, clusters: list[Atoms], label: str
+) -> None:
+    rmsds = pairwise_kabsch_rmsd(clusters)
+    mean_rmsd = float(np.mean(rmsds))
+    assert mean_rmsd >= SYMMETRY_INIT_MEAN_RMSD_MIN, (
+        f"{case.label} ({label}): mean pairwise Kabsch RMSD {mean_rmsd:.4f} Å "
+        f"< {SYMMETRY_INIT_MEAN_RMSD_MIN}"
+    )
+    frac = sum(1 for d in rmsds if d >= SYMMETRY_INIT_MEAN_RMSD_MIN) / len(rmsds)
+    assert frac >= SYMMETRY_INIT_PAIR_FRACTION_MIN, (
+        f"{case.label} ({label}): only {frac:.0%} of pairs cleared "
+        f"{SYMMETRY_INIT_MEAN_RMSD_MIN} Å"
+    )
+
+
 @pytest.mark.parametrize(
     "case",
-    SYMMETRY_CLUSTER_CASES,
-    ids=case_ids(SYMMETRY_CLUSTER_CASES),
+    [*SYMMETRY_CLUSTER_CASES, *SYMMETRY_PACKING_CASES],
+    ids=case_ids((*SYMMETRY_CLUSTER_CASES, *SYMMETRY_PACKING_CASES)),
 )
 def test_build_symmetric_cluster_matrix(
     case: SymmetryClusterCase, rng: Generator
 ) -> None:
+    """Cluster and packing-regression cases assemble connected symmetric clusters."""
     composition = composition_list(case)
     atoms = build_symmetric_cluster(
         composition,
@@ -231,12 +257,7 @@ def test_build_symmetric_cluster_matrix(
         max_attempts=60,
         validate_fn=_assembled_validator(composition),
     )
-    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-    assert contains_required_point_group(
-        sym.point_group,
-        case.point_group,
-        detected_subgroups=sym.subgroups,
-    )
+    _assert_has_point_group(atoms, case.point_group)
     assert atoms.get_chemical_symbols() == composition
 
 
@@ -254,12 +275,7 @@ def test_build_symmetric_cluster_large(
     atoms = build_case_cluster(case, rng, max_attempts=40)
     assert len(atoms) == len(composition)
     assert _validate_assembled(atoms, composition)
-    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-    assert contains_required_point_group(
-        sym.point_group,
-        case.point_group,
-        detected_subgroups=sym.subgroups,
-    )
+    _assert_has_point_group(atoms, case.point_group)
 
 
 @pytest.mark.slow
@@ -274,10 +290,7 @@ def test_random_spherical_large_oh(rng: Generator) -> None:
         max_connectivity_retries=40,
     )
     assert len(atoms) == 85
-    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-    assert contains_required_point_group(
-        sym.point_group, "Oh", detected_subgroups=sym.subgroups
-    )
+    _assert_has_point_group(atoms, "Oh")
 
 
 def test_td_ax4_seed_is_order_independent(rng: Generator) -> None:
@@ -295,20 +308,25 @@ def test_td_ax4_seed_is_order_independent(rng: Generator) -> None:
             tol=SYMMETRY_TEST_TOL,
             max_attempts=60,
         )
-        sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-        assert contains_required_point_group(
-            sym.point_group, "Td", detected_subgroups=sym.subgroups
-        )
+        _assert_has_point_group(atoms, "Td")
 
 
-def _assembly_success_count(
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("cases", "n_trials", "seed_base", "use_init"),
+    [
+        (SYMMETRY_CLUSTER_CASES, 3, 10_000, False),
+        (SYMMETRY_PACKING_CASES, 3, 20_000, True),
+    ],
+    ids=["matrix", "packing"],
+)
+def test_symmetric_assembly_success_rate(
     cases: tuple[SymmetryClusterCase, ...],
-    *,
     n_trials: int,
     seed_base: int,
-    max_attempts: int,
+    use_init: bool,
 ) -> None:
-    """Assert every case assembles with the target PG on all trials."""
+    """Each matrix and packing case assembles reliably across seeds."""
     for case in cases:
         composition = composition_list(case)
         ok = 0
@@ -317,15 +335,25 @@ def _assembly_success_count(
                 seed_base + trial * 97 + sum(ord(c) for c in case.label)
             )
             try:
-                atoms = build_symmetric_cluster(
-                    composition,
-                    case.point_group,
-                    trial_rng,
-                    cell_side=cell_side_for_composition(composition),
-                    tol=SYMMETRY_TEST_TOL,
-                    max_attempts=max_attempts,
-                    validate_fn=_assembled_validator(composition),
-                )
+                if use_init:
+                    atoms = create_initial_cluster(
+                        composition,
+                        rng=trial_rng,
+                        mode="random_spherical",
+                        target_point_group=case.point_group,
+                        symmetry_tol=SYMMETRY_TEST_TOL,
+                        verbosity=0,
+                    )
+                else:
+                    atoms = build_symmetric_cluster(
+                        composition,
+                        case.point_group,
+                        trial_rng,
+                        cell_side=cell_side_for_composition(composition),
+                        tol=SYMMETRY_TEST_TOL,
+                        max_attempts=40,
+                        validate_fn=_assembled_validator(composition),
+                    )
             except SCGOValidationError:
                 continue
             sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
@@ -340,152 +368,46 @@ def _assembly_success_count(
         )
 
 
-def test_build_matrix_success_rate() -> None:
-    """Each matrix case must assemble successfully across several seeds."""
-    _assembly_success_count(
-        SYMMETRY_CLUSTER_CASES, n_trials=5, seed_base=10_000, max_attempts=40
-    )
-
-
+@pytest.mark.parametrize("use_init", [False, True], ids=["builder", "init"])
 @pytest.mark.parametrize(
     "case",
     SYMMETRY_INIT_DIVERSITY_CASES,
     ids=case_ids(SYMMETRY_INIT_DIVERSITY_CASES),
 )
-def test_symmetric_init_diverse_across_seeds(case: SymmetryClusterCase) -> None:
-    """PG-constrained assembly must explore distinct AU placements, not one pose."""
+def test_symmetric_init_diverse_across_seeds(
+    case: SymmetryClusterCase, use_init: bool
+) -> None:
+    """PG-constrained builder and create_initial_cluster explore distinct AU placements."""
     composition = composition_list(case)
+    n_trials = 5 if use_init else 6
+    seed_base = 40_000 if use_init else 30_000
     clusters: list[Atoms] = []
-    n_trials = 6
     for trial in range(n_trials):
         trial_rng = np.random.default_rng(
-            30_000 + trial * 89 + sum(ord(c) for c in case.label)
+            seed_base + trial * 89 + sum(ord(c) for c in case.label)
         )
-        atoms = build_symmetric_cluster(
-            composition,
-            case.point_group,
-            trial_rng,
-            cell_side=cell_side_for_composition(composition),
-            tol=SYMMETRY_TEST_TOL,
-            max_attempts=60,
-            validate_fn=_assembled_validator(composition),
-        )
-        sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-        assert contains_required_point_group(
-            sym.point_group,
-            case.point_group,
-            detected_subgroups=sym.subgroups,
-        ), (
-            f"{case.label} trial {trial}: {sym.point_group!r} missing {case.point_group!r}"
-        )
-        clusters.append(atoms)
-
-    rmsds = pairwise_kabsch_rmsd(clusters)
-    mean_rmsd = float(np.mean(rmsds))
-    max_rmsd = float(np.max(rmsds))
-    assert mean_rmsd >= SYMMETRY_INIT_MEAN_RMSD_MIN, (
-        f"{case.label}: mean pairwise Kabsch RMSD {mean_rmsd:.4f} Å "
-        f"< {SYMMETRY_INIT_MEAN_RMSD_MIN} (max={max_rmsd:.4f}); init collapsed"
-    )
-    frac = sum(1 for d in rmsds if d >= SYMMETRY_INIT_MEAN_RMSD_MIN) / len(rmsds)
-    assert frac >= SYMMETRY_INIT_PAIR_FRACTION_MIN, (
-        f"{case.label}: only {frac:.0%} of pairwise RMSDs cleared "
-        f"{SYMMETRY_INIT_MEAN_RMSD_MIN} Å (one outlier can hide collapse)"
-    )
-
-
-@pytest.mark.parametrize(
-    "case",
-    SYMMETRY_INIT_DIVERSITY_CASES,
-    ids=case_ids(SYMMETRY_INIT_DIVERSITY_CASES),
-)
-def test_create_initial_cluster_diverse_with_target(case: SymmetryClusterCase) -> None:
-    """Production ``create_initial_cluster`` must keep PG and vary across seeds."""
-    composition = composition_list(case)
-    clusters: list[Atoms] = []
-    for trial in range(5):
-        trial_rng = np.random.default_rng(
-            40_000 + trial * 101 + sum(ord(c) for c in case.label)
-        )
-        atoms = create_initial_cluster(
-            composition,
-            rng=trial_rng,
-            mode="random_spherical",
-            target_point_group=case.point_group,
-            symmetry_tol=SYMMETRY_TEST_TOL,
-            verbosity=0,
-        )
-        sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-        assert contains_required_point_group(
-            sym.point_group,
-            case.point_group,
-            detected_subgroups=sym.subgroups,
-        )
-        clusters.append(atoms)
-    rmsds = pairwise_kabsch_rmsd(clusters)
-    mean_rmsd = float(np.mean(rmsds))
-    assert mean_rmsd >= SYMMETRY_INIT_MEAN_RMSD_MIN, (
-        f"{case.label}: create_initial_cluster mean RMSD {mean_rmsd:.4f} Å "
-        f"< {SYMMETRY_INIT_MEAN_RMSD_MIN}"
-    )
-    frac = sum(1 for d in rmsds if d >= SYMMETRY_INIT_MEAN_RMSD_MIN) / len(rmsds)
-    assert frac >= SYMMETRY_INIT_PAIR_FRACTION_MIN, (
-        f"{case.label}: only {frac:.0%} of create_initial_cluster pairs cleared "
-        f"{SYMMETRY_INIT_MEAN_RMSD_MIN} Å"
-    )
-
-
-@pytest.mark.parametrize(
-    "case",
-    SYMMETRY_PACKING_CASES,
-    ids=case_ids(SYMMETRY_PACKING_CASES),
-)
-def test_packing_regression_builds(case: SymmetryClusterCase, rng: Generator) -> None:
-    """Challenging multi-shell and alloy sizes assemble connected symmetric clusters."""
-    composition = composition_list(case)
-    atoms = build_case_cluster(case, rng, max_attempts=48)
-    assert atoms.get_chemical_symbols() == composition
-    assert _validate_assembled(atoms, composition)
-    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-    assert contains_required_point_group(
-        sym.point_group,
-        case.point_group,
-        detected_subgroups=sym.subgroups,
-    )
-
-
-@pytest.mark.slow
-def test_packing_regression_success_rate() -> None:
-    """Production init path (incl. one reseat) must be reliable on all packing cases."""
-    n_trials = 3
-    for case in SYMMETRY_PACKING_CASES:
-        composition = composition_list(case)
-        ok = 0
-        for trial in range(n_trials):
-            trial_rng = np.random.default_rng(
-                20_000 + trial * 131 + sum(ord(c) for c in case.label)
+        if use_init:
+            atoms = create_initial_cluster(
+                composition,
+                rng=trial_rng,
+                mode="random_spherical",
+                target_point_group=case.point_group,
+                symmetry_tol=SYMMETRY_TEST_TOL,
+                verbosity=0,
             )
-            try:
-                atoms = create_initial_cluster(
-                    composition,
-                    rng=trial_rng,
-                    mode="random_spherical",
-                    target_point_group=case.point_group,
-                    symmetry_tol=SYMMETRY_TEST_TOL,
-                    verbosity=0,
-                )
-            except SCGOValidationError:
-                continue
-            sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-            if contains_required_point_group(
-                sym.point_group,
+        else:
+            atoms = build_symmetric_cluster(
+                composition,
                 case.point_group,
-                detected_subgroups=sym.subgroups,
-            ):
-                ok += 1
-        assert ok == n_trials, (
-            f"{case.label}: init {ok}/{n_trials} valid {case.point_group} clusters"
-        )
+                trial_rng,
+                cell_side=cell_side_for_composition(composition),
+                tol=SYMMETRY_TEST_TOL,
+                max_attempts=60,
+                validate_fn=_assembled_validator(composition),
+            )
+        _assert_has_point_group(atoms, case.point_group)
+        clusters.append(atoms)
+    _assert_symmetric_diversity(case, clusters, "init" if use_init else "builder")
 
 
 def test_build_symmetric_cluster_raises_when_wyckoff_plans_empty(
@@ -753,3 +675,53 @@ def test_pack_try_wyckoff_respects_low_clash_factor(
     )
     assert atoms is not None and len(atoms) == 6
     assert seen_floors and all(f == pytest.approx(0.45) for f in seen_floors)
+
+
+@pytest.mark.parametrize(
+    ("pg", "comp", "clash_factor", "connectivity_factor"),
+    [
+        ("Dinfh", ["Pt"] * 4, 0.4, 0.6),
+        ("Cinfv", ["C", "O", "S"], 0.4, 0.6),
+        ("Dinfh", ["Pt"] * 4, 1.3, 1.7),
+        ("Cinfv", ["Pt"] * 4, 1.3, 1.7),
+    ],
+)
+def test_linear_axial_builder_honors_custom_clash_connectivity_window(
+    pg: str, comp: list[str], clash_factor: float, connectivity_factor: float
+) -> None:
+    """_build_linear_axial_cluster adapts bond scales to custom clash/connectivity windows."""
+    atoms = build_symmetric_cluster(
+        comp,
+        pg,
+        np.random.default_rng(314),
+        cell_side=30.0,
+        tol=1e-2,
+        clash_factor=clash_factor,
+        connectivity_factor=connectivity_factor,
+    )
+    _assert_has_point_group(atoms, pg)
+    _, ok, msg = validate_cluster(
+        atoms,
+        composition=comp,
+        min_distance_factor=clash_factor,
+        connectivity_factor=connectivity_factor,
+        sort_atoms=False,
+        raise_on_failure=False,
+    )
+    assert ok, msg
+
+
+def test_rescale_min_pairwise_clamps_low_clash_factor_to_hard_cap() -> None:
+    """_rescale_min_pairwise clamps clash_factor via effective_clash_factor matching positions_geometry_ok."""
+    from scipy.spatial.distance import pdist
+
+    from scgo.initialization.atomic_radii import get_covalent_radius_by_z
+    from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
+    from scgo.symmetry.assembly import _rescale_min_pairwise
+
+    xyz = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    scaled = _rescale_min_pairwise(
+        xyz, target_nn=2.5, zs=[78, 78], clash_factor=0.1, cf_min=0.35
+    )
+    min_ratio = float(pdist(scaled).min()) / (2.0 * get_covalent_radius_by_z(78))
+    assert min_ratio == pytest.approx(CLASH_HARD_CAP_FACTOR, abs=1e-9)

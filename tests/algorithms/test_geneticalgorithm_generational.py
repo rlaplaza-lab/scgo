@@ -248,7 +248,6 @@ def test_offspring_build_context_picklable(rng: Generator) -> None:
         cell=[10.0, 10.0, 10.0],
         rng=rng,
         use_adaptive=True,
-        current_mutation_probability=0.3,
         attach_emt=True,
     )
     unpickled = pickle.loads(pickle.dumps(ctx))
@@ -256,7 +255,7 @@ def test_offspring_build_context_picklable(rng: Generator) -> None:
     assert unpickled.composition == ctx.composition
     assert unpickled.blmin == ctx.blmin
     assert unpickled.system_type == "gas_cluster"
-    assert unpickled.current_mutation_probability == pytest.approx(0.3)
+    assert not hasattr(unpickled, "current_mutation_probability")
     assert unpickled.name_map == ctx.name_map
     assert len(unpickled.operators_list) == len(ctx.operators_list)
     assert unpickled.atoms_template.calc is None
@@ -1030,22 +1029,38 @@ def test_read_candidate_batch_none_and_sorted_by_gaid(tmp_path: Path) -> None:
     assert confids == sorted(confids)
 
 
-def test_read_candidate_batch_uses_single_metadata_only_select(tmp_path: Path) -> None:
-    """_read_candidate_batch scans the DB once with include_data=False."""
-    da, _pt2 = _make_unrelaxed_db(tmp_path, "meta.db", 2)
-    original_select = da.c.select
-    meta_select_kwargs: list[dict[str, Any]] = []
+def test_read_candidate_batch_uses_filtered_sql_without_full_table_scan(
+    tmp_path: Path,
+) -> None:
+    """_read_candidate_batch uses filtered SQL (no da.c.select scan) and loads only taken blobs."""
+    da, pt2 = _make_unrelaxed_db(tmp_path, "meta.db", 4)
+    all_pending = _read_candidate_batch(da, to_take=None)
+    _add_relaxed_step(da, pt2, int(all_pending[0].info["confid"]))
 
-    def _spy_select(*args: Any, **kwargs: Any) -> Any:
-        if "gaid" not in kwargs and not args:
-            meta_select_kwargs.append(kwargs)
-        return original_select(*args, **kwargs)
+    get_atoms_calls: list[int] = []
+    real_get_atoms = da.get_atoms
 
-    with patch.object(da.c, "select", side_effect=_spy_select):
-        _read_candidate_batch(da, to_take=10)
+    def _spy_get_atoms(row_id: int, *args: Any, **kwargs: Any) -> Atoms:
+        get_atoms_calls.append(int(row_id))
+        return real_get_atoms(row_id, *args, **kwargs)
 
-    assert len(meta_select_kwargs) == 1
-    assert meta_select_kwargs[0].get("include_data") is False
+    real_select = da.c.select
+
+    def _forbid_full_select(*args: Any, **kwargs: Any) -> Any:
+        if not args:
+            raise AssertionError(
+                "SQLite _read_candidate_batch must not run a full-table da.c.select()"
+            )
+        return real_select(*args, **kwargs)
+
+    with (
+        patch.object(da.c, "select", side_effect=_forbid_full_select),
+        patch.object(da, "get_atoms", side_effect=_spy_get_atoms),
+    ):
+        batch = _read_candidate_batch(da, to_take=2)
+
+    assert len(batch) == 2
+    assert len(get_atoms_calls) == 2
 
 
 def test_read_candidate_batch_excludes_many_relaxed_gaids(tmp_path: Path) -> None:
@@ -1107,10 +1122,10 @@ def test_use_adaptive_mutations_false_keeps_weights_constant(
     assert all(c is None for c in seen_credits)
 
 
-def test_build_offspring_jobs_falls_back_to_unary_mutation_for_single_member_pop() -> (
+def test_build_offspring_jobs_short_circuits_single_member_and_single_frag_frozen_core() -> (
     None
 ):
-    """A 1-member GA population must emit mutation_only jobs instead of deadlocking."""
+    """1-member pop skips get_two_candidates; single-frag freeze_core forces unary mutation."""
     from types import SimpleNamespace
     from typing import cast
 
@@ -1118,22 +1133,27 @@ def test_build_offspring_jobs_falls_back_to_unary_mutation_for_single_member_pop
         _build_offspring_jobs_for_wave,
         _OffspringWaveState,
     )
+    from scgo.system_types import AdsorbateDefinition
 
     sole = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    pop = SimpleNamespace(pop=[sole], get_two_candidates=lambda: None)
+    calls = {"n": 0}
+
+    def _get_two() -> Any:
+        calls["n"] += 1
+        return None
+
+    pop = SimpleNamespace(pop=[sole], get_two_candidates=_get_two)
     offspring_ctx = SimpleNamespace(
         system_type="surface",
         n_slab=0,
         n_frozen_prefix=0,
         adsorbate_definition=None,
+        freeze_core_geometry=False,
         validation=SimpleNamespace(
             target_point_group=None,
             symmetry_tol=1e-3,
             symmetry_rmsd_max=0.05,
         ),
-        adaptive_config={"unary_offspring_fraction": 0.0},
-        operators_epoch=0,
-        current_mutation_probability=0.4,
     )
     state = _OffspringWaveState()
     jobs = _build_offspring_jobs_for_wave(
@@ -1143,11 +1163,41 @@ def test_build_offspring_jobs_falls_back_to_unary_mutation_for_single_member_pop
         rng=np.random.default_rng(0),
         generation=0,
         state=state,
+        adaptive_config={"unary_offspring_fraction": 0.0},
+        current_mutation_probability=0.4,
     )
     assert len(jobs) == 3
-    assert all(job["mutation_only"] is True for job in jobs)
-    assert all(job["forced_mutation_only"] is True for job in jobs)
+    assert calls["n"] == 0  # Short-circuited without spamming get_two_candidates!
+    assert all(j["mutation_only"] and j["forced_mutation_only"] for j in jobs)
     assert state.parents_exhausted is False
+
+    # 2-member pop with freeze_core_geometry=True and 1 adsorbate fragment forces unary
+    p2 = sole.copy()
+    pop2 = SimpleNamespace(pop=[sole, p2], get_two_candidates=lambda: (sole, p2))
+    fc_ctx = SimpleNamespace(
+        system_type="gas_cluster_adsorbate",
+        n_slab=0,
+        n_frozen_prefix=0,
+        adsorbate_definition=AdsorbateDefinition(
+            core_symbols=["Pt", "Pt"],
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[2],
+        ),
+        freeze_core_geometry=True,
+        validation=offspring_ctx.validation,
+    )
+    jobs_fc = _build_offspring_jobs_for_wave(
+        jobs_target=2,
+        population=cast(Any, pop2),
+        offspring_ctx=cast(Any, fc_ctx),
+        rng=np.random.default_rng(1),
+        generation=0,
+        state=_OffspringWaveState(),
+        adaptive_config={"unary_offspring_fraction": 0.0},
+        current_mutation_probability=0.4,
+    )
+    assert len(jobs_fc) == 2
+    assert all(j["mutation_only"] and j["forced_mutation_only"] for j in jobs_fc)
 
 
 def test_forced_mutation_only_does_not_cross_sole_member_when_unary_fails(
@@ -1202,6 +1252,7 @@ def test_forced_mutation_only_does_not_cross_sole_member_when_unary_fails(
             "pairing": _ForbidPairing(),
             "operators": [_DummyOp()],
             "name_map": {"breathing": 0},
+            "index_to_name": {0: "breathing"},
             "mutation_weights": [1.0],
         },
     )

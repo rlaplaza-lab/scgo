@@ -405,3 +405,27 @@ def test_get_adaptive_mutation_config_returns_native_python_floats() -> None:
             "permutation_probability",
         ):
             assert type(config[key]) is float, f"{key} was {type(config[key])}"
+
+
+def test_mutation_probability_static_clipping_and_targeted_zero_opt_out() -> None:
+    clipped_hi = get_adaptive_mutation_config(
+        ["Pt"] * 4, use_adaptive=False, base_mutation_probability=2.5
+    )
+    clipped_lo = get_adaptive_mutation_config(
+        ["Pt"] * 4, use_adaptive=False, base_mutation_probability=-0.5
+    )
+    assert clipped_hi["mutation_probability"] == pytest.approx(1.0)
+    assert clipped_lo["mutation_probability"] == pytest.approx(0.0)
+
+    for kw in (
+        {"freeze_core_geometry": True},
+        {"go_target_mode": "adsorbate_repositioning"},
+    ):
+        for adaptive in (False, True):
+            cfg = get_adaptive_mutation_config(
+                ["Pt", "Pt", "O", "H"],
+                use_adaptive=adaptive,
+                base_mutation_probability=0.0,
+                **kw,
+            )
+            assert cfg["mutation_probability"] == pytest.approx(0.0)

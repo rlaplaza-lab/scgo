@@ -167,11 +167,12 @@ def _parse_pair_key(key: object) -> PairKey | None:
 
 
 def _validate_positive_factor(name: str, value: Any) -> float:
+    label = name if "connectivity_factor" in name else f"connectivity_factor {name}"
     try:
-        validate_positive(f"connectivity_factor {name}", value, strict=True)
+        validate_positive(label, value, strict=True)
     except SCGOValidationError as exc:
         raise SCGOValidationError(
-            f"connectivity_factor {name} must be a positive finite number, got {value!r}"
+            f"{label} must be a positive finite number, got {value!r}"
         ) from exc
     return float(value)
 

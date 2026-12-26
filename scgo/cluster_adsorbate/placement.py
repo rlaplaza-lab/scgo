@@ -20,6 +20,7 @@ from scgo.cluster_adsorbate.helpers import (
 from scgo.cluster_adsorbate.sites import (
     SiteType,
     SurfaceSiteCandidate,
+    get_or_compute_planar_layer_site_candidates,
     get_or_compute_surface_site_candidates,
 )
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
@@ -45,6 +46,7 @@ from scgo.utils.combine_atoms import (
 )
 from scgo.utils.geometry_math import (
     atoms_has_periodic_cell,
+    mic_displacement,
     normalize_or,
     perpendicular_unit,
     random_rotation_matrix,
@@ -109,25 +111,6 @@ def _pair_height_bounds(
     return float(floor), float(ceiling)
 
 
-def _site_type_probabilities(
-    available_types: list[SiteType],
-    within_structure_site_counts: dict[str, int] | None,
-    batch_site_counts: dict[str, int] | None,
-) -> np.ndarray:
-    """Anti-repetition probability vector over ``available_types``."""
-    weights = np.empty(len(available_types), dtype=float)
-    for idx, st in enumerate(available_types):
-        local = (
-            0
-            if within_structure_site_counts is None
-            else int(within_structure_site_counts.get(st, 0))
-        )
-        batch = 0 if batch_site_counts is None else int(batch_site_counts.get(st, 0))
-        weights[idx] = 1.0 / (1.0 + local + batch)
-    weights /= float(np.sum(weights))
-    return weights
-
-
 def _select_site_type(
     available_types: list[SiteType],
     rng: Generator,
@@ -137,11 +120,28 @@ def _select_site_type(
     """Select site class with anti-repetition weighting."""
     if len(available_types) == 1:
         return available_types[0]
-    probs = _site_type_probabilities(
-        available_types, within_structure_site_counts, batch_site_counts
+    weights = np.array(
+        [
+            1.0
+            / (
+                1.0
+                + (
+                    0
+                    if within_structure_site_counts is None
+                    else int(within_structure_site_counts.get(st, 0))
+                )
+                + (
+                    0
+                    if batch_site_counts is None
+                    else int(batch_site_counts.get(st, 0))
+                )
+            )
+            for st in available_types
+        ],
+        dtype=float,
     )
-    idx = int(rng.choice(len(available_types), p=probs))
-    return available_types[idx]
+    weights /= float(np.sum(weights))
+    return available_types[int(rng.choice(len(available_types), p=weights))]
 
 
 def _known_site_index(
@@ -174,6 +174,9 @@ def _pythagorean_site_height_bounds(
     cfg_max: float | None,
     *,
     site_dists: np.ndarray | None = None,
+    cell: Any = None,
+    pbc: Any = None,
+    use_mic: bool = False,
 ) -> tuple[float, float] | None:
     """Convert 3D atom-pair distance window ``[d_min, d_max]`` to perpendicular site height.
 
@@ -210,14 +213,12 @@ def _pythagorean_site_height_bounds(
         r_j = float(dists[j])
         d_min_j, d_max_j = raw_pair_bounds[j]
         d_ceil_3d_j = max(d_min_j, BOND_REPAIR_INSET * d_max_j)
-        delta_j = cand.anchor - site_pos[j]
-        # Account for non-orthogonal offset along ``normal`` (e.g. concave edges)
-        # when ``cand.anchor`` and ``site_pos[j]`` are in the same periodic image.
-        z_j = (
-            float(np.dot(delta_j, n_unit))
-            if abs(float(np.linalg.norm(delta_j)) - r_j) < 1e-3
-            else 0.0
+        delta_j = (
+            mic_displacement(site_pos[j], cand.anchor, cell, pbc, use_mic=True)
+            if use_mic
+            else (cand.anchor - site_pos[j])
         )
+        z_j = float(np.dot(delta_j, n_unit))
         r_perp_sq = max(0.0, r_j * r_j - z_j * z_j)
         h_min_exact = (
             -z_j + float(np.sqrt(d_min_j * d_min_j - r_perp_sq))
@@ -226,8 +227,10 @@ def _pythagorean_site_height_bounds(
         )
         floor_j = max(_PYTHAGOREAN_FLOOR_SCALE * d_min_j, h_min_exact)
         floors.append(floor_j)
-        if r_perp_sq < d_ceil_3d_j * d_ceil_3d_j:
-            ceil_raw = -z_j + float(np.sqrt(d_ceil_3d_j * d_ceil_3d_j - r_perp_sq))
+        if r_perp_sq < d_max_j * d_max_j:
+            ceil_raw = -z_j + float(
+                np.sqrt(max(0.0, d_ceil_3d_j * d_ceil_3d_j - r_perp_sq))
+            )
             ceil_hard = -z_j + float(np.sqrt(d_max_j * d_max_j - r_perp_sq))
             if ceil_hard >= floor_j:
                 ceils.append(max(floor_j, ceil_raw))
@@ -579,6 +582,9 @@ def _prepare_site_candidates_for_fragment(
                 cfg_min,
                 cfg_max,
                 site_dists=c_dists,
+                cell=site_cell,
+                pbc=site_pbc,
+                use_mic=site_use_mic,
             )
             if h_bounds is not None:
                 entries.append((cand, h_bounds))
@@ -743,11 +749,15 @@ def place_fragment_on_cluster(
     site_pos = site_atoms.get_positions()
     relative_site_pos = site_pos - np.mean(site_pos, axis=0)
     symbols = fragment_template.get_chemical_symbols()
-    site_candidates_supplied = site_candidates is not None
-    if site_candidates is None:
-        site_candidates = get_or_compute_surface_site_candidates(site_atoms)
-
     cf = normalize_connectivity_factor(config.structure_connectivity_factor)
+    if site_candidates is None:
+        if uses_surface and atoms_has_periodic_cell(site_atoms):
+            site_candidates = get_or_compute_planar_layer_site_candidates(
+                site_atoms, connectivity_factor=cf
+            )
+        else:
+            site_candidates = get_or_compute_surface_site_candidates(site_atoms)
+
     anchor_sym = symbols[anchor_index]
     prepared_candidates, atom_height_bounds, prepared_d_site = (
         _prepare_site_candidates_for_fragment(
@@ -765,8 +775,7 @@ def place_fragment_on_cluster(
         st for st in _SITE_TYPES if st in prepared_candidates
     ]
     if not available_types and (
-        (uses_surface and site_candidates_supplied)
-        or all(b is None for b in atom_height_bounds)
+        uses_surface or all(b is None for b in atom_height_bounds)
     ):
         return None
 
@@ -783,10 +792,8 @@ def place_fragment_on_cluster(
     clash_radii = covalent_radii_array(clash_target.get_chemical_symbols())
     req_base = frag_radii[:, None] + clash_radii[None, :]
 
-    blmin_ratio = max(float(config.blmin_ratio), BLMIN_RATIO_DEFAULT)
-    min_dist_factor = max(
-        float(config.structure_min_distance_factor), BLMIN_RATIO_DEFAULT
-    )
+    blmin_ratio = config.effective_blmin_ratio
+    min_dist_factor = config.effective_min_distance_factor
     req_hard = req_base if blmin_ratio == 1.0 else req_base * blmin_ratio
     req_validate = (
         req_base * min_dist_factor
@@ -813,7 +820,6 @@ def place_fragment_on_cluster(
         forbid_pos = must_not_bond_atoms.get_positions()
         forbid_syms = must_not_bond_atoms.get_chemical_symbols()
         forbid_radii = covalent_radii_array(forbid_syms)
-        frag_radii = covalent_radii_array(symbols)
         forbid_thresholds = (
             bond_threshold_cross_matrix(
                 frag_radii, symbols, forbid_radii, forbid_syms, cf

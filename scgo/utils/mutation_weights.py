@@ -60,6 +60,9 @@ _STAGNATION_BOOST_MULTIPLIERS: dict[str, float] = {
 _EXACT_GAS_OPERATOR_WEIGHTS = {"rattle": 0.6, "symmetry_fragment": 0.4}
 _BANDIT_DISCOUNT_GAMMA: float = 0.85
 DEFAULT_OPERATOR_CREDIT_MIN_TRIALS: float = 3.0
+_FREEZE_CORE_MIN_MUTATION_PROB: float = 0.80
+_REPOS_MIN_MUTATION_PROB: float = 0.55
+_MIN_ADAPTIVE_MUTATION_FLOOR: float = 0.10
 
 
 def _renormalize_weights(weights: Mapping[str, float]) -> dict[str, float]:
@@ -525,6 +528,11 @@ def get_adaptive_mutation_config(
     )
     core_frac, ads_frac = dof_partition_fractions(adsorbate_definition)
 
+    explicit_zero_mut = (
+        base_mutation_probability is not None
+        and float(base_mutation_probability) <= 0.0
+    )
+
     def _finalize_targeted(
         weights: dict[str, float],
         perm: bool,
@@ -538,10 +546,12 @@ def get_adaptive_mutation_config(
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
             go_target_mode=go_target_mode,
         )
+        if explicit_zero_mut:
+            return w, (False if freeze_core_geometry else perm), 0.0
         if freeze_core_geometry:
-            return w, False, max(float(mut_prob), 0.80)
+            return w, False, max(float(mut_prob), _FREEZE_CORE_MIN_MUTATION_PROB)
         if go_target_mode == "adsorbate_repositioning":
-            return w, perm, max(float(mut_prob), 0.55)
+            return w, perm, max(float(mut_prob), _REPOS_MIN_MUTATION_PROB)
         return w, perm, float(mut_prob)
 
     if not use_adaptive:
@@ -562,6 +572,7 @@ def get_adaptive_mutation_config(
         operator_weights, use_permutation, static_mut_prob = _finalize_targeted(
             operator_weights, use_permutation, default_static_prob
         )
+        static_mut_prob = float(np.clip(static_mut_prob, 0.0, 1.0))
         return {
             "operator_weights": operator_weights,
             "use_permutation": use_permutation,
@@ -619,8 +630,8 @@ def get_adaptive_mutation_config(
 
     prob_floor = (
         0.0
-        if (base_mutation_probability is not None and base_mutation_probability <= 0.0)
-        else min(0.1, max_mutation_probability)
+        if explicit_zero_mut
+        else min(_MIN_ADAPTIVE_MUTATION_FLOOR, max_mutation_probability)
     )
     final_mutation_prob = float(
         np.clip(final_mutation_prob, prob_floor, max_mutation_probability)
