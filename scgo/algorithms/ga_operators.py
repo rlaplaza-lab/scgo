@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import typing
+from dataclasses import dataclass, field
 
 import numpy as np
 from ase import Atoms
@@ -124,17 +125,19 @@ def create_ga_pairing(
         int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
     )
     pg = resolve_exact_point_group(system_type, target_point_group)
+    n_slab_sym = (
+        len(slab_atoms) if slab_atoms is not None and uses_surface(system_type) else 0
+    )
+    base_sym_kw: dict[str, typing.Any] = {
+        "system_type": system_type,
+        "symmetry_tol": symmetry_tol,
+        "symmetry_rmsd_max": symmetry_rmsd_max,
+        "n_core": n_core_sym,
+        "adsorbate_definition": adsorbate_definition,
+        "connectivity_factor": resolved_cf,
+    }
     if pg is not None:
-        exact_sym_kw: dict[str, typing.Any] = {
-            "system_type": system_type,
-            "target_point_group": pg,
-            "symmetry_tol": symmetry_tol,
-            "symmetry_rmsd_max": symmetry_rmsd_max,
-            "n_slab": 0,
-            "n_core": n_core_sym,
-            "adsorbate_definition": adsorbate_definition,
-            "connectivity_factor": resolved_cf,
-        }
+        exact_sym_kw = {**base_sym_kw, "target_point_group": pg, "n_slab": 0}
         return DualSymmetricPairing(
             SymmetryFragmentPairing(**exact_sym_kw, rng=get_child_rng_or_none(rng)),
             SymmetricCorePairing(**exact_sym_kw, rng=get_child_rng_or_none(rng)),
@@ -264,32 +267,19 @@ def create_ga_pairing(
             exploratory_crossover_probability,
             rng=get_child_rng_or_none(rng),
         )
-    n_slab_sym = (
-        len(slab_atoms) if slab_atoms is not None and uses_surface(system_type) else 0
-    )
     stamp_pairing_symmetry(
         pairing,
-        system_type=system_type,
         target_point_group=target_point_group,
-        symmetry_tol=symmetry_tol,
-        symmetry_rmsd_max=symmetry_rmsd_max,
         n_slab=n_slab_sym,
-        n_core=n_core_sym,
-        adsorbate_definition=adsorbate_definition,
-        connectivity_factor=resolved_cf,
+        **base_sym_kw,
     )
     if freeze_core_geometry:
         return pairing
     fragment = SymmetryFragmentPairing(
-        system_type=system_type,
         target_point_group=None,
-        symmetry_tol=symmetry_tol,
-        symmetry_rmsd_max=symmetry_rmsd_max,
         n_slab=n_slab_sym,
-        n_core=n_core_sym,
-        adsorbate_definition=adsorbate_definition,
         rng=get_child_rng_or_none(rng),
-        connectivity_factor=resolved_cf,
+        **base_sym_kw,
     )
     return FragmentThenStructuralPairing(fragment, pairing)
 
@@ -308,50 +298,43 @@ def _effective_operator_weight(
 
     def _variant_frac(vname: str) -> float:
         root_k, default_f = OPERATOR_PARTITION_SPECS[vname]
-        if root_k == "in_plane_slide":
-            return default_f
-        if vname.endswith("_core") and core_fraction is not None:
-            return float(core_fraction)
-        if vname.endswith("_ads") and ads_fraction is not None:
-            return float(ads_fraction)
+        if root_k != "in_plane_slide":
+            if vname.endswith("_core") and core_fraction is not None:
+                return float(core_fraction)
+            if vname.endswith("_ads") and ads_fraction is not None:
+                return float(ads_fraction)
         return default_f
 
-    partition_specs = OPERATOR_PARTITION_SPECS
     if name in operator_weights:
         allocated = float(operator_weights[name])
-        peer_names = [
+        peers = [
             n
             for n in name_map
-            if n in partition_specs and partition_specs[n][0] == name
+            if n in OPERATOR_PARTITION_SPECS and OPERATOR_PARTITION_SPECS[n][0] == name
         ]
-        if not peer_names:
+        if not peers:
             return allocated
-        active_fraction = _UNSCOPED_PARTITION_FRACTION + sum(
-            _variant_frac(n) for n in peer_names
-        )
-        return allocated * (_UNSCOPED_PARTITION_FRACTION / active_fraction)
+        active = _UNSCOPED_PARTITION_FRACTION + sum(_variant_frac(n) for n in peers)
+        return allocated * (_UNSCOPED_PARTITION_FRACTION / active)
 
-    if name not in partition_specs:
+    spec = OPERATOR_PARTITION_SPECS.get(name)
+    if spec is None or spec[0] not in operator_weights or name not in name_map:
         return 0.0
-
-    root, _default_fraction = partition_specs[name]
-    if root not in operator_weights:
-        return 0.0
-
-    peer_names = [
-        n for n in name_map if n in partition_specs and partition_specs[n][0] == root
+    root = spec[0]
+    peers = [
+        n
+        for n in name_map
+        if n in OPERATOR_PARTITION_SPECS and OPERATOR_PARTITION_SPECS[n][0] == root
     ]
-    if name not in peer_names:
-        return 0.0
-
     allocated = float(operator_weights[root])
-    fraction = _variant_frac(name)
-    active_fraction = sum(_variant_frac(n) for n in peer_names) + (
+    active = sum(_variant_frac(n) for n in peers) + (
         _UNSCOPED_PARTITION_FRACTION if root in name_map else 0.0
     )
-    if active_fraction <= 0.0:
-        return allocated / len(peer_names)
-    return allocated * (fraction / active_fraction)
+    return (
+        allocated * (_variant_frac(name) / active)
+        if active > 0.0
+        else allocated / len(peers)
+    )
 
 
 def unmatched_operator_weight_keys(
@@ -367,63 +350,265 @@ def unmatched_operator_weight_keys(
     return sorted(key for key in operator_weights if key not in covered)
 
 
-def _partitioned_mutation_kwargs_skeleton(
-    *,
-    blmin: dict,
-    n_top: int,
-    system_type: SystemType,
-    rng: np.random.Generator | None,
-    surface_normal_axis: int,
-    **extra: typing.Any,
-) -> dict[str, typing.Any]:
-    """Shared constructor kwargs for surface-cluster partitioned mutations."""
-    kw: dict[str, typing.Any] = {
-        "blmin": blmin,
-        "n_top": n_top,
-        "system_type": system_type,
-        "rng": get_child_rng_or_none(rng),
-        "surface_normal_axis": surface_normal_axis,
-    }
-    kw.update(extra)
-    return kw
+def _scale_auto_strength(value: float | str, scale: float) -> float | str:
+    return "auto" if is_auto_sentinel(value) else float(value) * scale
 
 
-def _apply_partition_variant_target_tags(
-    kw: dict[str, typing.Any],
-    variant: str,
-    *,
-    ads_tags: list[int],
-) -> dict[str, typing.Any]:
-    if variant == "core":
-        return {**kw, "target_tags": [0]}
-    if variant == "ads":
-        return {**kw, "target_tags": ads_tags}
-    return kw
+@dataclass(slots=True)
+class _MutationRegistrar:
+    """Shared registration state and kwargs builder for mutation operators."""
+
+    blmin: dict
+    n_top: int
+    rng: np.random.Generator | None
+    system_type: SystemType
+    surface_normal_axis: int
+    use_tags: bool
+    split_core_tag: bool
+    ads_tags: list[int]
+    ads_move_scale: float
+    shared_move_scale: float
+    freeze_core: bool
+    freeze_ads: bool
+    slab_is_search_target: bool
+    operators: list[typing.Any] = field(default_factory=list)
+    name_map: dict[str, int] = field(default_factory=dict)
+
+    def register(
+        self,
+        name: str,
+        op_cls: type[typing.Any],
+        **extra: typing.Any,
+    ) -> None:
+        kw: dict[str, typing.Any] = {
+            "blmin": self.blmin,
+            "n_top": self.n_top,
+            "system_type": self.system_type,
+            "surface_normal_axis": self.surface_normal_axis,
+            "use_tags": self.use_tags,
+            "split_core_tag": self.split_core_tag,
+            **extra,
+            "rng": get_child_rng_or_none(self.rng),
+        }
+        self.operators.append(op_cls(**kw))
+        self.name_map[name] = len(self.operators) - 1
+
+    def register_raw(
+        self,
+        name: str,
+        op_cls: type[typing.Any],
+        **kw: typing.Any,
+    ) -> None:
+        self.operators.append(op_cls(**kw, rng=get_child_rng_or_none(self.rng)))
+        self.name_map[name] = len(self.operators) - 1
+
+    def register_partitioned(
+        self,
+        base_name: str,
+        op_cls: type[typing.Any],
+        *,
+        include_core: bool,
+        include_ads: bool,
+        variant_kw: typing.Callable[[str], dict[str, typing.Any]],
+    ) -> None:
+        """Register a mutation as plain or ``_core`` / ``_ads`` partition variants."""
+        if not self.use_tags:
+            self.register(base_name, op_cls, **variant_kw("plain"))
+            return
+        if include_core:
+            self.register(
+                f"{base_name}_core", op_cls, target_tags=[0], **variant_kw("core")
+            )
+        if include_ads and self.ads_tags:
+            self.register(
+                f"{base_name}_ads",
+                op_cls,
+                target_tags=self.ads_tags,
+                **variant_kw("ads"),
+            )
 
 
-def _append_partitioned_mutation(
-    operators: list,
-    name_map: dict[str, int],
-    *,
-    base_name: str,
-    mutation_cls: type,
-    use_partition_tags: bool,
-    ads_tags: list[int],
-    include_ads_variant: bool,
-    include_core_variant: bool = True,
-    kwargs_for: typing.Callable[[str], dict[str, typing.Any]],
+def _register_cluster_shape_ops(
+    reg: _MutationRegistrar,
+    shape_params: dict[str, typing.Any],
 ) -> None:
-    """Register a mutation as plain or ``_core`` / ``_ads`` partition variants."""
-    if not use_partition_tags:
-        operators.append(mutation_cls(**kwargs_for("plain")))
-        name_map[base_name] = len(operators) - 1
-        return
-    if include_core_variant:
-        operators.append(mutation_cls(**kwargs_for("core")))
-        name_map[f"{base_name}_core"] = len(operators) - 1
-    if include_ads_variant and ads_tags:
-        operators.append(mutation_cls(**kwargs_for("ads")))
-        name_map[f"{base_name}_ads"] = len(operators) - 1
+    core_only_tags = [0] if reg.use_tags else None
+    ads_only_rattle_tags = reg.ads_tags if (reg.freeze_core and reg.ads_tags) else None
+    include_ads = not reg.freeze_ads and len(reg.ads_tags) >= 2
+    reg.register_partitioned(
+        "flattening",
+        FlatteningMutation,
+        include_core=not reg.freeze_core,
+        include_ads=include_ads,
+        variant_kw=lambda v: {
+            "thickness_factor": shape_params["flattening_thickness_factor"],
+            "max_inner_attempts": shape_params["flattening_max_inner_attempts"],
+            "use_tags": reg.use_tags and v == "ads",
+        },
+    )
+    if not reg.freeze_core:
+        reg.register(
+            "rotational",
+            RotationalMutation,
+            target_tags=core_only_tags,
+            max_inner_attempts=shape_params["rotational_max_inner_attempts"],
+        )
+        if reg.use_tags or uses_surface(reg.system_type):
+            reg.register(
+                "mirror",
+                MirrorMutation,
+                reflect=True,
+                target_tags=core_only_tags,
+                max_tries=shape_params["mirror_max_tries"],
+            )
+    reg.register(
+        "anisotropic_rattle",
+        AnisotropicRattleMutation,
+        in_plane_strength=_scale_auto_strength(
+            shape_params["anisotropic_in_plane_strength"], reg.shared_move_scale
+        ),
+        normal_strength=_scale_auto_strength(
+            shape_params["anisotropic_normal_strength"], reg.shared_move_scale
+        ),
+        rattle_prop=min(0.5, 0.5 * reg.shared_move_scale),
+        target_tags=ads_only_rattle_tags,
+        move_scale=reg.shared_move_scale,
+    )
+
+    def _breathing_kw(variant: str) -> dict[str, typing.Any]:
+        scale = reg.ads_move_scale if variant == "ads" else reg.shared_move_scale
+        return {
+            "scale_min": 1.0 - (1.0 - shape_params["breathing_scale_min"]) * scale,
+            "scale_max": 1.0 + (shape_params["breathing_scale_max"] - 1.0) * scale,
+            "max_inner_attempts": shape_params["breathing_max_inner_attempts"],
+            "use_tags": reg.use_tags and variant == "ads",
+        }
+
+    reg.register_partitioned(
+        "breathing",
+        BreathingMutation,
+        include_core=not reg.freeze_core,
+        include_ads=include_ads,
+        variant_kw=_breathing_kw,
+    )
+
+
+def _register_surface_ops(
+    reg: _MutationRegistrar,
+    *,
+    in_plane_slide_max_inner_attempts: int,
+    in_plane_slide_max_displacement: float | None,
+) -> None:
+    avg_blmin = float(np.mean(list(reg.blmin.values()))) if reg.blmin else 1.0
+    default_max_disp = 3.0 * (reg.n_top ** (1.0 / 3.0) * avg_blmin)
+    slide_kw = {
+        "max_inner_attempts": in_plane_slide_max_inner_attempts,
+        "max_displacement": (
+            max(10.0, default_max_disp)
+            if in_plane_slide_max_displacement is None
+            else float(in_plane_slide_max_displacement)
+        ),
+    }
+    slab_target_ads = bool(
+        (reg.slab_is_search_target or reg.freeze_core) and reg.use_tags and reg.ads_tags
+    )
+    reg.register(
+        "in_plane_slide",
+        InPlaneSlideMutation,
+        target_tags=reg.ads_tags if slab_target_ads else None,
+        **slide_kw,
+    )
+    if reg.use_tags and not slab_target_ads:
+        reg.register(
+            "in_plane_slide_core", InPlaneSlideMutation, target_tags=[0], **slide_kw
+        )
+        if reg.ads_tags:
+            reg.register(
+                "in_plane_slide_ads",
+                InPlaneSlideMutation,
+                target_tags=reg.ads_tags,
+                **slide_kw,
+            )
+    if reg.system_type != "surface":
+        reg.register(
+            "in_plane_rotate",
+            InPlaneRotateMutation,
+            target_tags=reg.ads_tags if slab_target_ads else None,
+        )
+
+
+def _register_fragment_and_symmetry_ops(
+    reg: _MutationRegistrar,
+    *,
+    n_slab: int,
+    adsorbate_definition: AdsorbateDefinition | None,
+    adsorbate_fragment_template: AdsorbateFragmentInput | None,
+    cluster_adsorbate_config: ClusterAdsorbateConfig | None,
+    allow_cluster_fragmentation: bool,
+    allow_adsorbate_surface_detachment: bool,
+    base_sym_kw: dict[str, typing.Any],
+) -> None:
+    if reg.use_tags and adsorbate_definition is not None:
+        frag_kw: dict[str, typing.Any] = {
+            "blmin": reg.blmin,
+            "n_top": reg.n_top,
+            "system_type": reg.system_type,
+            "adsorbate_definition": adsorbate_definition,
+            "fragment_templates": adsorbate_fragment_template,
+            "cluster_adsorbate_config": cluster_adsorbate_config,
+            "surface_normal_axis": reg.surface_normal_axis,
+            "allow_cluster_fragmentation": allow_cluster_fragmentation,
+        }
+        reg.register_raw(
+            "fragment_reposition",
+            FragmentRepositionMutation,
+            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+            **frag_kw,
+        )
+        if (
+            allow_adsorbate_surface_detachment
+            and int(adsorbate_definition.n_core) > 0
+            and reg.ads_tags
+            and n_slab > 0
+            and uses_surface(reg.system_type)
+            and not reg.slab_is_search_target
+        ):
+            reg.register_raw(
+                "fragment_detach",
+                FragmentDetachMutation,
+                allow_adsorbate_surface_detachment=True,
+                **frag_kw,
+            )
+    if reg.system_type == "gas_cluster":
+        sym_kw = {**base_sym_kw, "target_point_group": None}
+        reg.register_raw("symmetry_fragment", SymmetryFragmentMutation, **sym_kw)
+        reg.register_raw("symmetry_operator", SymmetryOperatorMutation, **sym_kw)
+
+
+def _resolve_mutation_partition(
+    composition: list[str],
+    system_type: SystemType,
+    policy: typing.Any,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> tuple[bool, list[int], float, float]:
+    partition_composition = list(composition)
+    if policy.slab_is_search_target and policy.has_adsorbate and adsorbate_definition:
+        partition_composition = [
+            *map(str, adsorbate_definition.core_symbols),
+            *map(str, adsorbate_definition.adsorbate_symbols),
+        ]
+    part = core_adsorbate_partition_details(
+        system_type,
+        partition_composition,
+        adsorbate_definition,
+        allow_empty_core=policy.has_adsorbate,
+    )
+    use_tags = part is not None
+    ads_tags = list(range(1, len(part[1]) + 1)) if part is not None else []
+    ads_move_scale = (
+        policy.adsorbate_move_scale if policy.constrain_adsorbate_moves else 1.0
+    )
+    return use_tags, ads_tags, ads_move_scale, (1.0 if use_tags else ads_move_scale)
 
 
 def create_mutation_operators(
@@ -467,62 +652,31 @@ def create_mutation_operators(
             f"Received n_slab > 0 with non-surface system_type={system_type!r}. "
             "Use a surface_* system type."
         )
-    operators: list[typing.Any] = []
-    name_map: dict[str, int] = {}
     policy = get_system_policy(system_type)
-    partition_composition = list(composition)
-    if policy.slab_is_search_target and policy.has_adsorbate and adsorbate_definition:
-        partition_composition = [
-            *(str(s) for s in adsorbate_definition.core_symbols),
-            *(str(s) for s in adsorbate_definition.adsorbate_symbols),
-        ]
-    part = core_adsorbate_partition_details(
-        system_type,
-        partition_composition,
-        adsorbate_definition,
-        allow_empty_core=policy.has_adsorbate,
+    use_partition_tags, ads_tags, ads_move_scale, shared_move_scale = (
+        _resolve_mutation_partition(
+            composition, system_type, policy, adsorbate_definition
+        )
     )
-    use_partition_tags = part is not None
-    ads_tags: list[int] = list(range(1, len(part[1]) + 1)) if part is not None else []
-
-    ads_move_scale = (
-        policy.adsorbate_move_scale if policy.constrain_adsorbate_moves else 1.0
-    )
-    shared_move_scale = 1.0 if use_partition_tags else ads_move_scale
-
-    core_only_tags = [0] if use_partition_tags else None
-    ads_only_rattle_tags = (
-        ads_tags if (freeze_core_geometry and use_partition_tags and ads_tags) else None
-    )
-    include_cluster_shape_ops = not policy.slab_is_search_target
-
-    avg_blmin = np.mean(list(blmin.values())) if blmin else 1.0
-    default_max_displacement = 3.0 * (n_to_optimize ** (1.0 / 3.0) * avg_blmin)
-
     resolved_cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
         CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
     )
-    split_core_for_ops = bool(use_partition_tags and not freeze_core_geometry)
+    base_sym_kw: dict[str, typing.Any] = {
+        "system_type": system_type,
+        "symmetry_tol": symmetry_tol,
+        "symmetry_rmsd_max": symmetry_rmsd_max,
+        "n_slab": int(n_slab or 0),
+        "n_core": (
+            int(adsorbate_definition.n_core)
+            if adsorbate_definition is not None
+            else None
+        ),
+        "adsorbate_definition": adsorbate_definition,
+        "connectivity_factor": resolved_cf,
+    }
     exact_pg = resolve_exact_point_group(system_type, target_point_group)
-    n_core_sym = (
-        int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
-    )
-    n_slab_sym = int(n_slab) if n_slab is not None else 0
-
-    def _sym_kw(pg_val: str | None) -> dict[str, typing.Any]:
-        return {
-            "system_type": system_type,
-            "target_point_group": pg_val,
-            "symmetry_tol": symmetry_tol,
-            "symmetry_rmsd_max": symmetry_rmsd_max,
-            "n_slab": n_slab_sym,
-            "n_core": n_core_sym,
-            "adsorbate_definition": adsorbate_definition,
-            "connectivity_factor": resolved_cf,
-        }
-
     if exact_pg is not None:
-        sym_kw = _sym_kw(exact_pg)
+        sym_kw = {**base_sym_kw, "target_point_group": exact_pg}
         exact_ops: list[typing.Any] = [
             SymmetricCoreMutation(**sym_kw, rng=get_child_rng_or_none(rng)),
             SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng)),
@@ -532,31 +686,32 @@ def create_mutation_operators(
                 op.allow_disconnected_mobile = True
         return exact_ops, {"rattle": 0, "symmetry_fragment": 1}
 
-    eff_rattle_strength: float | str = (
-        "auto"
-        if is_auto_sentinel(rattle_strength)
-        else float(rattle_strength) * shared_move_scale
-    )
-    rattle = RattleMutation(
-        blmin,
-        n_to_optimize,
-        rattle_strength=eff_rattle_strength,
-        rattle_prop=min(0.4, 0.4 * shared_move_scale),
-        use_tags=use_partition_tags,
-        split_core_tag=split_core_for_ops,
-        target_tags=ads_only_rattle_tags,
+    reg = _MutationRegistrar(
+        blmin=blmin,
+        n_top=n_to_optimize,
+        rng=rng,
         system_type=system_type,
         surface_normal_axis=surface_normal_axis,
-        move_scale=shared_move_scale,
-        rng=get_child_rng_or_none(rng),
+        use_tags=use_partition_tags,
+        split_core_tag=bool(use_partition_tags and not freeze_core_geometry),
+        ads_tags=ads_tags,
+        ads_move_scale=ads_move_scale,
+        shared_move_scale=shared_move_scale,
+        freeze_core=freeze_core_geometry,
+        freeze_ads=freeze_adsorbate_internal_geometry,
+        slab_is_search_target=policy.slab_is_search_target,
     )
-    operators.append(rattle)
-    name_map["rattle"] = 0
+    core_only_tags = [0] if use_partition_tags else None
+    ads_only_rattle_tags = ads_tags if (freeze_core_geometry and ads_tags) else None
 
-    def _add(name: str, op: typing.Any) -> None:
-        operators.append(op)
-        name_map[name] = len(operators) - 1
-
+    reg.register(
+        "rattle",
+        RattleMutation,
+        rattle_strength=_scale_auto_strength(rattle_strength, shared_move_scale),
+        rattle_prop=min(0.4, 0.4 * shared_move_scale),
+        target_tags=ads_only_rattle_tags,
+        move_scale=shared_move_scale,
+    )
     core_comp = core_composition_for_operators(
         composition,
         policy.has_adsorbate,
@@ -564,270 +719,54 @@ def create_mutation_operators(
         slab_is_search_target=policy.slab_is_search_target,
     )
     if len(set(core_comp)) > 1 and not freeze_core_geometry:
-        alloy_kw: dict[str, typing.Any] = {
-            "blmin": blmin,
+        alloy_kw = {
             "test_dist_to_slab": uses_surface(system_type),
-            "use_tags": use_partition_tags,
-            "split_core_tag": split_core_for_ops,
             "target_tags": core_only_tags,
-            "system_type": system_type,
-            "surface_normal_axis": surface_normal_axis,
         }
-        _add(
-            "permutation",
-            PermutationMutation(
-                n_to_optimize,
-                probability=0.4,
-                rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-                **alloy_kw,
-            ),
+        reg.register("permutation", PermutationMutation, probability=0.4, **alloy_kw)
+        reg.register("shell_swap", ShellSwapMutation, **alloy_kw)
+
+    if not policy.slab_is_search_target:
+        _register_cluster_shape_ops(
+            reg,
+            {
+                "flattening_thickness_factor": flattening_thickness_factor,
+                "flattening_max_inner_attempts": flattening_max_inner_attempts,
+                "rotational_max_inner_attempts": rotational_max_inner_attempts,
+                "mirror_max_tries": mirror_max_tries,
+                "anisotropic_in_plane_strength": anisotropic_in_plane_strength,
+                "anisotropic_normal_strength": anisotropic_normal_strength,
+                "breathing_scale_min": breathing_scale_min,
+                "breathing_scale_max": breathing_scale_max,
+                "breathing_max_inner_attempts": breathing_max_inner_attempts,
+            },
         )
-        _add(
-            "shell_swap",
-            ShellSwapMutation(
-                n_to_optimize,
-                rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-                **alloy_kw,
-            ),
-        )
-
-    def _register_cluster_shape_ops() -> None:
-        def _flattening_kwargs(variant: str) -> dict[str, typing.Any]:
-            kw = _partitioned_mutation_kwargs_skeleton(
-                blmin=blmin,
-                n_top=n_to_optimize,
-                system_type=system_type,
-                rng=rng,
-                surface_normal_axis=surface_normal_axis,
-                thickness_factor=flattening_thickness_factor,
-                max_inner_attempts=flattening_max_inner_attempts,
-                use_tags=(use_partition_tags and variant == "ads"),
-                split_core_tag=split_core_for_ops,
-            )
-            return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
-
-        _append_partitioned_mutation(
-            operators,
-            name_map,
-            base_name="flattening",
-            mutation_cls=FlatteningMutation,
-            use_partition_tags=use_partition_tags,
-            ads_tags=ads_tags,
-            include_ads_variant=(
-                not freeze_adsorbate_internal_geometry and len(ads_tags) >= 2
-            ),
-            include_core_variant=not freeze_core_geometry,
-            kwargs_for=_flattening_kwargs,
-        )
-        if not freeze_core_geometry:
-            _add(
-                "rotational",
-                RotationalMutation(
-                    blmin,
-                    system_type=system_type,
-                    n_top=n_to_optimize,
-                    target_tags=core_only_tags,
-                    use_tags=use_partition_tags,
-                    split_core_tag=split_core_for_ops,
-                    rng=get_child_rng_or_none(rng),
-                    max_inner_attempts=rotational_max_inner_attempts,
-                    surface_normal_axis=surface_normal_axis,
-                ),
-            )
-            if use_partition_tags or uses_surface(system_type):
-                _add(
-                    "mirror",
-                    MirrorMutation(
-                        blmin,
-                        n_to_optimize,
-                        reflect=True,
-                        use_tags=use_partition_tags,
-                        split_core_tag=split_core_for_ops,
-                        system_type=system_type,
-                        target_tags=core_only_tags,
-                        rng=get_child_rng_or_none(rng),
-                        max_tries=mirror_max_tries,
-                        surface_normal_axis=surface_normal_axis,
-                    ),
-                )
-
-        anisotropic = AnisotropicRattleMutation(
-            blmin,
-            n_to_optimize,
-            in_plane_strength=(
-                "auto"
-                if is_auto_sentinel(anisotropic_in_plane_strength)
-                else float(anisotropic_in_plane_strength) * shared_move_scale
-            ),
-            normal_strength=(
-                "auto"
-                if is_auto_sentinel(anisotropic_normal_strength)
-                else float(anisotropic_normal_strength) * shared_move_scale
-            ),
-            rattle_prop=min(0.5, 0.5 * shared_move_scale),
-            use_tags=use_partition_tags,
-            split_core_tag=split_core_for_ops,
-            target_tags=ads_only_rattle_tags,
-            system_type=system_type,
-            surface_normal_axis=surface_normal_axis,
-            move_scale=shared_move_scale,
-            rng=get_child_rng_or_none(rng),
-        )
-        _add("anisotropic_rattle", anisotropic)
-
-        def _breathing_kwargs(variant: str) -> dict[str, typing.Any]:
-            scale = ads_move_scale if variant == "ads" else shared_move_scale
-            kw = _partitioned_mutation_kwargs_skeleton(
-                blmin=blmin,
-                n_top=n_to_optimize,
-                system_type=system_type,
-                rng=rng,
-                surface_normal_axis=surface_normal_axis,
-                scale_min=1.0 - (1.0 - breathing_scale_min) * scale,
-                scale_max=1.0 + (breathing_scale_max - 1.0) * scale,
-                max_inner_attempts=breathing_max_inner_attempts,
-                use_tags=(use_partition_tags and variant == "ads"),
-                split_core_tag=split_core_for_ops,
-            )
-            return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
-
-        _append_partitioned_mutation(
-            operators,
-            name_map,
-            base_name="breathing",
-            mutation_cls=BreathingMutation,
-            use_partition_tags=use_partition_tags,
-            ads_tags=ads_tags,
-            include_ads_variant=(
-                not freeze_adsorbate_internal_geometry and len(ads_tags) >= 2
-            ),
-            include_core_variant=not freeze_core_geometry,
-            kwargs_for=_breathing_kwargs,
-        )
-
-    def _register_surface_ops() -> None:
-        slide_max_disp = (
-            max(10.0, default_max_displacement)
-            if in_plane_slide_max_displacement is None
-            else float(in_plane_slide_max_displacement)
-        )
-
-        def _slide_kwargs(variant: str) -> dict[str, typing.Any]:
-            kw = _partitioned_mutation_kwargs_skeleton(
-                blmin=blmin,
-                n_top=n_to_optimize,
-                system_type=system_type,
-                rng=rng,
-                surface_normal_axis=surface_normal_axis,
-                use_tags=use_partition_tags,
-                split_core_tag=split_core_for_ops,
-                max_inner_attempts=in_plane_slide_max_inner_attempts,
-                max_displacement=slide_max_disp,
-            )
-            return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
-
-        slab_target_ads = bool(
-            (policy.slab_is_search_target or freeze_core_geometry)
-            and use_partition_tags
-            and ads_tags
-        )
-        _add(
-            "in_plane_slide",
-            InPlaneSlideMutation(
-                **_slide_kwargs("ads" if slab_target_ads else "plain")
-            ),
-        )
-        if use_partition_tags and not slab_target_ads:
-            _add("in_plane_slide_core", InPlaneSlideMutation(**_slide_kwargs("core")))
-            if ads_tags:
-                _add("in_plane_slide_ads", InPlaneSlideMutation(**_slide_kwargs("ads")))
-        if system_type != "surface":
-            _add(
-                "in_plane_rotate",
-                InPlaneRotateMutation(
-                    blmin,
-                    n_to_optimize,
-                    system_type=system_type,
-                    surface_normal_axis=surface_normal_axis,
-                    use_tags=use_partition_tags,
-                    split_core_tag=split_core_for_ops,
-                    target_tags=ads_tags if slab_target_ads else None,
-                    rng=get_child_rng_or_none(rng),
-                ),
-            )
-
-    if include_cluster_shape_ops:
-        _register_cluster_shape_ops()
     if uses_surface(system_type) and n_slab > 0:
-        _register_surface_ops()
-
-    if use_partition_tags and adsorbate_definition is not None:
-        frag_kw: dict[str, typing.Any] = {
-            "system_type": system_type,
-            "adsorbate_definition": adsorbate_definition,
-            "fragment_templates": adsorbate_fragment_template,
-            "cluster_adsorbate_config": cluster_adsorbate_config,
-            "surface_normal_axis": surface_normal_axis,
-            "allow_cluster_fragmentation": allow_cluster_fragmentation,
-        }
-        _add(
-            "fragment_reposition",
-            FragmentRepositionMutation(
-                blmin,
-                n_to_optimize,
-                rng=get_child_rng_or_none(rng),
-                allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                **frag_kw,
-            ),
+        _register_surface_ops(
+            reg,
+            in_plane_slide_max_inner_attempts=in_plane_slide_max_inner_attempts,
+            in_plane_slide_max_displacement=in_plane_slide_max_displacement,
         )
-        if (
-            allow_adsorbate_surface_detachment
-            and int(adsorbate_definition.n_core) > 0
-            and ads_tags
-            and n_slab > 0
-            and uses_surface(system_type)
-            and not policy.slab_is_search_target
-        ):
-            _add(
-                "fragment_detach",
-                FragmentDetachMutation(
-                    blmin,
-                    n_to_optimize,
-                    rng=get_child_rng_or_none(rng),
-                    allow_adsorbate_surface_detachment=True,
-                    **frag_kw,
-                ),
-            )
+    _register_fragment_and_symmetry_ops(
+        reg,
+        n_slab=n_slab,
+        adsorbate_definition=adsorbate_definition,
+        adsorbate_fragment_template=adsorbate_fragment_template,
+        cluster_adsorbate_config=cluster_adsorbate_config,
+        allow_cluster_fragmentation=allow_cluster_fragmentation,
+        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+        base_sym_kw=base_sym_kw,
+    )
 
-    if system_type == "gas_cluster":
-        sym_kw = _sym_kw(None)
-        _add(
-            "symmetry_fragment",
-            SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng)),
-        )
-        _add(
-            "symmetry_operator",
-            SymmetryOperatorMutation(**sym_kw, rng=get_child_rng_or_none(rng)),
-        )
-
-    for op in operators:
+    for op in reg.operators:
         op.connectivity_factor = resolved_cf
         if allow_cluster_fragmentation:
             op.allow_disconnected_mobile = True
 
     stamp_operator_symmetry(
-        operators,
-        system_type=system_type,
-        target_point_group=target_point_group,
-        symmetry_tol=symmetry_tol,
-        symmetry_rmsd_max=symmetry_rmsd_max,
-        n_slab=n_slab_sym,
-        n_core=n_core_sym,
-        adsorbate_definition=adsorbate_definition,
-        connectivity_factor=resolved_cf,
+        reg.operators, target_point_group=target_point_group, **base_sym_kw
     )
-
-    return operators, name_map
+    return reg.operators, reg.name_map
 
 
 def reseed_mutation_operator_rngs(

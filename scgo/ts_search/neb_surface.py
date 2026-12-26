@@ -6,6 +6,7 @@ untouched. Does not change NEB ``status``; fidelity fields are diagnostic only.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
@@ -309,14 +310,12 @@ def _inplane_lattice_shifts(
     ]
 
 
-def _unique_translation_vectors(
-    shifts: list[np.ndarray], *, tol: float = 1e-6
-) -> list[np.ndarray]:
+def _unique_translation_vectors(shifts: list[np.ndarray]) -> list[np.ndarray]:
     """Drop duplicate Cartesian shifts (grid vectors and MIC wraps coincide)."""
     kept: list[np.ndarray] = []
     for shift in shifts:
         vec = np.asarray(shift, dtype=float).reshape(3)
-        if any(float(np.linalg.norm(vec - prev)) <= tol for prev in kept):
+        if any(float(np.linalg.norm(vec - prev)) <= 1e-6 for prev in kept):
             continue
         kept.append(vec)
     return kept
@@ -333,20 +332,14 @@ def _shared_image_candidates(
     axis_b: int,
     max_shift: int,
 ) -> list[np.ndarray]:
-    """In-plane lattice images, plus per-atom MIC wraps when ``max_shift >= 1``.
-
-    ``max_shift == 0`` is only the zero vector, so a one-cell island stays on
-    its stored image. With a wider grid, each atom's MIC wrap is also a shared
-    shift, so a uniform translation of many cells is still found.
-    """
+    """In-plane lattice images, plus per-atom MIC wraps when ``max_shift >= 1``."""
     shifts = _inplane_lattice_shifts(cell, axis_a, axis_b, max_shift=max_shift)
     if max_shift >= 1 and idx:
         index = np.asarray(idx, dtype=int)
         disp = prod_pos[index] - ref_pos[index]
         mic, _ = find_mic_fast(disp, cell, pbc)
         wrap = disp - np.asarray(mic, dtype=float)
-        for vector in wrap:
-            shifts.append(-np.asarray(vector, dtype=float))
+        shifts.extend(-np.asarray(v, dtype=float) for v in wrap)
     return _unique_translation_vectors(shifts)
 
 
@@ -521,16 +514,11 @@ def _mobile_intact_components(
     react_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     prod_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
 ) -> list[list[int]]:
-    """Group mobile atoms by covalent bonds present under MIC at both endpoints.
-
-    Multi-atom groups are the moieties that must share one lattice image.
-    Every other mobile atom is returned as its own group so the caller can
-    minimum-image it independently. Optional edge sets must match the positions.
-    """
+    """Group mobile atoms by intact MIC covalent bonds (multi-atom moieties + singletons)."""
     mobile_idx = [int(i) for i in np.flatnonzero(np.asarray(mobile_mask, dtype=bool))]
     if not mobile_idx:
         return []
-    grouped, _adjacency = _intact_nonperiodic_components_and_adjacency(
+    grouped, _ = _intact_nonperiodic_components_and_adjacency(
         reactant,
         product_positions,
         mobile_mask=mobile_mask,
@@ -539,9 +527,7 @@ def _mobile_intact_components(
         prod_edges=prod_edges,
     )
     seen = {idx for comp in grouped for idx in comp}
-    for idx in mobile_idx:
-        if idx not in seen:
-            grouped.append([idx])
+    grouped.extend([idx] for idx in mobile_idx if idx not in seen)
     return grouped
 
 
@@ -581,13 +567,7 @@ def _compact_bonded_positions(
     | NormalizedConnectivityFactor
     | None = None,
 ) -> np.ndarray:
-    """Return positions with each multi-atom fragment made Cartesian-contiguous.
-
-    The lowest-index atom of a component stays on its stored image. Neighbors
-    are placed at ``parent + MIC(stored bond)``, which pulls a fragment split
-    across the cell back together without choosing a reactant registry.
-    Lone atoms are left where they are stored.
-    """
+    """Return positions with each multi-atom fragment made Cartesian-contiguous."""
     pbc_arr = np.asarray(pbc, dtype=bool)
     probe = atoms.copy()
     probe.pbc = pbc_arr
@@ -603,10 +583,9 @@ def _compact_bonded_positions(
         placed = _unwrap_mic_component(
             pos, members, adjacency, cell, pbc_arr, root=min(members)
         )
-        if placed is None:
-            continue
-        for idx, xyz in placed.items():
-            out[idx] = xyz
+        if placed is not None:
+            for idx, xyz in placed.items():
+                out[idx] = xyz
     return out
 
 
@@ -644,7 +623,6 @@ def _slab_maps_to_itself(
     pbc: np.ndarray,
     *,
     slab_numbers: np.ndarray | None = None,
-    tol: float | None = None,
     shift: np.ndarray | None = None,
 ) -> bool:
     """True when rotating slab about ``center`` (+ optional ``shift``) maps onto itself."""
@@ -655,24 +633,17 @@ def _slab_maps_to_itself(
         raise SCGOValidationError(
             f"slab_numbers length ({len(nums)}) must match slab_pos ({len(slab_pos)})"
         )
-    if tol is None:
-        if nums is not None and len(nums) > 0:
-            from ase.data import chemical_symbols
+    tol_eff = _SLAB_MAP_DEFAULT_TOL_A
+    if nums is not None and len(nums) > 0:
+        from ase.data import chemical_symbols
 
-            syms = [
-                chemical_symbols[int(z)]
-                for z in np.unique(nums)
-                if 0 < int(z) < len(chemical_symbols)
-            ]
-            tol_eff = (
-                _SLAB_MAP_D_COV_FRAC * mean_covalent_bond_length(syms)
-                if syms
-                else _SLAB_MAP_DEFAULT_TOL_A
-            )
-        else:
-            tol_eff = _SLAB_MAP_DEFAULT_TOL_A
-    else:
-        tol_eff = float(tol)
+        syms = [
+            chemical_symbols[int(z)]
+            for z in np.unique(nums)
+            if 0 < int(z) < len(chemical_symbols)
+        ]
+        if syms:
+            tol_eff = _SLAB_MAP_D_COV_FRAC * mean_covalent_bond_length(syms)
     rotated = (slab_pos - center) @ rot.T + center
     if shift is not None:
         rotated = rotated + np.asarray(shift, dtype=float).reshape(1, 3)
@@ -694,10 +665,7 @@ def _slab_maps_to_itself(
 
 
 def _bravais_2d_proper_rotations(
-    cell: np.ndarray,
-    axis_a: int,
-    axis_b: int,
-    normal_axis: int,
+    cell: np.ndarray, axis_a: int, axis_b: int, normal_axis: int
 ) -> list[np.ndarray]:
     """Enumerate exact 2D Bravais proper rotations from unimodular ``M in SL_2(Z)``."""
     identity = np.eye(3, dtype=float)
@@ -707,30 +675,23 @@ def _bravais_2d_proper_rotations(
         return [identity]
     inv_c = np.linalg.inv(c_2d)
     candidates: list[np.ndarray] = [identity]
-    for m00 in (-1, 0, 1):
-        for m01 in (-1, 0, 1):
-            for m10 in (-1, 0, 1):
-                for m11 in (-1, 0, 1):
-                    if m00 * m11 - m01 * m10 != 1:
-                        continue
-                    if m00 == 1 and m01 == 0 and m10 == 0 and m11 == 1:
-                        continue
-                    m_int = np.array([[m00, m01], [m10, m11]], dtype=float)
-                    r_t = inv_c @ m_int @ c_2d
-                    if float(np.linalg.norm(r_t.T @ r_t - np.eye(2))) > 1e-2:
-                        continue
-                    u_svd, _, vt_svd = np.linalg.svd(r_t.T)
-                    r_2d = u_svd @ vt_svd
-                    if float(np.linalg.det(r_2d)) < 0.0:
-                        continue
-                    r_3d = np.zeros((3, 3), dtype=float)
-                    r_3d[normal_axis, normal_axis] = 1.0
-                    r_3d[np.ix_(in_plane, in_plane)] = r_2d
-                    if not any(
-                        np.allclose(r_3d, prev, atol=_SYMMETRY_ROT_ATOL)
-                        for prev in candidates
-                    ):
-                        candidates.append(r_3d)
+    for m00, m01, m10, m11 in itertools.product((-1, 0, 1), repeat=4):
+        if m00 * m11 - m01 * m10 != 1 or (m00, m01, m10, m11) == (1, 0, 0, 1):
+            continue
+        r_t = inv_c @ np.array([[m00, m01], [m10, m11]], dtype=float) @ c_2d
+        if float(np.linalg.norm(r_t.T @ r_t - np.eye(2))) > 1e-2:
+            continue
+        u_svd, _, vt_svd = np.linalg.svd(r_t.T)
+        r_2d = u_svd @ vt_svd
+        if float(np.linalg.det(r_2d)) < 0.0:
+            continue
+        r_3d = np.zeros((3, 3), dtype=float)
+        r_3d[normal_axis, normal_axis] = 1.0
+        r_3d[np.ix_(in_plane, in_plane)] = r_2d
+        if not any(
+            np.allclose(r_3d, prev, atol=_SYMMETRY_ROT_ATOL) for prev in candidates
+        ):
+            candidates.append(r_3d)
     return candidates
 
 
@@ -1158,6 +1119,123 @@ def _central_band_tangent(
     return np.asarray(dp_plus + dp_minus, dtype=float)
 
 
+def _apply_holonomic_bond_curvature(
+    atoms: Atoms,
+    h_mob: np.ndarray,
+    pos: np.ndarray,
+    mobile: list[int],
+    fixed_set: set[int],
+    forces: np.ndarray | None,
+    cell_arr: np.ndarray | None,
+    pbc_eff: np.ndarray | None,
+) -> list[np.ndarray]:
+    """Return Cartesian ``FixBondLengths`` constraint gradients and apply Riemannian curvature."""
+    n_total, n_mob = len(atoms), len(mobile)
+    m_map = {atom_idx: loc_i for loc_i, atom_idx in enumerate(mobile)}
+    grad_constraints: list[np.ndarray] = []
+    bond_geom: list[tuple[int, int, np.ndarray, float]] = []
+    for a_g, b_g in extract_fixbondlengths_pairs(atoms):
+        if a_g in fixed_set and b_g in fixed_set:
+            continue
+        r_ab = pos[b_g] - pos[a_g]
+        if cell_arr is not None and pbc_eff is not None:
+            r_ab = find_mic_fast(r_ab.reshape(1, 3), cell=cell_arr, pbc=pbc_eff)[
+                0
+            ].reshape(3)
+        dist = float(np.linalg.norm(r_ab))
+        if dist < 1e-12:
+            continue
+        u = r_ab / dist
+        g = np.zeros((n_mob, 3), dtype=float)
+        if a_g in m_map:
+            g[m_map[a_g]] = -u
+        if b_g in m_map:
+            g[m_map[b_g]] = +u
+        grad_constraints.append(g.ravel())
+        bond_geom.append((a_g, b_g, u, dist))
+
+    if grad_constraints and forces is not None:
+        f_raw = np.asarray(forces, dtype=float).reshape(-1, 3)
+        if len(f_raw) == n_total:
+            f_mob = f_raw[mobile].ravel()
+        elif len(f_raw) == n_mob:
+            f_mob = f_raw.ravel()
+        else:
+            raise SCGOValidationError(
+                f"forces length ({len(f_raw)}) must match total atoms ({n_total}) or mobile atoms ({n_mob})."
+            )
+        if np.all(np.isfinite(f_mob)):
+            lam, *_ = np.linalg.lstsq(np.vstack(grad_constraints).T, -f_mob, rcond=None)
+            for k, (a_g, b_g, u, dist) in enumerate(bond_geom):
+                block = (np.eye(3) - np.outer(u, u)) / dist
+                hess_g = np.zeros((n_mob, 3, n_mob, 3), dtype=float)
+                ia, ib = m_map.get(a_g), m_map.get(b_g)
+                if ia is not None:
+                    hess_g[ia, :, ia, :] += block
+                if ib is not None:
+                    hess_g[ib, :, ib, :] += block
+                if ia is not None and ib is not None:
+                    hess_g[ia, :, ib, :] -= block
+                    hess_g[ib, :, ia, :] -= block
+                h_mob -= float(lam[k]) * hess_g.reshape(3 * n_mob, 3 * n_mob)
+    return grad_constraints
+
+
+def _build_eckart_rigid_basis(
+    atoms: Atoms,
+    h_mw: np.ndarray,
+    pos_mob: np.ndarray,
+    masses: np.ndarray,
+    n_slab: int,
+    m_scale: float,
+    cell_arr: np.ndarray | None,
+    pbc_eff: np.ndarray | None,
+) -> list[np.ndarray]:
+    """Build mass-weighted Eckart rigid-body translation/rotation nullspace vectors."""
+    n_mob = len(masses)
+    max_rigid_omega2 = float(
+        (((_ECKART_RIGID_GATE_CM * m_scale) * units.invcm) / _HBAR_TO_ENERGY) ** 2
+    )
+    allow_rot = cell_arr is None or (
+        n_slab == 0
+        and pbc_eff is not None
+        and not _has_periodic_bonded_component(atoms, pbc=pbc_eff)
+    )
+    if allow_rot and cell_arr is not None and pbc_eff is not None:
+        d_mob, _ = find_mic_fast(pos_mob - pos_mob[0], cell=cell_arr, pbc=pbc_eff)
+        pos_mob = pos_mob[0] + np.asarray(d_mob, dtype=float)
+    rel = pos_mob - np.average(pos_mob, axis=0, weights=masses)
+    sqrt_m = masses**0.5
+    candidates: list[np.ndarray] = []
+    for axis in range(3):
+        t_vec = np.zeros((n_mob, 3), dtype=float)
+        t_vec[:, axis] = sqrt_m
+        candidates.append(t_vec.ravel())
+    if allow_rot:
+        r2 = np.sum(rel * rel, axis=1)
+        inertia = (
+            float(np.sum(masses * r2)) * np.eye(3, dtype=float)
+            - (rel * masses[:, None]).T @ rel
+        )
+        i_vals, i_vecs = np.linalg.eigh(0.5 * (inertia + inertia.T))
+        i_max = float(np.max(i_vals)) if i_vals.size else 0.0
+        if i_max > 1e-20:
+            for k in range(3):
+                if float(i_vals[k]) > 1e-4 * i_max:
+                    candidates.append(
+                        (np.cross(i_vecs[:, k][None, :], rel) * sqrt_m[:, None]).ravel()
+                    )
+
+    basis: list[np.ndarray] = []
+    for vec in candidates:
+        nrm = float(np.linalg.norm(vec))
+        if nrm > 1e-10:
+            unit_v = vec / nrm
+            if abs(float(unit_v @ h_mw @ unit_v)) <= max_rigid_omega2:
+                basis.append(unit_v)
+    return basis
+
+
 def constrained_vibrational_spectrum(
     atoms: Atoms,
     hessian: np.ndarray,
@@ -1179,24 +1257,19 @@ def constrained_vibrational_spectrum(
        (``n_slab == 0``, no ``FixAtoms``, non-periodic, ``>= 2`` mobile atoms),
        retaining modes only if an external space-fixed potential makes them stiff.
     """
-
-    def _empty_spectrum() -> dict[str, Any]:
-        return {
-            "freqs_cm": np.zeros(0, dtype=float),
-            "n_imaginary_modes": 0,
-            "ts_imaginary_freq_cm": None,
-            "ts_mode_tangent_overlap": None,
-            "lowest_mode_cartesian": None,
-        }
-
-    n_total = len(atoms)
-    n_slab_i = max(0, int(n_slab))
+    empty: dict[str, Any] = {
+        "freqs_cm": np.zeros(0, dtype=float),
+        "n_imaginary_modes": 0,
+        "ts_imaginary_freq_cm": None,
+        "ts_mode_tangent_overlap": None,
+        "lowest_mode_cartesian": None,
+    }
+    n_total, n_slab_i = len(atoms), max(0, int(n_slab))
     mobile = _mobile_hessian_indices(atoms, n_slab=n_slab_i)
     if not mobile:
-        return _empty_spectrum()
+        return empty
 
-    n_mob = len(mobile)
-    n_dof = 3 * n_mob
+    n_mob, n_dof = len(mobile), 3 * len(mobile)
     h_arr = np.asarray(hessian, dtype=float)
     if not np.all(np.isfinite(h_arr)):
         raise SCGOValidationError("Hessian contains non-finite values.")
@@ -1207,8 +1280,7 @@ def constrained_vibrational_spectrum(
         h_mob = h_arr.copy()
     else:
         raise SCGOValidationError(
-            f"Hessian shape {h_arr.shape} does not match full {(3 * n_total, 3 * n_total)} "
-            f"or mobile {(n_dof, n_dof)} DOFs."
+            f"Hessian shape {h_arr.shape} does not match full {(3 * n_total, 3 * n_total)} or mobile {(n_dof, n_dof)} DOFs."
         )
 
     masses = np.asarray(atoms.get_masses(), dtype=float)[mobile]
@@ -1218,139 +1290,40 @@ def constrained_vibrational_spectrum(
         )
 
     fixed_set = set(range(n_total)) - set(mobile)
-    m_map = {atom_idx: loc_i for loc_i, atom_idx in enumerate(mobile)}
     pos = np.asarray(atoms.get_positions(), dtype=float)
     has_pbc = any(bool(x) for x in atoms.pbc)
     cell_arr = _cell_array(atoms.cell) if has_pbc else None
     pbc_eff = _effective_mic_pbc(atoms, n_slab=n_slab_i) if has_pbc else None
 
-    bond_pairs = [
-        (a_g, b_g)
-        for a_g, b_g in extract_fixbondlengths_pairs(atoms)
-        if not (a_g in fixed_set and b_g in fixed_set)
-    ]
-
-    grad_constraints_cart: list[np.ndarray] = []
-    bond_geom: list[tuple[int, int, np.ndarray, float]] = []
-    for a_g, b_g in bond_pairs:
-        r_ab = pos[b_g] - pos[a_g]
-        if has_pbc and cell_arr is not None and pbc_eff is not None:
-            r_ab_mic, _ = find_mic_fast(r_ab.reshape(1, 3), cell=cell_arr, pbc=pbc_eff)
-            r_ab = r_ab_mic.reshape(3)
-        dist = float(np.linalg.norm(r_ab))
-        if dist < 1e-12:
-            continue
-        u = r_ab / dist
-        g = np.zeros((n_mob, 3), dtype=float)
-        if a_g in m_map:
-            g[m_map[a_g]] = -u
-        if b_g in m_map:
-            g[m_map[b_g]] = +u
-        grad_constraints_cart.append(g.ravel())
-        bond_geom.append((a_g, b_g, u, dist))
-
-    if grad_constraints_cart and forces is not None:
-        f_raw = np.asarray(forces, dtype=float).reshape(-1, 3)
-        if len(f_raw) == n_total:
-            f_mob = f_raw[mobile].ravel()
-        elif len(f_raw) == n_mob:
-            f_mob = f_raw.ravel()
-        else:
-            raise SCGOValidationError(
-                f"forces length ({len(f_raw)}) must match total atoms ({n_total}) "
-                f"or mobile atoms ({n_mob})."
-            )
-        if np.all(np.isfinite(f_mob)):
-            g_mat = np.vstack(grad_constraints_cart)
-            lam, *_ = np.linalg.lstsq(g_mat.T, -f_mob, rcond=None)
-            for k, (a_g, b_g, u, dist) in enumerate(bond_geom):
-                block = (np.eye(3) - np.outer(u, u)) / dist
-                hess_g = np.zeros((n_mob, 3, n_mob, 3), dtype=float)
-                ia = m_map.get(a_g)
-                ib = m_map.get(b_g)
-                if ia is not None:
-                    hess_g[ia, :, ia, :] += block
-                if ib is not None:
-                    hess_g[ib, :, ib, :] += block
-                if ia is not None and ib is not None:
-                    hess_g[ia, :, ib, :] -= block
-                    hess_g[ib, :, ia, :] -= block
-                h_mob -= float(lam[k]) * hess_g.reshape(n_dof, n_dof)
-
+    grad_constraints = _apply_holonomic_bond_curvature(
+        atoms, h_mob, pos, mobile, fixed_set, forces, cell_arr, pbc_eff
+    )
     im = np.repeat(masses**-0.5, 3)
     h_mw = im[:, None] * h_mob * im[None, :]
     h_mw = 0.5 * (h_mw + h_mw.T)
 
     m_scale = mass_frequency_scale(masses)
-    null_vectors_mw: list[np.ndarray] = [im * g for g in grad_constraints_cart]
-    if len(fixed_set) == 0 and n_mob >= 2:
-        # Mass-scaled Eckart gate: 250 cm^-1 for light C/H/O/N/S (m_scale=1.0),
-        # ~80 cm^-1 for heavy transition metals (e.g. Pt at ~195 amu -> ~0.32x).
-        rigid_gate_cm = _ECKART_RIGID_GATE_CM * m_scale
-        max_rigid_omega2 = float(((rigid_gate_cm * units.invcm) / _HBAR_TO_ENERGY) ** 2)
-        pos_mob = pos[mobile]
-        allow_rot_eckart = (not has_pbc) or (
-            n_slab_i == 0
-            and pbc_eff is not None
-            and not _has_periodic_bonded_component(atoms, pbc=pbc_eff)
-        )
-        if (
-            allow_rot_eckart
-            and has_pbc
-            and cell_arr is not None
-            and pbc_eff is not None
-        ):
-            d_mob, _ = find_mic_fast(pos_mob - pos_mob[0], cell=cell_arr, pbc=pbc_eff)
-            pos_mob = pos_mob[0] + np.asarray(d_mob, dtype=float)
-        com = np.average(pos_mob, axis=0, weights=masses)
-        rel = pos_mob - com
-        candidates_mw: list[np.ndarray] = []
-        # Uniform Cartesian translations are zero-modes for any unpinned system
-        # (free gas or unpinned periodic slab).
-        for axis in range(3):
-            t_vec = np.zeros((n_mob, 3), dtype=float)
-            t_vec[:, axis] = masses**0.5
-            candidates_mw.append(t_vec.ravel())
-        if allow_rot_eckart:
-            # Build rotational generators along the principal axes of the inertia
-            # tensor and skip any vanishing principal moment (collinear /
-            # quasi-collinear axis I_k <= 1e-4 * I_max) so tilted linear molecules
-            # and saddles never lose internal bending / imaginary modes.
-            r2 = np.sum(rel * rel, axis=1)
-            inertia = (
-                float(np.sum(masses * r2)) * np.eye(3, dtype=float)
-                - (rel * masses[:, None]).T @ rel
+    null_vectors_mw: list[np.ndarray] = [im * g for g in grad_constraints]
+    if not fixed_set and n_mob >= 2:
+        null_vectors_mw.extend(
+            _build_eckart_rigid_basis(
+                atoms, h_mw, pos[mobile], masses, n_slab_i, m_scale, cell_arr, pbc_eff
             )
-            i_vals, i_vecs = np.linalg.eigh(0.5 * (inertia + inertia.T))
-            i_max = float(np.max(i_vals)) if i_vals.size else 0.0
-            if i_max > 1e-20:
-                for k in range(3):
-                    if float(i_vals[k]) <= 1e-4 * i_max:
-                        continue
-                    p_ax = i_vecs[:, k]
-                    rot_cart = np.cross(p_ax[None, :], rel)
-                    candidates_mw.append((rot_cart * (masses[:, None] ** 0.5)).ravel())
-        for vec in candidates_mw:
-            nrm = float(np.linalg.norm(vec))
-            if nrm > 1e-10:
-                unit_v = vec / nrm
-                if abs(float(unit_v @ h_mw @ unit_v)) <= max_rigid_omega2:
-                    null_vectors_mw.append(unit_v)
+        )
 
     if null_vectors_mw:
-        m_null = np.column_stack(null_vectors_mw)
-        u_svd, s_svd, _ = np.linalg.svd(m_null, full_matrices=True)
+        u_svd, s_svd, _ = np.linalg.svd(
+            np.column_stack(null_vectors_mw), full_matrices=True
+        )
         rank = int(np.sum(s_svd > 1e-10 * s_svd[0])) if s_svd.size else 0
         q_basis = u_svd[:, rank:]
     else:
         q_basis = np.eye(n_dof, dtype=float)
-
     if q_basis.shape[1] == 0:
-        return _empty_spectrum()
+        return empty
 
     h_sub = q_basis.T @ h_mw @ q_basis
-    h_sub = 0.5 * (h_sub + h_sub.T)
-    omega2, vecs_sub = np.linalg.eigh(h_sub)
+    omega2, vecs_sub = np.linalg.eigh(0.5 * (h_sub + h_sub.T))
     freqs_cm = _signed_frequencies_cm_from_omega2(omega2)
     eff_cutoff_cm = _resolve_imaginary_cutoff_cm(cutoff_cm, masses, mass_scale=m_scale)
     n_imag = int(np.sum(freqs_cm < eff_cutoff_cm))
@@ -1360,8 +1333,9 @@ def constrained_vibrational_spectrum(
 
     lowest_mode_cartesian: np.ndarray | None = None
     if vecs_sub.shape[1] > 0:
-        v_mw = q_basis @ vecs_sub[:, 0]
-        v_cart_mob = v_mw.reshape(n_mob, 3) / (masses[:, None] ** 0.5)
+        v_cart_mob = (q_basis @ vecs_sub[:, 0]).reshape(n_mob, 3) / (
+            masses[:, None] ** 0.5
+        )
         norm_cart = float(np.linalg.norm(v_cart_mob))
         if norm_cart > 1e-15:
             full_cart = np.zeros((n_total, 3), dtype=float)
@@ -1378,11 +1352,7 @@ def constrained_vibrational_spectrum(
         tau_cart = _central_band_tangent(
             band_images, int(ts_index), use_mic=has_pbc, n_slab=n_slab_i
         )[mobile]
-        tau_mw = (tau_cart * (masses[:, None] ** 0.5)).ravel()
-        # Project the finite-step chord onto the internal constrained subspace
-        # (removing rigid-body Eckart drift on free gas clusters and secant
-        # components along frozen FixBondLengths bonds).
-        tau_sub = q_basis.T @ tau_mw
+        tau_sub = q_basis.T @ (tau_cart * (masses[:, None] ** 0.5)).ravel()
         norm_tau = float(np.linalg.norm(tau_sub))
         if norm_tau > 1e-12:
             overlap = float(abs(np.dot(vecs_sub[:, 0], tau_sub / norm_tau)))

@@ -138,7 +138,6 @@ def _load_candidates_from_file(
 def _load_db_candidates(
     db_file: str,
     *,
-    require_final: bool = True,
     clone: bool = True,
 ) -> tuple[float, list[CandidateEntry]]:
     """Load candidates from a database with ``(abspath, mtime_ns, size)`` caching."""
@@ -148,12 +147,12 @@ def _load_db_candidates(
 
     mtime_ns, file_size = stat_sig
     abs_path = os.path.abspath(db_file)
-    cache_key = (abs_path, mtime_ns, file_size, require_final)
+    cache_key = (abs_path, mtime_ns, file_size)
 
     cached: list[CandidateEntry] = get_global_cache().get_or_compute(
         "db_candidates",
         cache_key,
-        lambda: _load_candidates_from_file(db_file, require_final=require_final),
+        lambda: _load_candidates_from_file(db_file, require_final=True),
     )
     if not clone:
         return mtime_ns / 1e9, cached

@@ -257,14 +257,14 @@ atexit.register(_cotton_group_data.cache_clear)
 
 
 def _orbit_and_cosets_for_direction(
-    ops: np.ndarray, unit_dir: np.ndarray, *, tol: float = 1e-4
+    ops: np.ndarray, unit_dir: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     imgs = np.einsum("nij,j->ni", ops, unit_dir)
-    stab_ops = ops[np.linalg.norm(imgs - unit_dir[None, :], axis=1) < tol]
+    stab_ops = ops[np.linalg.norm(imgs - unit_dir[None, :], axis=1) < 1e-4]
     coset_reps: list[np.ndarray] = [np.eye(3, dtype=np.float64)]
     seen: list[np.ndarray] = [unit_dir]
     for idx, img in enumerate(imgs):
-        if not any(float(np.linalg.norm(img - prev)) < tol for prev in seen):
+        if not any(float(np.linalg.norm(img - prev)) < 1e-4 for prev in seen):
             seen.append(img)
             coset_reps.append(ops[idx])
     return stab_ops, np.stack(coset_reps, axis=0)
@@ -1612,7 +1612,6 @@ def _iter_pruned_seed_specs(
     gdata: _CottonGroupData,
     *,
     allow_growth: bool,
-    max_visits: int = _MAX_SEED_PRODUCT_VISITS,
 ) -> Iterator[tuple[tuple[Atoms, SymmetricSeedRole], ...]]:
     """Recursively enumerate feasible seed-role combinations with early pruning."""
     n_seeds = len(per_seed_opts)
@@ -1628,7 +1627,7 @@ def _iter_pruned_seed_specs(
         any_origin: bool,
     ) -> Iterator[tuple[tuple[Atoms, SymmetricSeedRole], ...]]:
         nonlocal visits
-        if visits >= max_visits:
+        if visits >= _MAX_SEED_PRODUCT_VISITS:
             return
         if idx == n_seeds:
             visits += 1
@@ -1645,7 +1644,7 @@ def _iter_pruned_seed_specs(
             return
 
         for atoms_s, role, mult_counts in per_seed_opts[idx]:
-            if visits >= max_visits:
+            if visits >= _MAX_SEED_PRODUCT_VISITS:
                 return
             if (
                 role.kind == "centered"

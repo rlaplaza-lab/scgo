@@ -1624,7 +1624,7 @@ def test_dual_falls_back_on_primary_geometry_miss(
     monkeypatch.setattr(
         op_mod,
         "exact_operator_child_ok",
-        lambda operator, atoms: atoms is good,
+        lambda _operator, atoms: atoms is good,
     )
     child, desc = dual.get_new_individual([good, bad])
     assert child is good
@@ -1736,7 +1736,7 @@ def test_draw_successful_mutation_skips_geometry_miss(
     monkeypatch.setattr(
         ga_mod,
         "exact_operator_child_ok",
-        lambda operator, atoms: (
+        lambda _operator, atoms: (
             abs(atoms.positions[1, 0] - good.positions[1, 0]) < 1e-8
         ),
     )

@@ -378,7 +378,6 @@ def _rescue_best_candidate(
     margin: float = DEFAULT_PROJECTION_MARGIN,
     surface_mode: Literal["seat", "lift", "none"] = "seat",
     try_fast_reconnect: bool = True,
-    check_connectivity_proj: bool | None = None,
     already_gathered: bool = False,
 ) -> Atoms | None:
     """Lazily rank failed trial positions and run one bounded steric/connectivity rescue."""
@@ -435,11 +434,6 @@ def _rescue_best_candidate(
         return None
 
     axis = int(ctx.operator.surface_normal_axis)
-    eff_check_conn = (
-        ctx.check_connectivity
-        if check_connectivity_proj is None
-        else bool(check_connectivity_proj)
-    )
 
     def _seat_if_needed(cand_pos: np.ndarray) -> np.ndarray:
         if surface_mode == "seat" and ctx.test_dist_to_slab and len(slab) > 0:
@@ -478,7 +472,7 @@ def _rescue_best_candidate(
         if accepted is not None:
             return accepted
 
-    if ctx.blmin and not ctx.is_projectable(check_connectivity=eff_check_conn):
+    if ctx.blmin and not ctx.is_projectable(check_connectivity=ctx.check_connectivity):
         return None
 
     repaired_pos = project_steric_and_connectivity(
@@ -494,7 +488,7 @@ def _rescue_best_candidate(
         slab=slab if (ctx.test_dist_to_slab and len(slab) > 0) else None,
         test_dist_to_slab=ctx.test_dist_to_slab,
         use_mic=ctx.use_mic,
-        check_connectivity=eff_check_conn,
+        check_connectivity=ctx.check_connectivity,
         connectivity_factor=ctx.cf,
         surface_normal_axis=axis,
         max_steps=max_steps,

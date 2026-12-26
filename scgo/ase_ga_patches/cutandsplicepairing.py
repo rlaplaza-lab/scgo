@@ -321,11 +321,9 @@ class CutAndSplicePairing(OffspringCreator):
         self,
         a1: Atoms,
         a2: Atoms,
-        cell: Any = None,
         *,
         prepared: _PreparedCutParents | None = None,
     ) -> list[Any]:
-        del cell
         resolved = self._resolve_cut_centers(a1, a2, prepared)
         if resolved is None:
             return []
@@ -383,12 +381,10 @@ class CutAndSplicePairing(OffspringCreator):
         configs: list[Any],
         a1: Atoms,
         a2: Atoms,
-        cell: Any = None,
         *,
         prepared: _PreparedCutParents | None = None,
     ) -> list[Any]:
         """Randomly offset cached Cartesian cut points along their normals and re-rank."""
-        del cell
         resolved = self._resolve_cut_centers(a1, a2, prepared)
         if resolved is None:
             return []
@@ -675,7 +671,7 @@ class CutAndSplicePairing(OffspringCreator):
                 prepared = pass1_prep
                 cached_configs = (
                     self._candidate_cut_configurations(
-                        a1_copy, a2_copy, newcell, prepared=prepared
+                        a1_copy, a2_copy, prepared=prepared
                     )
                     if prepared is not None
                     else []
@@ -691,7 +687,7 @@ class CutAndSplicePairing(OffspringCreator):
                 a2_copy.set_positions(pass1_pos[1], apply_constraint=False)
                 prepared = pass1_prep
                 cut_configurations = self._jittered_cut_configurations(
-                    cached_configs, a1_copy, a2_copy, newcell, prepared=prepared
+                    cached_configs, a1_copy, a2_copy, prepared=prepared
                 )
             else:
                 if pass1_pos is not None:
@@ -702,7 +698,7 @@ class CutAndSplicePairing(OffspringCreator):
                 prepared = self._build_cut_parent_cache(a1_copy, a2_copy)
                 cut_configurations = (
                     self._candidate_cut_configurations(
-                        a1_copy, a2_copy, newcell, prepared=prepared
+                        a1_copy, a2_copy, prepared=prepared
                     )
                     if prepared is not None
                     else []

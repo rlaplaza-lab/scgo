@@ -503,7 +503,6 @@ def _try_template_generation(
     template_index: int | None = None,
     discovery_templates: list[Atoms] | None = None,
     *,
-    blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> Atoms | None:
@@ -523,7 +522,6 @@ def _try_template_generation(
             min_distance_factor,
             connectivity_factor,
             composition=list(composition),
-            blmin_ratio=blmin_ratio,
             target_point_group=target_point_group,
             symmetry_tol=symmetry_tol,
         )
@@ -552,7 +550,6 @@ def _try_template_generation(
             placement_radius_scaling=placement_radius_scaling,
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
-            blmin_ratio=blmin_ratio,
             target_point_group=target_point_group,
             symmetry_tol=symmetry_tol,
         )
@@ -613,7 +610,6 @@ def _try_template_generation(
         min_distance_factor,
         connectivity_factor,
         composition=list(composition),
-        blmin_ratio=blmin_ratio,
         target_point_group=target_point_group,
         symmetry_tol=symmetry_tol,
     )

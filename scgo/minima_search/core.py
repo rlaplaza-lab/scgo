@@ -1013,14 +1013,6 @@ def _run_scgo_body(
                     f"system_type={system_type!r} requires adsorbate_fragment_template "
                     "for hierarchical adsorbate initialization."
                 )
-            vac = float(optimizer_kwargs.get("vacuum", VACUUM_DEFAULT))
-            mode = str(optimizer_kwargs.get("init_mode", "smart"))
-            max_h = int(
-                optimizer_kwargs.get(
-                    "max_hierarchical_attempts", DEFAULT_MAX_HIERARCHICAL_ATTEMPTS
-                )
-            )
-            glb = str(optimizer_kwargs.get("previous_search_glob", DEFAULT_DB_GLOB))
             atoms = _create_gas_cluster_adsorbate_initial_atoms(
                 rng=rng,
                 adsorbate_definition=ads_def,
@@ -1030,10 +1022,16 @@ def _run_scgo_body(
                 cluster_adsorbate_config=optimizer_kwargs.get(
                     "cluster_adsorbate_config"
                 ),
-                vacuum=vac,
-                init_mode=mode,
-                max_hierarchical_attempts=max_h,
-                previous_search_glob=glb,
+                vacuum=float(optimizer_kwargs.get("vacuum", VACUUM_DEFAULT)),
+                init_mode=str(optimizer_kwargs.get("init_mode", "smart")),
+                max_hierarchical_attempts=int(
+                    optimizer_kwargs.get(
+                        "max_hierarchical_attempts", DEFAULT_MAX_HIERARCHICAL_ATTEMPTS
+                    )
+                ),
+                previous_search_glob=str(
+                    optimizer_kwargs.get("previous_search_glob", DEFAULT_DB_GLOB)
+                ),
                 verbosity=verbosity,
                 fixed_core=resolved_ref_core,
                 **sym_kwargs,
@@ -1184,6 +1182,375 @@ def _tag_final_minima_in_scoped_dbs(
         raise
 
 
+def _deduplicate_candidates(
+    all_minima_for_filtering: list[tuple[float, Atoms]],
+    prepared: _PreparedRunInputs,
+    *,
+    fmax_threshold: float,
+    search_mobile_count: int | None,
+    verbosity: int,
+) -> list[tuple[float, Atoms]]:
+    """Deduplicate combined raw minima using policy-appropriate tolerances and geometry."""
+    policy = prepared.policy
+    ads_def = prepared.adsorbate_definition
+    normalized_gok = prepared.optimizer_kwargs
+    slab_partition = prepared.slab_partition
+    dedupe_mic = resolve_structure_mic(policy.system_type, prepared.surface_config)
+    uniqueness = uniqueness_settings_from_mapping(normalized_gok)
+    raw_algo_fmax = normalized_gok.get("fmax")
+    algo_fmax = float(raw_algo_fmax if raw_algo_fmax is not None else fmax_threshold)
+    comparator_n_top = normalized_gok.get("comparator_n_top")
+    if comparator_n_top is not None:
+        if search_mobile_count is not None and int(comparator_n_top) != int(
+            search_mobile_count
+        ):
+            logger.info(
+                "comparator_n_top=%d overrides search_mobile_count=%d as the "
+                "dedupe n_top window",
+                int(comparator_n_top),
+                int(search_mobile_count),
+            )
+        dedupe_n_top = int(comparator_n_top)
+    elif search_mobile_count is not None:
+        dedupe_n_top = int(search_mobile_count)
+    elif slab_partition is not None:
+        n_ads_mobile = (
+            len(ads_def.adsorbate_symbols)
+            if (policy.has_adsorbate and ads_def is not None)
+            else len(prepared.composition)
+        )
+        dedupe_n_top = slab_partition.n_mobile_slab + n_ads_mobile
+    else:
+        dedupe_n_top = len(prepared.composition)
+
+    freeze_core_dedupe = bool(normalized_gok.get("freeze_core_geometry", False))
+    n_mobile_for_etol = max(
+        1,
+        dedupe_n_top - int(ads_def.n_core)
+        if (freeze_core_dedupe and ads_def is not None)
+        else dedupe_n_top,
+    )
+    energy_tol = resolve_energy_tolerance(
+        normalized_gok.get("energy_tolerance"),
+        fmax=algo_fmax,
+        n_mobile=n_mobile_for_etol,
+    )
+
+    comparer = None
+    if comparator_n_top is None and (not policy.has_adsorbate or ads_def is not None):
+        sample_atoms = all_minima_for_filtering[0][1]
+        resolved_geo = resolve_uniqueness_geometry(
+            system_type=policy.system_type,
+            n_atoms=len(sample_atoms),
+            surface_config=prepared.prepared_surface_config,
+            adsorbate_definition=ads_def,
+            settings=uniqueness,
+            symbols=sample_atoms.get_chemical_symbols(),
+        )
+        comparer = resolved_geo.build_comparator(n_top=dedupe_n_top, mic=dedupe_mic)
+
+    unique_candidates = filter_unique_minima(
+        all_minima_for_filtering,
+        float(energy_tol),
+        n_top=dedupe_n_top,
+        mic=dedupe_mic,
+        comparator_tol=uniqueness.comparator_tol,
+        comparator_pair_cor_max=uniqueness.comparator_pair_cor_max,
+        comparer=comparer,
+    )
+    log_info_v(
+        logger,
+        "Found %s unique candidates",
+        len(unique_candidates),
+        verbosity=verbosity,
+    )
+    return unique_candidates
+
+
+def _validate_candidates_with_hessian(
+    unique_candidates: list[tuple[float, Atoms]],
+    *,
+    calculator: Calculator,
+    output_dir: str,
+    fmax_threshold: float,
+    check_hessian: bool,
+    imag_freq_threshold: float | str,
+    validation_n_jobs: int | None,
+    verbosity: int,
+) -> list[tuple[float, Atoms]]:
+    """Validate unique candidates via parallel/sequential force & Hessian checks."""
+    logger.info(
+        "Validating %s unique candidates to confirm they are true minima...",
+        len(unique_candidates),
+    )
+    val_dir = os.path.join(output_dir, "validation")
+    if isinstance(calculator, FileIOCalculator):
+        os.makedirs(val_dir, exist_ok=True)
+
+    validated_minima: list[tuple[float, Atoms]] = []
+    payloads = [
+        (energy, atoms, fmax_threshold, check_hessian, imag_freq_threshold)
+        for energy, atoms in unique_candidates
+    ]
+    n_workers = (
+        resolve_n_jobs_for_tasks(validation_n_jobs, len(payloads))
+        if check_hessian
+        else 1
+    )
+
+    with _temporary_calculator_directory(calculator, val_dir):
+        parallel_ok = False
+        parallel_failed_indices: list[int] = []
+        if n_workers > 1 and len(payloads) >= _MIN_PARALLEL_VALIDATION_CANDIDATES:
+            parallel_ok, validated_minima = _validate_candidates_parallel(
+                calculator,
+                payloads,
+                n_workers,
+                failed_indices_out=parallel_failed_indices,
+            )
+
+        if not parallel_ok:
+            seq_indices = list(range(len(unique_candidates)))
+        elif parallel_failed_indices:
+            logger.warning(
+                "Re-running %d/%d candidates that failed in parallel "
+                "validation sequentially...",
+                len(parallel_failed_indices),
+                len(unique_candidates),
+            )
+            seq_indices = parallel_failed_indices
+        else:
+            validated_minima.sort(key=lambda item: item[0])
+            return validated_minima
+
+        n_rejected = 0
+        n_exceptions = 0
+        last_exc: Exception | None = None
+        for i in seq_indices:
+            energy, atoms = unique_candidates[i]
+            log_debug_v(
+                logger,
+                "Validating candidate %s/%s (E=%.4f eV)...",
+                i + 1,
+                len(unique_candidates),
+                energy,
+                verbosity=verbosity,
+            )
+            try:
+                if is_true_minimum(
+                    atoms=atoms,
+                    calculator=calculator,
+                    fmax_threshold=fmax_threshold,
+                    check_hessian=check_hessian,
+                    imag_freq_threshold=imag_freq_threshold,
+                ):
+                    validated_minima.append((energy, atoms))
+                else:
+                    n_rejected += 1
+                    log_debug_v(
+                        logger, "Candidate %s rejected", i + 1, verbosity=verbosity
+                    )
+            except SCGORuntimeError:
+                raise
+            except _VALIDATION_CANDIDATE_ERRORS as e:
+                if is_cuda_oom_error(e):
+                    raise
+                n_rejected += 1
+                n_exceptions += 1
+                last_exc = e
+                logger.warning(
+                    "Validation failed for candidate %s (E=%.4f eV): %s",
+                    i + 1,
+                    energy,
+                    e,
+                    exc_info=(verbosity >= 2),
+                )
+        if not parallel_ok:
+            log_info_v(
+                logger,
+                "Validation rollup: %d confirmed, %d rejected of %d candidates",
+                len(validated_minima),
+                n_rejected,
+                len(unique_candidates),
+                verbosity=verbosity,
+            )
+            if n_exceptions == len(unique_candidates) and unique_candidates:
+                raise SCGORuntimeError(
+                    f"All {n_exceptions} minimum-validation attempts raised "
+                    f"exceptions (last: {last_exc})"
+                ) from last_exc
+
+    validated_minima.sort(key=lambda item: item[0])
+    return validated_minima
+
+
+def _export_and_tag_final_minima(
+    final_minima: list[tuple[float, Atoms]],
+    prepared: _PreparedRunInputs,
+    *,
+    output_dir: str,
+    path_key: str,
+    run_id: str,
+    metadata_formula: str,
+    params: dict[str, Any],
+    prev_comp: list[str],
+    clean: bool,
+    prior_db_paths: list[Path] | None,
+    tag_final_minima: bool,
+    allow_metadata_mismatch: bool,
+    fitness_strategy: Any = "low_energy",
+    verbosity: int,
+) -> list[tuple[float, Atoms]]:
+    """Align, export XYZs, prune stale files, write summary JSON, and tag DBs."""
+    final_xyz_dir = os.path.join(output_dir, "final_unique_minima")
+    if not final_minima:
+        _prune_stale_final_xyz(final_xyz_dir, path_key)
+        if tag_final_minima:
+            _tag_final_minima_in_scoped_dbs(
+                [],
+                output_dir=output_dir,
+                run_id=run_id,
+                prev_comp=prev_comp,
+                clean=clean,
+                prior_db_paths=prior_db_paths,
+            )
+        _write_results_summary(
+            output_dir=output_dir,
+            final_minima=[],
+            composition_str=metadata_formula,
+            run_id=run_id,
+            params=params,
+        )
+        return []
+    best_energy = final_minima[0][0]
+    log_info_v(
+        logger,
+        "Process complete. Found %s final unique minima",
+        len(final_minima),
+        verbosity=verbosity,
+    )
+    fs_label = getattr(fitness_strategy, "value", str(fitness_strategy))
+    energy_label = (
+        "Best potential energy"
+        if fs_label == "low_energy"
+        else f"Top-ranked structure potential energy ({fs_label})"
+    )
+    log_info_v(logger, "%s: %.4f eV", energy_label, best_energy, verbosity=verbosity)
+    logger.info(
+        'Writing %s final structures to "%s"',
+        len(final_minima),
+        os.path.basename(final_xyz_dir),
+    )
+
+    surface_align_kwargs = _resolve_surface_alignment_kwargs(prepared.policy)
+    reference_atoms: Atoms | None = None
+    reference_n_slab = 0
+    reference_primary_cell_shift: np.ndarray | None = None
+    if surface_align_kwargs:
+        is_slab_ref, reference_n_slab = _is_slab_surface_minimum(final_minima[0][1])
+        if is_slab_ref:
+            reference_atoms = final_minima[0][1].copy()
+            reference_atoms.calc = None
+            reference_primary_cell_shift = adsorbate_primary_cell_shift(
+                reference_atoms, n_slab=reference_n_slab
+            )
+
+    final_xyz_dir_resolved = Path(final_xyz_dir).resolve()
+    final_minima_info: list[dict[str, Any]] = []
+    written_xyz: set[Path] = set()
+    for i, (_energy, atoms) in enumerate(final_minima):
+        if get_tag(atoms, "run_id") is None:
+            set_tags(atoms, run_id=run_id)
+        final_id = ensure_final_id(atoms, _energy)
+        atoms_run_id = _sanitize_atoms_run_id(_provenance_run_id(get_tags(atoms)))
+        filename = f"{path_key}_minimum_{i + 1:02d}_{atoms_run_id}.xyz"
+        if (
+            not (final_xyz_dir_resolved / filename)
+            .resolve()
+            .is_relative_to(final_xyz_dir_resolved)
+        ):
+            raise SCGOValidationError(
+                f"Refusing to write minimum outside final_unique_minima: {filename!r}"
+            )
+        filepath = os.path.join(final_xyz_dir, filename)
+
+        atoms_clean = atoms.copy()
+        atoms_clean.calc = None
+        try:
+            validate_stored_slab_adsorbate_metadata(atoms_clean)
+            validate_stored_mobile_partition_metadata(atoms_clean)
+        except (SCGOValidationError, ValueError) as e:
+            if allow_metadata_mismatch:
+                logger.warning("Structure metadata check before write: %s", e)
+            else:
+                raise SCGOValidationError(
+                    f"Refusing to write minimum with invalid metadata: {e}"
+                ) from e
+
+        is_slab_candidate, n_slab_meta = _is_slab_surface_minimum(atoms_clean)
+        if (
+            reference_atoms is not None
+            and surface_align_kwargs is not None
+            and is_slab_candidate
+        ):
+            if i > 0:
+                _align_slab_minimum_to_reference(
+                    reference_atoms,
+                    atoms_clean,
+                    n_slab=reference_n_slab,
+                    enable_cell_remap=surface_align_kwargs["enable_cell_remap"],
+                    max_lattice_shift=surface_align_kwargs["max_lattice_shift"],
+                    n_core_mobile=_resolve_n_core_mobile_for_alignment(
+                        atoms_clean, prepared.optimizer_kwargs
+                    ),
+                )
+            if reference_primary_cell_shift is not None and np.any(
+                reference_primary_cell_shift != 0
+            ):
+                apply_primary_cell_shift(
+                    atoms_clean, reference_primary_cell_shift, n_slab=reference_n_slab
+                )
+        elif is_slab_candidate:
+            canonicalize_storage_frame(
+                atoms_clean, pbc_aware=True, center=False, n_slab=int(n_slab_meta)
+            )
+        else:
+            canonicalize_storage_frame(atoms_clean)
+
+        atomic_write_xyz(
+            filepath, prepare_atoms_for_xyz_export(atoms_clean, copy=False)
+        )
+        written_xyz.add(Path(filepath))
+        final_minima_info.append(
+            {
+                "atoms": atoms,
+                "energy": _energy,
+                "rank": i + 1,
+                "final_written": filepath,
+                "final_id": final_id,
+            }
+        )
+
+    _prune_stale_final_xyz(final_xyz_dir, path_key, keep=written_xyz)
+    _write_results_summary(
+        output_dir=output_dir,
+        final_minima=final_minima,
+        composition_str=metadata_formula,
+        run_id=run_id,
+        params=params,
+    )
+    if tag_final_minima:
+        _tag_final_minima_in_scoped_dbs(
+            final_minima_info,
+            output_dir=output_dir,
+            run_id=run_id,
+            prev_comp=prev_comp,
+            clean=clean,
+            prior_db_paths=prior_db_paths,
+        )
+    return final_minima
+
+
 def run_trials(
     composition: list[str],
     global_optimizer: str,
@@ -1218,17 +1585,6 @@ def run_trials(
     if not isinstance(validate_with_hessian, bool):
         raise SCGOValidationError("validate_with_hessian must be a boolean")
 
-    composition = prepared.composition
-    policy = prepared.policy
-    system_type = policy.system_type
-    surface_cfg = prepared.surface_config
-    prepared_surface_cfg = prepared.prepared_surface_config
-    slab_partition = prepared.slab_partition
-    ads_def = prepared.adsorbate_definition
-    calculator_for_global_optimization = prepared.calculator
-    normalized_gok = prepared.optimizer_kwargs
-
-    # Generate and validate run_id before creating any directories.
     run_id = _validate_run_id(ensure_run_id(run_id, verbosity=verbosity, logger=logger))
     base_resolved = Path(output_dir).resolve()
     run_resolved = (base_resolved / run_id).resolve()
@@ -1237,70 +1593,61 @@ def run_trials(
             f"Invalid run_id {run_id!r}: resolved path escapes output_dir."
         )
 
-    # Validate metadata payload before creating directories.
-    composition_str = get_cluster_formula(composition)
-    gok_for_metadata = _sanitize_global_optimizer_kwargs_for_metadata(normalized_gok)
+    normalized_gok = prepared.optimizer_kwargs
     path_key = resolve_run_path_key(
-        composition,
-        system_type=system_type,
-        adsorbate_definition=ads_def,
-        surface_config=surface_cfg,
+        prepared.composition,
+        system_type=prepared.policy.system_type,
+        adsorbate_definition=prepared.adsorbate_definition,
+        surface_config=prepared.surface_config,
         params=normalized_gok,
     )
-    # Slab-target runs have an empty composition (and thus empty chemical
-    # formula); fall back to the directory identity so ``formula`` is never empty.
-    metadata_formula = composition_str or path_key
+    metadata_formula = get_cluster_formula(prepared.composition) or path_key
 
-    # Create run-specific output directory
     run_output_dir = os.path.join(output_dir, run_id)
     os.makedirs(run_output_dir, exist_ok=True)
+    os.makedirs(os.path.join(output_dir, "final_unique_minima"), exist_ok=True)
 
-    # Ensure final unique minima directory exists even if no minima are found
-    final_xyz_dir = os.path.join(output_dir, "final_unique_minima")
-    os.makedirs(final_xyz_dir, exist_ok=True)
-
-    # Save run metadata (include formula and run parameters for traceability)
     params = {
         "global_optimizer": global_optimizer,
-        "global_optimizer_kwargs": gok_for_metadata,
+        "global_optimizer_kwargs": _sanitize_global_optimizer_kwargs_for_metadata(
+            normalized_gok
+        ),
         "validate_with_hessian": validate_with_hessian,
         "verbosity": verbosity,
         "clean": clean,
-        "calculator": calculator_for_global_optimization.__class__.__name__,
+        "calculator": prepared.calculator.__class__.__name__,
     }
     save_run_dir_record(
         run_output_dir,
         run_id,
         record={
             "path_key": path_key,
-            "composition": composition,
+            "composition": prepared.composition,
             "formula": metadata_formula,
             "params": params,
         },
     )
 
     prev_comp = (
-        full_adsorbate_slab_composition(composition, surface_cfg)
-        if (policy.uses_surface and surface_cfg is not None)
-        else composition
+        full_adsorbate_slab_composition(prepared.composition, prepared.surface_config)
+        if (prepared.policy.uses_surface and prepared.surface_config is not None)
+        else prepared.composition
     )
-
-    # Load previous run results BEFORE running trials (better UX) and retain
-    # matching prior DB paths so post-run tagging avoids a second full DB scan.
     prior_db_paths: list[Path] | None = None
     previous_minima: list[tuple[float, Atoms]] = []
     if not clean:
-        _cur_dbs, prior_db_paths, run_id_by_path = _discover_matching_other_dbs(
+        _, prior_db_paths, run_id_by_path = _discover_matching_other_dbs(
             output_dir, run_id=run_id, prev_comp=prev_comp
         )
         if prior_db_paths:
-            discovered_entries = [(str(p), run_id_by_path[p]) for p in prior_db_paths]
             previous_minima = load_previous_run_results(
                 base_output_dir=output_dir,
                 composition=prev_comp,
                 current_run_id=run_id,
                 prefer_final_unique=True,
-                discovered_entries=discovered_entries,
+                discovered_entries=[
+                    (str(p), run_id_by_path[p]) for p in prior_db_paths
+                ],
             )
             if previous_minima:
                 log_info_v(
@@ -1311,57 +1658,49 @@ def run_trials(
                     verbosity=verbosity,
                 )
 
-    def _finalize_empty_outcome(
-        resolved_run_id: str = run_id,
+    def _export_results(
+        minima: list[tuple[float, Atoms]], fitness_strategy: Any = "low_energy"
     ) -> list[tuple[float, Atoms]]:
-        _prune_stale_final_xyz(final_xyz_dir, path_key)
-        if tag_final_minima:
-            _tag_final_minima_in_scoped_dbs(
-                [],
-                output_dir=output_dir,
-                run_id=resolved_run_id,
-                prev_comp=prev_comp,
-                clean=clean,
-                prior_db_paths=prior_db_paths,
-            )
-        _write_results_summary(
+        return _export_and_tag_final_minima(
+            minima,
+            prepared,
             output_dir=output_dir,
-            final_minima=[],
-            composition_str=metadata_formula,
-            run_id=resolved_run_id,
+            path_key=path_key,
+            run_id=run_id,
+            metadata_formula=metadata_formula,
             params=params,
+            prev_comp=prev_comp,
+            clean=clean,
+            prior_db_paths=prior_db_paths,
+            tag_final_minima=tag_final_minima,
+            allow_metadata_mismatch=allow_metadata_mismatch,
+            fitness_strategy=fitness_strategy,
+            verbosity=verbosity,
         )
-        return []
 
-    write_timing = bool(normalized_gok.get("write_timing_json", False))
-
-    run_rng = create_child_rng(rng)
     log_info_v(
-        logger,
-        "Running global optimization for run %s",
-        run_id,
-        verbosity=verbosity,
+        logger, "Running global optimization for run %s", run_id, verbosity=verbosity
     )
-
     scgo_kwargs: dict[str, Any] = {
-        "composition": composition,
+        "composition": prepared.composition,
         "global_optimizer": global_optimizer,
         "global_optimizer_kwargs": normalized_gok,
         "output_dir": run_output_dir,
-        "rng": run_rng,
-        "calculator_for_global_optimization": calculator_for_global_optimization,
+        "rng": create_child_rng(rng),
+        "calculator_for_global_optimization": prepared.calculator,
         "verbosity": verbosity,
         "run_id": run_id,
         "clean": clean,
-        "timing_output_dir": run_output_dir if write_timing else None,
+        "timing_output_dir": (
+            run_output_dir if normalized_gok.get("write_timing_json", False) else None
+        ),
     }
     if scgo is _ORIGINAL_SCGO:
         scgo_kwargs["_prepared"] = prepared
     all_raw_minima = scgo(**scgo_kwargs)
 
-    # Combine all results (previous + current) before deduplication
+    all_minima_for_filtering = previous_minima + all_raw_minima
     if previous_minima:
-        all_minima_for_filtering = previous_minima + all_raw_minima
         log_info_v(
             logger,
             "Combined %s previous + %s current minima",
@@ -1369,17 +1708,10 @@ def run_trials(
             len(all_raw_minima),
             verbosity=verbosity,
         )
-    else:
-        all_minima_for_filtering = all_raw_minima
 
     if not all_minima_for_filtering:
-        log_info_v(
-            logger,
-            "No minima found",
-            verbosity=verbosity,
-            min_verbosity=1,
-        )
-        return _finalize_empty_outcome()
+        log_info_v(logger, "No minima found", verbosity=verbosity, min_verbosity=1)
+        return _export_results([])
 
     log_info_v(
         logger,
@@ -1388,110 +1720,33 @@ def run_trials(
         verbosity=verbosity,
     )
     log_info_v(
-        logger,
-        "Filtering for unique structures across all runs",
-        verbosity=verbosity,
+        logger, "Filtering for unique structures across all runs", verbosity=verbosity
     )
-    dedupe_mic = resolve_structure_mic(system_type, surface_cfg)
-    uniqueness = uniqueness_settings_from_mapping(normalized_gok)
-    raw_energy_tol = normalized_gok.get("energy_tolerance")
-    raw_algo_fmax = normalized_gok.get("fmax")
-    algo_fmax = float(raw_algo_fmax if raw_algo_fmax is not None else fmax_threshold)
-    comparator_n_top = normalized_gok.get("comparator_n_top")
-    if comparator_n_top is not None:
-        if search_mobile_count is not None and int(comparator_n_top) != int(
-            search_mobile_count
-        ):
-            logger.info(
-                "comparator_n_top=%d overrides search_mobile_count=%d as the "
-                "dedupe n_top window",
-                int(comparator_n_top),
-                int(search_mobile_count),
-            )
-        dedupe_n_top = int(comparator_n_top)
-    elif search_mobile_count is not None:
-        dedupe_n_top = int(search_mobile_count)
-    elif slab_partition is not None:
-        n_ads_mobile = (
-            len(ads_def.adsorbate_symbols)
-            if (policy.has_adsorbate and ads_def is not None)
-            else len(composition)
-        )
-        dedupe_n_top = slab_partition.n_mobile_slab + n_ads_mobile
-    else:
-        dedupe_n_top = len(composition)
-    freeze_core_dedupe = bool(normalized_gok.get("freeze_core_geometry", False))
-    n_mobile_for_etol = (
-        max(1, dedupe_n_top - int(ads_def.n_core))
-        if (freeze_core_dedupe and ads_def is not None)
-        else max(1, dedupe_n_top)
-    )
-    energy_tol = resolve_energy_tolerance(
-        raw_energy_tol,
-        fmax=algo_fmax,
-        n_mobile=n_mobile_for_etol,
-    )
-
-    # Block-aware geometry mirrors the GA/BH in-search comparators; an explicit
-    # comparator_n_top forces the legacy trailing-window comparison instead.
-    # Adsorbate types without any split info stay on the legacy rule too.
-    comparer = None
-    if comparator_n_top is None and (not policy.has_adsorbate or ads_def is not None):
-        sample_min_atoms = all_minima_for_filtering[0][1]
-        resolved_geo = resolve_uniqueness_geometry(
-            system_type=system_type,
-            n_atoms=len(sample_min_atoms),
-            surface_config=prepared_surface_cfg,
-            adsorbate_definition=ads_def,
-            settings=uniqueness,
-            symbols=sample_min_atoms.get_chemical_symbols(),
-        )
-        comparer = resolved_geo.build_comparator(n_top=dedupe_n_top, mic=dedupe_mic)
-
-    unique_candidates = filter_unique_minima(
+    unique_candidates = _deduplicate_candidates(
         all_minima_for_filtering,
-        float(energy_tol),
-        n_top=dedupe_n_top,
-        mic=dedupe_mic,
-        comparator_tol=uniqueness.comparator_tol,
-        comparator_pair_cor_max=uniqueness.comparator_pair_cor_max,
-        comparer=comparer,
-    )
-    log_info_v(
-        logger,
-        "Found %s unique candidates",
-        len(unique_candidates),
+        prepared,
+        fmax_threshold=fmax_threshold,
+        search_mobile_count=search_mobile_count,
         verbosity=verbosity,
     )
 
-    # Final structural gate on the dedup'd candidates so *every* final minimum
-    # passes connectivity / connected-components checks regardless of which
-    # algorithm produced it (simple/BH/GA already gate internally; this is a
-    # defense-in-depth backstop before the physical hessian/vibration gate).
-    gate_cluster_adsorbate_config_raw = normalized_gok.get("cluster_adsorbate_config")
-    gate_cluster_adsorbate_config = (
-        gate_cluster_adsorbate_config_raw
-        if isinstance(gate_cluster_adsorbate_config_raw, ClusterAdsorbateConfig)
-        else None
-    )
-    gate_surface_config = prepared_surface_cfg
-    gate_n_slab = (
-        len(gate_surface_config.slab)
-        if (policy.uses_surface and gate_surface_config is not None)
-        else None
-    )
-    gate_n_slab_deposit = (
-        int(slab_partition.n_fixed) if slab_partition is not None else None
-    )
+    raw_ads_cfg = normalized_gok.get("cluster_adsorbate_config")
+    prep_surface = prepared.prepared_surface_config
     unique_candidates = _gate_structurally_valid_candidates(
         unique_candidates,
-        system_type,
-        gate_surface_config,
-        gate_n_slab,
+        prepared.policy.system_type,
+        prep_surface,
+        len(prep_surface.slab)
+        if (prepared.policy.uses_surface and prep_surface is not None)
+        else None,
         normalized_gok,
-        gate_cluster_adsorbate_config,
-        adsorbate_definition=ads_def,
-        n_slab_deposit=gate_n_slab_deposit,
+        raw_ads_cfg if isinstance(raw_ads_cfg, ClusterAdsorbateConfig) else None,
+        adsorbate_definition=prepared.adsorbate_definition,
+        n_slab_deposit=(
+            int(prepared.slab_partition.n_fixed)
+            if prepared.slab_partition is not None
+            else None
+        ),
         verbosity=verbosity,
     )
     if not unique_candidates:
@@ -1499,141 +1754,29 @@ def run_trials(
             "All dedup'd candidates rejected by the final structural gate; "
             "no minima to validate."
         )
-        return _finalize_empty_outcome()
+        return _export_results([])
 
     if validate_with_hessian:
-        logger.info(
-            "Validating %s unique candidates to confirm they are true minima...",
-            len(unique_candidates),
+        final_minima = _validate_candidates_with_hessian(
+            unique_candidates,
+            calculator=prepared.calculator,
+            output_dir=output_dir,
+            fmax_threshold=fmax_threshold,
+            check_hessian=check_hessian,
+            imag_freq_threshold=imag_freq_threshold,
+            validation_n_jobs=validation_n_jobs,
+            verbosity=verbosity,
         )
-
-        # Ensure validation runs in a separate directory without permanently
-        # mutating the caller's calculator.directory attribute.
-        val_dir = os.path.join(output_dir, "validation")
-        if isinstance(calculator_for_global_optimization, FileIOCalculator):
-            os.makedirs(val_dir, exist_ok=True)
-
-        validated_minima: list[tuple[float, Atoms]] = []
-        payloads = [
-            (energy, atoms, fmax_threshold, check_hessian, imag_freq_threshold)
-            for energy, atoms in unique_candidates
-        ]
-        n_validate_workers = (
-            resolve_n_jobs_for_tasks(validation_n_jobs, len(payloads))
-            if check_hessian
-            else 1
-        )
-
-        with _temporary_calculator_directory(
-            calculator_for_global_optimization, val_dir
-        ):
-            parallel_ok = False
-            parallel_failed_indices: list[int] = []
-            if (
-                n_validate_workers > 1
-                and len(payloads) >= _MIN_PARALLEL_VALIDATION_CANDIDATES
-            ):
-                parallel_ok, validated_minima = _validate_candidates_parallel(
-                    calculator_for_global_optimization,
-                    payloads,
-                    n_validate_workers,
-                    failed_indices_out=parallel_failed_indices,
-                )
-
-            seq_indices: list[int] = []
-            if not parallel_ok:
-                seq_indices = list(range(len(unique_candidates)))
-            elif parallel_failed_indices:
-                logger.warning(
-                    "Re-running %d/%d candidates that failed in parallel "
-                    "validation sequentially...",
-                    len(parallel_failed_indices),
-                    len(unique_candidates),
-                )
-                seq_indices = parallel_failed_indices
-
-            if seq_indices:
-                n_rejected = 0
-                n_exceptions = 0
-                last_exc: Exception | None = None
-                for i in seq_indices:
-                    energy, atoms = unique_candidates[i]
-                    log_debug_v(
-                        logger,
-                        "Validating candidate %s/%s (E=%.4f eV)...",
-                        i + 1,
-                        len(unique_candidates),
-                        energy,
-                        verbosity=verbosity,
-                    )
-                    try:
-                        is_valid = is_true_minimum(
-                            atoms=atoms,
-                            calculator=calculator_for_global_optimization,
-                            fmax_threshold=fmax_threshold,
-                            check_hessian=check_hessian,
-                            imag_freq_threshold=imag_freq_threshold,
-                        )
-                        if is_valid:
-                            validated_minima.append((energy, atoms))
-                        else:
-                            n_rejected += 1
-                            log_debug_v(
-                                logger,
-                                "Candidate %s rejected",
-                                i + 1,
-                                verbosity=verbosity,
-                            )
-                    except SCGORuntimeError:
-                        raise
-                    except _VALIDATION_CANDIDATE_ERRORS as e:
-                        if is_cuda_oom_error(e):
-                            raise
-                        n_rejected += 1
-                        n_exceptions += 1
-                        last_exc = e
-                        logger.warning(
-                            "Validation failed for candidate %s (E=%.4f eV): %s",
-                            i + 1,
-                            energy,
-                            e,
-                            exc_info=(verbosity >= 2),
-                        )
-                if not parallel_ok:
-                    log_info_v(
-                        logger,
-                        "Validation rollup: %d confirmed, %d rejected of %d candidates",
-                        len(validated_minima),
-                        n_rejected,
-                        len(unique_candidates),
-                        verbosity=verbosity,
-                    )
-                    if (
-                        n_exceptions == len(unique_candidates)
-                        and len(unique_candidates) > 0
-                    ):
-                        raise SCGORuntimeError(
-                            f"All {n_exceptions} minimum-validation attempts raised "
-                            f"exceptions (last: {last_exc})"
-                        ) from last_exc
-
-        if not validated_minima:
+        if not final_minima:
             log_info_v(
                 logger,
                 "Validation finished. No candidates were confirmed as true minima",
                 verbosity=verbosity,
             )
-            return _finalize_empty_outcome()
-
-        # Re-establish ascending-energy order in case partial parallel failures
-        # were retried sequentially and appended out of order.
-        validated_minima.sort(key=lambda item: item[0])
-        final_minima = validated_minima
+            return _export_results([])
     else:
         final_minima = unique_candidates
 
-    # Preserve strategy ordering (highest fitness first for high_energy / diversity)
-    # after deduplication and parallel validation, which sort by ascending energy.
     fitness_strategy = normalized_gok.get("fitness_strategy", "low_energy")
     sort_minima_by_fitness(
         all_minima=final_minima,
@@ -1641,162 +1784,7 @@ def run_trials(
         logger=logger,
         verbosity=verbosity,
     )
-
-    best_energy, _ = final_minima[0]
-    log_info_v(
-        logger,
-        "Process complete. Found %s final unique minima",
-        len(final_minima),
-        verbosity=verbosity,
-    )
-    fs_label = getattr(fitness_strategy, "value", str(fitness_strategy))
-    if fs_label == "low_energy":
-        log_info_v(
-            logger,
-            "Best potential energy: %.4f eV",
-            best_energy,
-            verbosity=verbosity,
-        )
-    else:
-        log_info_v(
-            logger,
-            "Top-ranked structure potential energy (%s): %.4f eV",
-            fs_label,
-            best_energy,
-            verbosity=verbosity,
-        )
-
-    logger.info(
-        'Writing %s final structures to "%s"',
-        len(final_minima),
-        os.path.basename(final_xyz_dir),
-    )
-
-    surface_align_kwargs = _resolve_surface_alignment_kwargs(policy)
-    reference_atoms: Atoms | None = None
-    reference_n_slab = 0
-    reference_primary_cell_shift: np.ndarray | None = None
-    if surface_align_kwargs and final_minima:
-        _best_energy, best_atoms = final_minima[0]
-        is_slab_ref, reference_n_slab = _is_slab_surface_minimum(best_atoms)
-        if is_slab_ref:
-            reference_atoms = best_atoms.copy()
-            reference_atoms.calc = None
-            reference_primary_cell_shift = adsorbate_primary_cell_shift(
-                reference_atoms, n_slab=reference_n_slab
-            )
-
-    final_xyz_dir_resolved = Path(final_xyz_dir).resolve()
-    final_minima_info: list[dict] = []
-    written_xyz: set[Path] = set()
-    for i, (_energy, atoms) in enumerate(final_minima):
-        # Backfill run_id before filename computation and match DB rows by
-        # pre-alignment geometry (same frame as relaxed candidates).
-        if get_tag(atoms, "run_id") is None:
-            set_tags(atoms, run_id=run_id)
-        final_id = ensure_final_id(atoms, _energy)
-
-        provenance = get_tags(atoms)
-        atoms_run_id = _sanitize_atoms_run_id(_provenance_run_id(provenance))
-
-        filename = f"{path_key}_minimum_{i + 1:02d}_{atoms_run_id}.xyz"
-        filepath_resolved = (final_xyz_dir_resolved / filename).resolve()
-        if not filepath_resolved.is_relative_to(final_xyz_dir_resolved):
-            raise SCGOValidationError(
-                f"Refusing to write minimum outside final_unique_minima: {filename!r}"
-            )
-        filepath = os.path.join(final_xyz_dir, filename)
-
-        atoms_clean = atoms.copy()
-        atoms_clean.calc = None
-        try:
-            validate_stored_slab_adsorbate_metadata(atoms_clean)
-            validate_stored_mobile_partition_metadata(atoms_clean)
-        except (SCGOValidationError, ValueError) as e:
-            if allow_metadata_mismatch:
-                logger.warning("Structure metadata check before write: %s", e)
-            else:
-                raise SCGOValidationError(
-                    f"Refusing to write minimum with invalid metadata: {e}"
-                ) from e
-        is_slab_candidate, n_slab_meta = _is_slab_surface_minimum(atoms_clean)
-        aligned_to_surface_reference = False
-        if (
-            reference_atoms is not None
-            and surface_align_kwargs is not None
-            and is_slab_candidate
-        ):
-            if i > 0:
-                n_core_mobile = _resolve_n_core_mobile_for_alignment(
-                    atoms_clean, normalized_gok
-                )
-                _align_slab_minimum_to_reference(
-                    reference_atoms,
-                    atoms_clean,
-                    n_slab=reference_n_slab,
-                    enable_cell_remap=surface_align_kwargs["enable_cell_remap"],
-                    max_lattice_shift=surface_align_kwargs["max_lattice_shift"],
-                    n_core_mobile=n_core_mobile,
-                )
-            aligned_to_surface_reference = True
-            if reference_primary_cell_shift is not None and np.any(
-                reference_primary_cell_shift != 0
-            ):
-                apply_primary_cell_shift(
-                    atoms_clean,
-                    reference_primary_cell_shift,
-                    n_slab=reference_n_slab,
-                )
-        if not aligned_to_surface_reference:
-            if is_slab_candidate:
-                canonicalize_storage_frame(
-                    atoms_clean,
-                    pbc_aware=True,
-                    center=False,
-                    n_slab=int(n_slab_meta),
-                )
-            else:
-                canonicalize_storage_frame(atoms_clean)
-
-        atomic_write_xyz(
-            filepath, prepare_atoms_for_xyz_export(atoms_clean, copy=False)
-        )
-        written_xyz.add(Path(filepath))
-
-        final_minima_info.append(
-            {
-                "atoms": atoms,
-                "energy": _energy,
-                "rank": i + 1,
-                "final_written": filepath,
-                "final_id": final_id,
-            }
-        )
-
-    # Drop superseded XYZ files so the folder mirrors the deduplicated final set.
-    _prune_stale_final_xyz(final_xyz_dir, path_key, keep=written_xyz)
-
-    # Write results summary file after XYZ validation and export succeed.
-    _write_results_summary(
-        output_dir=output_dir,
-        final_minima=final_minima,
-        composition_str=metadata_formula,
-        run_id=run_id,
-        params=params,
-    )
-
-    # Mark final minima in DB (if enabled) to avoid re-scanning later
-    if tag_final_minima:
-        _tag_final_minima_in_scoped_dbs(
-            final_minima_info,
-            output_dir=output_dir,
-            run_id=run_id,
-            prev_comp=prev_comp,
-            clean=clean,
-            prior_db_paths=prior_db_paths,
-        )
-
-    return final_minima
+    return _export_results(final_minima, fitness_strategy=fitness_strategy)
 
 
 def _write_results_summary(

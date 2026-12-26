@@ -575,8 +575,7 @@ class TorchSimBatchRelaxer:
                 with contextlib.suppress(AttributeError, RuntimeError):
                     self._hessian_calc.reset()
             self._hessian_calc = None
-        if self._d3_hessian_model is not None:
-            self._d3_hessian_model = None
+        self._d3_hessian_model = None
 
     def _evict_and_release_vram(self) -> str:
         evict_batcher_cached_states(self._optimize_batcher, self._static_batcher)
@@ -773,25 +772,22 @@ class TorchSimBatchRelaxer:
             )
             final_fmax: float | None = None
             if forces is not None:
-                if len(forces) > 0:
-                    fixed_idx = (
-                        fixed_indices_per_sys[idx]
-                        if fixed_indices_per_sys is not None
-                        else sorted(extract_fixatoms_indices(atoms_seq[idx]))
-                    )
-                    if fixed_idx:
-                        mobile_mask = np.ones(len(forces), dtype=bool)
-                        mobile_mask[list(fixed_idx)] = False
-                        mobile_forces = forces[mobile_mask]
-                    else:
-                        mobile_forces = forces
-                    final_fmax = (
-                        float(np.linalg.norm(mobile_forces, axis=1).max())
-                        if len(mobile_forces) > 0
-                        else 0.0
-                    )
+                fixed_idx = (
+                    fixed_indices_per_sys[idx]
+                    if fixed_indices_per_sys is not None
+                    else sorted(extract_fixatoms_indices(atoms_seq[idx]))
+                )
+                if len(forces) > 0 and fixed_idx:
+                    mobile_mask = np.ones(len(forces), dtype=bool)
+                    mobile_mask[list(fixed_idx)] = False
+                    mobile_forces = forces[mobile_mask]
                 else:
-                    final_fmax = 0.0
+                    mobile_forces = forces
+                final_fmax = (
+                    float(np.linalg.norm(mobile_forces, axis=1).max())
+                    if len(mobile_forces) > 0
+                    else 0.0
+                )
             _finalize_torchsim_atoms(
                 out,
                 atoms_seq[idx],
@@ -1062,44 +1058,13 @@ class TorchSimBatchRelaxer:
         self._announced_autobatcher_kinds.clear()
         self._release_device_vram()
 
-    def _relax_batch_once(
+    def _run_optimize_with_step_counting(
         self,
-        atoms_list: Sequence[Atoms],
-        *,
-        steps: int | None,
-    ) -> list[tuple[float, Atoms]]:
-        runner_kwargs = self._runner_kwargs.copy()
-        custom_conv = bool(self._custom_convergence_fn)
-        force_tol_now = self.force_tol
-        if not custom_conv:
-            if force_tol_now is not None:
-                if (
-                    force_tol_now != self._cached_force_tol
-                    or "convergence_fn" not in self._runner_kwargs
-                ):
-                    self._runner_kwargs["convergence_fn"] = (
-                        self._ts.generate_force_convergence_fn(
-                            force_tol=force_tol_now,
-                            include_cell_forces=False,
-                        )
-                    )
-                    self._cached_force_tol = force_tol_now
-                runner_kwargs["convergence_fn"] = self._runner_kwargs["convergence_fn"]
-            else:
-                runner_kwargs.pop("convergence_fn", None)
-        max_steps_now = resolve_relax_max_steps(steps, self.max_steps)
-        runner_kwargs["max_steps"] = max_steps_now
-        if max_steps_now == 0:
-            return self._single_point_batch(atoms_list)
-        sbs = int(
-            runner_kwargs.get("steps_between_swaps", _DEFAULT_STEPS_BETWEEN_SWAPS)
-        )
-        if sbs <= 0 or max_steps_now % sbs != 0:
-            runner_kwargs["steps_between_swaps"] = (
-                1 if max_steps_now < sbs else math.gcd(max_steps_now, max(1, sbs))
-            )
-
-        atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
+        atoms_seq: list[Atoms],
+        system_in: Any,
+        runner_kwargs: dict[str, Any],
+    ) -> Any:
+        """Run ``ts.optimize`` with per-system step counting and max-metric retry."""
         optimizer_arg: Any = self.optimizer
         prebuilt_state: Any | None = (
             system_in if hasattr(system_in, "n_groups") else None
@@ -1111,7 +1076,6 @@ class TorchSimBatchRelaxer:
             and callable(getattr(self._ts, "initialize_state", None))
             and self.optimizer in self._optim_registry
         )
-
         if can_count_steps:
             if not hasattr(system_in, "system_extras"):
                 system_in = self._ts.initialize_state(
@@ -1129,7 +1093,7 @@ class TorchSimBatchRelaxer:
 
             optimizer_arg = (init_fn, _counted_step)
 
-        def _optimize_once(state_arg: Any = system_in):
+        def _optimize_once(state_arg: Any = system_in) -> Any:
             if can_count_steps and hasattr(state_arg, "system_extras"):
                 state_arg.system_extras["scgo_relax_steps"] = torch.zeros(
                     len(atoms_seq), dtype=torch.long, device=self.device
@@ -1148,9 +1112,9 @@ class TorchSimBatchRelaxer:
                 **runner_kwargs,
             )
 
+        custom_batcher = runner_kwargs.get("autobatcher")
         try:
-            custom_batcher = runner_kwargs.get("autobatcher")
-            state = self._run_with_max_metric_retry(
+            return self._run_with_max_metric_retry(
                 "relax",
                 _optimize_once,
                 max_metric_warning=(
@@ -1158,20 +1122,70 @@ class TorchSimBatchRelaxer:
                     "resetting batchers and re-probing GPU memory"
                 ),
                 batcher_override=(
-                    custom_batcher
-                    if custom_batcher is not None
-                    and not isinstance(custom_batcher, bool)
-                    else None
+                    None if isinstance(custom_batcher, bool) else custom_batcher
                 ),
             )
         finally:
             evict_batcher_cached_states(
-                self._optimize_batcher,
-                self._static_batcher,
-                runner_kwargs.get("autobatcher"),
+                self._optimize_batcher, self._static_batcher, custom_batcher
             )
 
-        steps_per_sys = _per_system_steps_from_optimize_state(state, len(atoms_list))
+    def _evaluate_batch_convergence(
+        self,
+        state: Any,
+        relaxed_atoms: Sequence[Atoms],
+        energies: Sequence[float],
+        fmax_list: Sequence[float | None],
+        runner_kwargs: dict[str, Any],
+    ) -> list[bool | None]:
+        """Compute per-system convergence flags, rejecting non-finite states."""
+        converged: list[bool | None] = [None] * len(relaxed_atoms)
+        if not self._custom_convergence_fn and self.force_tol is not None:
+            tol_f = float(self.force_tol)
+            converged = [
+                None if fmax_i is None else (math.isfinite(fmax_i) and fmax_i < tol_f)
+                for fmax_i in fmax_list
+            ]
+        elif self._custom_convergence_fn and callable(
+            conv_fn := runner_kwargs.get("convergence_fn")
+        ):
+            try:
+                raw_conv = conv_fn(state, None)
+                vals = (
+                    raw_conv.detach().cpu().reshape(-1).tolist()
+                    if hasattr(raw_conv, "detach")
+                    else list(raw_conv)
+                )
+                if len(vals) == len(relaxed_atoms):
+                    converged = [bool(v) for v in vals]
+            except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
+                logger.warning("Custom convergence_fn evaluation failed: %s", exc)
+
+        return [
+            False
+            if (
+                flag is True
+                and not (
+                    math.isfinite(energy_i)
+                    and bool(np.all(np.isfinite(relaxed_i.get_positions())))
+                )
+            )
+            else flag
+            for flag, energy_i, relaxed_i in zip(
+                converged, energies, relaxed_atoms, strict=True
+            )
+        ]
+
+    def _unpack_relaxed_state(
+        self,
+        state: Any,
+        atoms_seq: Sequence[Atoms],
+        *,
+        runner_kwargs: dict[str, Any],
+        max_steps_now: int,
+    ) -> list[tuple[float, Atoms]]:
+        """Unpack energies, forces, convergence, and finalized Atoms from a state."""
+        steps_per_sys = _per_system_steps_from_optimize_state(state, len(atoms_seq))
         self.last_batch_relax_steps = (
             list(steps_per_sys) if steps_per_sys is not None else []
         )
@@ -1182,24 +1196,22 @@ class TorchSimBatchRelaxer:
                 "TorchSim optimize did not return energy information"
             )
         energies = [
-            float(val) for val in energies_tensor.detach().cpu().reshape(-1).tolist()
+            float(v) for v in energies_tensor.detach().cpu().reshape(-1).tolist()
         ]
-        forces_tensor = getattr(state, "forces", None)
-        forces_list = None
         relaxed_atoms = state.to_atoms()
         if len(relaxed_atoms) != len(energies):
             raise SCGORuntimeError(
                 "TorchSim returned mismatched counts for atoms and energies"
             )
 
+        forces_tensor = getattr(state, "forces", None)
+        forces_list: list[np.ndarray] | None = None
         if forces_tensor is not None:
             forces_np = forces_tensor.detach().cpu().numpy()
-            forces_list = []
-            offset = 0
+            forces_list, offset = [], 0
             for atoms in relaxed_atoms:
-                n_atoms = len(atoms)
-                forces_list.append(forces_np[offset : offset + n_atoms])
-                offset += n_atoms
+                forces_list.append(forces_np[offset : offset + len(atoms)])
+                offset += len(atoms)
             if offset != forces_np.shape[0]:
                 raise SCGORuntimeError(
                     f"Forces shape mismatch: expected {offset} total atoms, "
@@ -1214,97 +1226,110 @@ class TorchSimBatchRelaxer:
             if forces_list is not None
             else [None] * len(relaxed_atoms)
         )
-        converged_list: list[bool | None] = [None] * len(relaxed_atoms)
-        if not custom_conv and force_tol_now is not None:
-            tol_f = float(force_tol_now)
-            converged_list = [
-                (math.isfinite(fmax_i) and fmax_i < tol_f)
-                if fmax_i is not None
-                else None
-                for fmax_i in fmax_list
-            ]
-        elif custom_conv:
-            conv_fn = runner_kwargs.get("convergence_fn")
-            if callable(conv_fn):
-                try:
-                    raw_conv = conv_fn(state, None)
-                    vals = (
-                        raw_conv.detach().cpu().reshape(-1).tolist()
-                        if hasattr(raw_conv, "detach")
-                        else list(raw_conv)
-                    )
-                    if len(vals) == len(relaxed_atoms):
-                        converged_list = [bool(v) for v in vals]
-                except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
-                    logger.warning("Custom convergence_fn evaluation failed: %s", exc)
-
-        for idx, (energy_i, relaxed_i) in enumerate(
-            zip(energies, relaxed_atoms, strict=True)
-        ):
-            if converged_list[idx] is True and not (
-                math.isfinite(energy_i)
-                and bool(np.all(np.isfinite(relaxed_i.get_positions())))
-            ):
-                converged_list[idx] = False
-
+        converged_list = self._evaluate_batch_convergence(
+            state, relaxed_atoms, energies, fmax_list, runner_kwargs
+        )
         self.last_batch_converged = (
             [bool(c) for c in converged_list]
-            if converged_list and all(c is not None for c in converged_list)
+            if converged_list and None not in converged_list
             else []
         )
 
-        n_unconverged = sum(1 for c in converged_list if c is False)
-        if n_unconverged > 0 and logger.isEnabledFor(logging.DEBUG):
-            unconv_fmax = [
-                f
-                for f, c in zip(fmax_list, converged_list, strict=True)
-                if c is False and f is not None
-            ]
-            worst_fmax = (
-                float("nan")
-                if not unconv_fmax or any(not math.isfinite(f) for f in unconv_fmax)
-                else max(unconv_fmax)
+        if logger.isEnabledFor(logging.DEBUG):
+            n_unconv = converged_list.count(False)
+            if n_unconv > 0:
+                unconv_fmax = [
+                    f
+                    for f, c in zip(fmax_list, converged_list, strict=True)
+                    if c is False and f is not None
+                ]
+                worst_fmax = (
+                    max(unconv_fmax)
+                    if unconv_fmax and all(math.isfinite(f) for f in unconv_fmax)
+                    else float("nan")
+                )
+                logger.debug(
+                    "TorchSim relax_batch: %d/%d structures did not %s "
+                    "within max_steps=%d (worst fmax=%.4g)",
+                    n_unconv,
+                    len(relaxed_atoms),
+                    f"reach force_tol={float(self.force_tol):g}"
+                    if self.force_tol is not None
+                    else "converge",
+                    max_steps_now,
+                    worst_fmax,
+                )
+            elif steps_per_sys is not None:
+                logger.debug(
+                    "TorchSim relax_batch: %d structures, steps_taken=%s (max_steps=%d)",
+                    len(atoms_seq),
+                    steps_per_sys,
+                    max_steps_now,
+                )
+
+        return [
+            (
+                energy,
+                _finalize_torchsim_atoms(
+                    relaxed,
+                    atoms_seq[idx],
+                    energy,
+                    forces=forces_list[idx] if forces_list is not None else None,
+                    relaxation_steps=(
+                        steps_per_sys[idx] if steps_per_sys is not None else None
+                    ),
+                    final_fmax=fmax_list[idx],
+                    relax_converged=converged_list[idx],
+                    reattach_metadata=True,
+                ),
             )
-            tol_desc = (
-                f"reach force_tol={float(force_tol_now):g}"
-                if force_tol_now is not None
-                else "converge"
+            for idx, (energy, relaxed) in enumerate(
+                zip(energies, relaxed_atoms, strict=True)
             )
-            logger.debug(
-                "TorchSim relax_batch: %d/%d structures did not %s "
-                "within max_steps=%d (worst fmax=%.4g)",
-                n_unconverged,
-                len(relaxed_atoms),
-                tol_desc,
-                max_steps_now,
-                worst_fmax,
-            )
-        elif steps_per_sys is not None and logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "TorchSim relax_batch: %d structures, steps_taken=%s (max_steps=%d)",
-                len(atoms_list),
-                steps_per_sys,
-                max_steps_now,
+        ]
+
+    def _relax_batch_once(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        steps: int | None,
+    ) -> list[tuple[float, Atoms]]:
+        runner_kwargs = self._runner_kwargs.copy()
+        if not self._custom_convergence_fn:
+            if self.force_tol is not None:
+                if (
+                    self.force_tol != self._cached_force_tol
+                    or "convergence_fn" not in self._runner_kwargs
+                ):
+                    self._runner_kwargs["convergence_fn"] = (
+                        self._ts.generate_force_convergence_fn(
+                            force_tol=self.force_tol,
+                            include_cell_forces=False,
+                        )
+                    )
+                    self._cached_force_tol = self.force_tol
+                runner_kwargs["convergence_fn"] = self._runner_kwargs["convergence_fn"]
+            else:
+                runner_kwargs.pop("convergence_fn", None)
+        max_steps_now = resolve_relax_max_steps(steps, self.max_steps)
+        runner_kwargs["max_steps"] = max_steps_now
+        if max_steps_now == 0:
+            return self._single_point_batch(atoms_list)
+        sbs = int(
+            runner_kwargs.get("steps_between_swaps", _DEFAULT_STEPS_BETWEEN_SWAPS)
+        )
+        if sbs <= 0 or max_steps_now % sbs != 0:
+            runner_kwargs["steps_between_swaps"] = (
+                1 if max_steps_now < sbs else math.gcd(max_steps_now, max(1, sbs))
             )
 
-        results: list[tuple[float, Atoms]] = []
-        for idx, (energy, relaxed) in enumerate(
-            zip(energies, relaxed_atoms, strict=True)
-        ):
-            _finalize_torchsim_atoms(
-                relaxed,
-                atoms_seq[idx],
-                energy,
-                forces=forces_list[idx] if forces_list is not None else None,
-                relaxation_steps=(
-                    steps_per_sys[idx] if steps_per_sys is not None else None
-                ),
-                final_fmax=fmax_list[idx],
-                relax_converged=converged_list[idx],
-                reattach_metadata=True,
-            )
-            results.append((energy, relaxed))
-        return results
+        atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
+        state = self._run_optimize_with_step_counting(
+            atoms_seq, system_in, runner_kwargs
+        )
+        return self._unpack_relaxed_state(
+            state, atoms_seq, runner_kwargs=runner_kwargs, max_steps_now=max_steps_now
+        )
 
     def relax_neb_bands(
         self,
@@ -1352,49 +1377,40 @@ class TorchSimBatchRelaxer:
         if task_str != "omol" and not has_explicit:
             return None
         default_spin = 1 if task_str == "omol" else 0
-        charges = torch.tensor(
-            [
-                0 if at.info.get("charge") is None else int(at.info["charge"])
-                for at in atoms_seq
-            ],
-            dtype=torch.long,
-            device=self.device,
-        )
-        spins = torch.tensor(
-            [
-                default_spin if at.info.get("spin") is None else int(at.info["spin"])
-                for at in atoms_seq
-            ],
-            dtype=torch.long,
-            device=self.device,
+        charges, spins = (
+            torch.tensor(
+                [
+                    default if at.info.get(key) is None else int(at.info[key])
+                    for at in atoms_seq
+                ],
+                dtype=torch.long,
+                device=self.device,
+            )
+            for key, default in (("charge", 0), ("spin", default_spin))
         )
         return charges, spins
 
     def _sync_device_dtype_from_model(self) -> None:
-        model_device = getattr(self.model, "device", None)
-        if model_device is not None:
-            if self._explicit_device and not devices_equivalent(
-                self.device, model_device
-            ):
+        for attr, explicit, eq_fn in (
+            ("device", self._explicit_device, devices_equivalent),
+            ("dtype", self._explicit_dtype, lambda a, b: a == b),
+        ):
+            model_val = getattr(self.model, attr, None)
+            if model_val is None:
+                continue
+            cur_val = getattr(self, attr)
+            if explicit and not eq_fn(cur_val, model_val):
                 logger.warning(
-                    "TorchSimBatchRelaxer device=%s differs from model.device=%s; "
-                    "using model device %s",
-                    self.device,
-                    model_device,
-                    model_device,
+                    "TorchSimBatchRelaxer %s=%s differs from model.%s=%s; "
+                    "using model %s %s",
+                    attr,
+                    cur_val,
+                    attr,
+                    model_val,
+                    attr,
+                    model_val,
                 )
-            self.device = model_device
-        model_dtype = getattr(self.model, "dtype", None)
-        if model_dtype is not None:
-            if self._explicit_dtype and self.dtype != model_dtype:
-                logger.warning(
-                    "TorchSimBatchRelaxer dtype=%s differs from model.dtype=%s; "
-                    "using model dtype %s",
-                    self.dtype,
-                    model_dtype,
-                    model_dtype,
-                )
-            self.dtype = model_dtype
+            setattr(self, attr, model_val)
         if self._is_model_kind("upet"):
             logger.info(
                 "UPET/TorchSim model ready: device=%s dtype=%s model_kind=%s",

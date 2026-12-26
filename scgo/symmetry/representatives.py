@@ -612,38 +612,34 @@ def _dinfh_shell_matches(
     if pairs_a is None or pairs_b is None or len(pairs_a) != len(pairs_b):
         return None
 
-    paired_a = {idx for pair in pairs_a for idx in pair}
-    paired_b = {idx for pair in pairs_b for idx in pair}
-    centers_a = sorted(
-        (i for i in range(len(pos_a)) if i not in paired_a),
-        key=lambda i: int(zs_a[i]),
-    )
-    centers_b = sorted(
-        (i for i in range(len(pos_b)) if i not in paired_b),
-        key=lambda i: int(zs_b[i]),
-    )
+    def _sorted_centers(
+        pairs: list[tuple[int, int]], n: int, zs: Sequence[int]
+    ) -> list[int]:
+        paired = {idx for pair in pairs for idx in pair}
+        return sorted(
+            (i for i in range(n) if i not in paired), key=lambda i: int(zs[i])
+        )
+
+    centers_a = _sorted_centers(pairs_a, len(pos_a), zs_a)
+    centers_b = _sorted_centers(pairs_b, len(pos_b), zs_b)
     if [int(zs_a[i]) for i in centers_a] != [int(zs_b[i]) for i in centers_b]:
         return None
     center_matches = list(zip(centers_a, centers_b, strict=True))
 
-    proj_a = (pos_a - com_a) @ axis_a
-    proj_b = (pos_b - com_b) @ axis_b
+    def _shells(
+        pairs: list[tuple[int, int]], proj: np.ndarray, zs: Sequence[int]
+    ) -> list[tuple[int, float, int, int]]:
+        out: list[tuple[int, float, int, int]] = []
+        for i, j in pairs:
+            if float(proj[i]) < float(proj[j]):
+                i, j = j, i
+            out.append(
+                (int(zs[i]), 0.5 * (abs(float(proj[i])) + abs(float(proj[j]))), i, j)
+            )
+        return sorted(out, key=lambda t: (t[0], t[1]))
 
-    shell_a: list[tuple[int, float, int, int]] = []
-    for i, j in pairs_a:
-        if float(proj_a[i]) < float(proj_a[j]):
-            i, j = j, i
-        pa = 0.5 * (abs(float(proj_a[i])) + abs(float(proj_a[j])))
-        shell_a.append((int(zs_a[i]), pa, i, j))
-    shell_a.sort(key=lambda t: (t[0], t[1]))
-
-    shell_b: list[tuple[int, float, int, int]] = []
-    for k, m in pairs_b:
-        if float(proj_b[k]) < float(proj_b[m]):
-            k, m = m, k
-        pb = 0.5 * (abs(float(proj_b[k])) + abs(float(proj_b[m])))
-        shell_b.append((int(zs_b[k]), pb, k, m))
-    shell_b.sort(key=lambda t: (t[0], t[1]))
+    shell_a = _shells(pairs_a, (pos_a - com_a) @ axis_a, zs_a)
+    shell_b = _shells(pairs_b, (pos_b - com_b) @ axis_b, zs_b)
 
     if [t[0] for t in shell_a] != [t[0] for t in shell_b]:
         return None
@@ -736,18 +732,15 @@ def _match_infinite_group_cores(
     matched, center_matches = dinfh
     if not matched:
         return None
-    coords_a_rows: list[np.ndarray] = []
-    coords_b_rows: list[np.ndarray] = []
-    for i, j, _pa, k, m, _pb in matched:
-        coords_a_rows.append(pos_a[i].copy())
-        coords_a_rows.append(pos_a[j].copy())
-        coords_b_rows.append(pos_b[k].copy())
-        coords_b_rows.append(pos_b[m].copy())
-    for ca, cb in center_matches:
-        coords_a_rows.append(pos_a[ca].copy())
-        coords_b_rows.append(pos_b[cb].copy())
-    return np.asarray(coords_a_rows, dtype=np.float64), np.asarray(
-        coords_b_rows, dtype=np.float64
+    idx_a = [idx for i, j, *_ in matched for idx in (i, j)] + [
+        ca for ca, _ in center_matches
+    ]
+    idx_b = [idx for _, _, _, k, m, _ in matched for idx in (k, m)] + [
+        cb for _, cb in center_matches
+    ]
+    return (
+        np.asarray(pos_a[idx_a], dtype=np.float64).copy(),
+        np.asarray(pos_b[idx_b], dtype=np.float64).copy(),
     )
 
 
@@ -1460,6 +1453,160 @@ def _perp_to_axis(vecs: np.ndarray, axis: np.ndarray) -> np.ndarray:
     return vecs - (vecs @ axis)[:, None] * axis[None, :]
 
 
+def _solve_bucket_hungarian_assignment(
+    a_rel: np.ndarray,
+    b_rel: np.ndarray,
+    ops_a: np.ndarray,
+    buckets: Sequence[list[int]],
+    rot: np.ndarray,
+) -> tuple[float, np.ndarray]:
+    """Evaluate SSD and optimal per-bucket orbit-image assignment for rotation ``rot``."""
+    imgs = np.einsum("gij,mj->mgi", ops_a, b_rel @ rot.T)
+    aligned = np.empty_like(a_rel)
+    total_ssd = 0.0
+    for k_indices in buckets:
+        if len(k_indices) == 1:
+            k = k_indices[0]
+            diff = imgs[k] - a_rel[k][None, :]
+            d2 = np.sum(diff * diff, axis=1)
+            g_best = int(np.argmin(d2))
+            aligned[k] = imgs[k, g_best]
+            total_ssd += float(d2[g_best])
+        else:
+            diff = imgs[k_indices][None, :, :, :] - a_rel[k_indices][:, None, None, :]
+            d2_all = np.sum(diff * diff, axis=3)
+            best_g = np.argmin(d2_all, axis=2)
+            cost = np.take_along_axis(d2_all, best_g[:, :, None], axis=2)[:, :, 0]
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for r_i, c_i in zip(row_ind, col_ind, strict=True):
+                ri, ci = int(r_i), int(c_i)
+                aligned[k_indices[ri]] = imgs[k_indices[ci], int(best_g[ri, ci])]
+                total_ssd += float(cost[ri, ci])
+    return total_ssd, aligned
+
+
+def _best_axial_alignment_for_matched(
+    a_rel: np.ndarray,
+    b_rel: np.ndarray,
+    ops_a: np.ndarray,
+    buckets: Sequence[list[int]],
+    base_rots: Sequence[np.ndarray],
+    axis: np.ndarray,
+) -> np.ndarray | None:
+    """Optimize 1D azimuthal rotation around ``axis`` with Procrustes refinement."""
+    two_pi = 2.0 * np.pi
+    a_perp = _perp_to_axis(a_rel, axis)
+    a_perp_norms = np.linalg.norm(a_perp, axis=1)
+    anchor_k = int(np.argmax(a_perp_norms))
+    anchor_bucket = (
+        next((b for b in buckets if anchor_k in b), [anchor_k])
+        if float(a_perp_norms[anchor_k]) > 1e-8
+        else []
+    )
+    grid_angles = [two_pi * m / 12.0 for m in range(12)]
+    best_ssd, best_aligned = float("inf"), None
+
+    for r0 in base_rots:
+        cand_angles = list(grid_angles)
+        if anchor_bucket:
+            target_p = a_perp[anchor_k]
+            b0 = b_rel @ r0.T
+            for v in anchor_bucket:
+                w_perp = _perp_to_axis(ops_a @ b0[v], axis)
+                valid_w = w_perp[np.linalg.norm(w_perp, axis=1) > 1e-8]
+                if len(valid_w):
+                    cand_angles.extend(
+                        np.arctan2(
+                            np.cross(valid_w, target_p) @ axis, valid_w @ target_p
+                        ).tolist()
+                    )
+        seen_angles: list[float] = []
+        local_best_ssd, local_best_phi, local_best_aligned = float("inf"), 0.0, None
+        for raw_phi in cand_angles:
+            phi = float(raw_phi % two_pi)
+            if any(abs((phi - p + np.pi) % two_pi - np.pi) < 1e-5 for p in seen_angles):
+                continue
+            seen_angles.append(phi)
+            ssd, aligned = _solve_bucket_hungarian_assignment(
+                a_rel, b_rel, ops_a, buckets, rotation_matrix_axis_angle(axis, phi) @ r0
+            )
+            if ssd < local_best_ssd:
+                local_best_ssd, local_best_phi, local_best_aligned = ssd, phi, aligned
+
+        phi_cur = local_best_phi
+        for _ in range(3):
+            if local_best_aligned is None:
+                break
+            u_p = _perp_to_axis(local_best_aligned, axis)
+            s_sum = float(np.sum(np.cross(u_p, a_perp) @ axis))
+            c_sum = float(np.sum(u_p * a_perp))
+            dphi = float(np.arctan2(s_sum, c_sum))
+            if s_sum * s_sum + c_sum * c_sum <= 1e-16 or abs(dphi) < 1e-10:
+                break
+            phi_cur = float((phi_cur + dphi) % two_pi)
+            ssd, aligned = _solve_bucket_hungarian_assignment(
+                a_rel,
+                b_rel,
+                ops_a,
+                buckets,
+                rotation_matrix_axis_angle(axis, phi_cur) @ r0,
+            )
+            if ssd >= local_best_ssd - 1e-14:
+                break
+            local_best_ssd, local_best_aligned = ssd, aligned
+        if local_best_aligned is not None and local_best_ssd < best_ssd:
+            best_ssd, best_aligned = local_best_ssd, local_best_aligned
+    return best_aligned
+
+
+def _best_frame_alignment_for_matched(
+    mode: str,
+    base_rots: Sequence[np.ndarray],
+    axis: np.ndarray | None,
+    a_rel: np.ndarray,
+    b_rel: np.ndarray,
+    ops_a: np.ndarray,
+    buckets: Sequence[list[int]],
+    seed_rots: Sequence[np.ndarray],
+) -> np.ndarray | None:
+    """Select the lowest-SSD symmetry-frame alignment across normalizer cosets."""
+    if mode == "discrete":
+        return min(
+            (
+                _solve_bucket_hungarian_assignment(a_rel, b_rel, ops_a, buckets, rot)
+                for rot in base_rots
+            ),
+            key=lambda item: item[0],
+        )[1]
+    if mode == "axial" and axis is not None:
+        return _best_axial_alignment_for_matched(
+            a_rel, b_rel, ops_a, buckets, base_rots, axis
+        )
+
+    best_ssd, best_aligned = float("inf"), None
+    for rot_cur in seed_rots:
+        for _ in range(4):
+            ssd, aligned = _solve_bucket_hungarian_assignment(
+                a_rel, b_rel, ops_a, buckets, rot_cur
+            )
+            if ssd < best_ssd:
+                best_ssd, best_aligned = ssd, aligned
+            if len(a_rel) == 1:
+                na, nb = (
+                    float(np.linalg.norm(a_rel[0])),
+                    float(np.linalg.norm(aligned[0])),
+                )
+                if na <= 1e-12 or nb <= 1e-12:
+                    break
+                delta_r = rotation_matrix_a_to_b(aligned[0] / nb, a_rel[0] / na)
+            else:
+                delta_r = np.asarray(kabsch_rotation(a_rel, aligned), dtype=np.float64)
+            if np.allclose(delta_r, np.eye(3, dtype=np.float64), atol=1e-9):
+                break
+            rot_cur = delta_r @ rot_cur
+    return best_aligned
+
+
 def _align_matched_reps(
     pos_b: np.ndarray,
     matched_b: Sequence[int],
@@ -1494,9 +1641,8 @@ def _align_matched_reps(
         else pos_b.mean(axis=0)
     )
     reps_a_list = [int(i) for i in reps_a]
-    matched_b_list = [int(i) for i in matched_b]
     a_rel = np.asarray(pos_a[reps_a_list], dtype=np.float64) - ctr_a
-    b_rel = np.asarray(pos_b[matched_b_list], dtype=np.float64) - ctr_b
+    b_rel = np.asarray(pos_b[[int(i) for i in matched_b]], dtype=np.float64) - ctr_b
 
     if (
         ops_a is None
@@ -1509,8 +1655,6 @@ def _align_matched_reps(
     ):
         return _kabsch_align_about_origin(b_rel, a_rel) + ctr_a
 
-    # Build (Z, multiplicity) buckets so equal-radius orbit ties are resolved
-    # permutation-invariantly by optimal 3D orbit-distance assignment.
     if zs_a is not None:
         bucket_map: dict[tuple[int, int], list[int]] = {}
         for k, idx_a in enumerate(reps_a_list):
@@ -1520,116 +1664,15 @@ def _align_matched_reps(
     else:
         buckets = [[k] for k in range(len(reps_a_list))]
 
-    def _eval_rot(rot: np.ndarray) -> tuple[float, np.ndarray]:
-        b_rot = b_rel @ rot.T
-        imgs = np.einsum("gij,mj->mgi", ops_a, b_rot)
-        aligned = np.empty_like(a_rel)
-        total_ssd = 0.0
-        for k_indices in buckets:
-            if len(k_indices) == 1:
-                k = k_indices[0]
-                diff = imgs[k] - a_rel[k][None, :]
-                d2 = np.sum(diff * diff, axis=1)
-                g_best = int(np.argmin(d2))
-                aligned[k] = imgs[k, g_best]
-                total_ssd += float(d2[g_best])
-            else:
-                a_sub = a_rel[k_indices]
-                imgs_sub = imgs[k_indices]
-                diff = imgs_sub[None, :, :, :] - a_sub[:, None, None, :]
-                d2_all = np.sum(diff * diff, axis=3)
-                best_g = np.argmin(d2_all, axis=2)
-                cost = np.take_along_axis(d2_all, best_g[:, :, None], axis=2)[:, :, 0]
-                row_ind, col_ind = linear_sum_assignment(cost)
-                for r_i, c_i in zip(row_ind, col_ind, strict=True):
-                    r_int, c_int = int(r_i), int(c_i)
-                    k_a = k_indices[r_int]
-                    aligned[k_a] = imgs_sub[c_int, int(best_g[r_int, c_int])]
-                    total_ssd += float(cost[r_int, c_int])
-        return total_ssd, aligned
-
     mode, base_rots, axis = _operation_alignment_candidates(
         ops_b, ops_a, tol=DEFAULT_SYMMETRY_TOL, dedup_modulo_target=True
     )
     if mode == "none" or not base_rots:
         return _kabsch_align_about_origin(b_rel, a_rel) + ctr_a
 
-    best_ssd = float("inf")
-    best_aligned: np.ndarray | None = None
-
-    if mode == "discrete":
-        for rot in base_rots:
-            ssd, aligned = _eval_rot(rot)
-            if ssd < best_ssd:
-                best_ssd = ssd
-                best_aligned = aligned
-    elif mode == "axial" and axis is not None:
-        two_pi = 2.0 * np.pi
-        a_perp = _perp_to_axis(a_rel, axis)
-        a_perp_norms = np.linalg.norm(a_perp, axis=1)
-        anchor_k = int(np.argmax(a_perp_norms))
-        anchor_has_perp = float(a_perp_norms[anchor_k]) > 1e-8
-        anchor_bucket = next((b for b in buckets if anchor_k in b), [anchor_k])
-        grid_angles = [two_pi * m / 12.0 for m in range(12)]
-        for r0 in base_rots:
-            cand_angles = list(grid_angles)
-            if anchor_has_perp:
-                target_p = a_perp[anchor_k]
-                b0 = b_rel @ r0.T
-                for v in anchor_bucket:
-                    w_perp = _perp_to_axis(ops_a @ b0[v], axis)
-                    for idx_g in np.flatnonzero(np.linalg.norm(w_perp, axis=1) > 1e-8):
-                        wp = w_perp[int(idx_g)]
-                        cand_angles.append(
-                            float(
-                                np.arctan2(
-                                    float(np.dot(np.cross(wp, target_p), axis)),
-                                    float(np.dot(wp, target_p)),
-                                )
-                            )
-                        )
-            seen_angles: list[float] = []
-            local_best_ssd = float("inf")
-            local_best_phi = 0.0
-            local_best_aligned: np.ndarray | None = None
-            for raw_phi in cand_angles:
-                phi = float(raw_phi % two_pi)
-                if any(
-                    abs((phi - p + np.pi) % two_pi - np.pi) < 1e-5 for p in seen_angles
-                ):
-                    continue
-                seen_angles.append(phi)
-                ssd, aligned = _eval_rot(rotation_matrix_axis_angle(axis, phi) @ r0)
-                if ssd < local_best_ssd:
-                    local_best_ssd = ssd
-                    local_best_phi = phi
-                    local_best_aligned = aligned
-            # Closed-form 1D Procrustes refinement around the symmetry axis.
-            phi_cur = local_best_phi
-            for _ in range(3):
-                if local_best_aligned is None:
-                    break
-                u_p = _perp_to_axis(local_best_aligned, axis)
-                s_sum = float(np.sum(np.cross(u_p, a_perp) @ axis))
-                c_sum = float(np.sum(u_p * a_perp))
-                if s_sum * s_sum + c_sum * c_sum <= 1e-16:
-                    break
-                dphi = float(np.arctan2(s_sum, c_sum))
-                if abs(dphi) < 1e-10:
-                    break
-                phi_cur = float((phi_cur + dphi) % two_pi)
-                ssd, aligned = _eval_rot(rotation_matrix_axis_angle(axis, phi_cur) @ r0)
-                if ssd < local_best_ssd - 1e-14:
-                    local_best_ssd = ssd
-                    local_best_aligned = aligned
-                else:
-                    break
-            if local_best_aligned is not None and local_best_ssd < best_ssd:
-                best_ssd = local_best_ssd
-                best_aligned = local_best_aligned
-    else:
-        # Spherical normalizer (e.g. Ci = {I, -I}): every SO(3) rotation preserves ops.
-        seed_rots: list[np.ndarray] = [
+    seed_rots: list[np.ndarray] = []
+    if mode == "spherical":
+        seed_rots = [
             np.eye(3, dtype=np.float64),
             *_principal_frame_rotations(
                 pos_a, ctr_a, pos_b, ctr_b, zs_a=zs_a, zs_b=zs_b
@@ -1639,28 +1682,9 @@ def _align_matched_reps(
             seed_rots.append(
                 np.asarray(kabsch_rotation(a_rel, b_rel), dtype=np.float64)
             )
-        for rot_init in seed_rots:
-            rot_cur = rot_init
-            for _ in range(4):
-                ssd, aligned = _eval_rot(rot_cur)
-                if ssd < best_ssd:
-                    best_ssd = ssd
-                    best_aligned = aligned
-                if len(a_rel) == 1:
-                    na = float(np.linalg.norm(a_rel[0]))
-                    nb = float(np.linalg.norm(aligned[0]))
-                    if na > 1e-12 and nb > 1e-12:
-                        delta_r = rotation_matrix_a_to_b(aligned[0] / nb, a_rel[0] / na)
-                    else:
-                        break
-                else:
-                    delta_r = np.asarray(
-                        kabsch_rotation(a_rel, aligned), dtype=np.float64
-                    )
-                if np.allclose(delta_r, np.eye(3, dtype=np.float64), atol=1e-9):
-                    break
-                rot_cur = delta_r @ rot_cur
-
+    best_aligned = _best_frame_alignment_for_matched(
+        mode, base_rots, axis, a_rel, b_rel, ops_a, buckets, seed_rots
+    )
     if best_aligned is None:
         return _kabsch_align_about_origin(b_rel, a_rel) + ctr_a
     return best_aligned + ctr_a

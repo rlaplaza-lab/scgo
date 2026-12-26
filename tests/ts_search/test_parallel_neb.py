@@ -666,7 +666,8 @@ def test_relax_neb_bands_nan_validation_unwrap_and_oom_recovery(
     )
     assert sp_out.steps_taken == 0 and len(sp_out.energies) == 3
 
-    # OOM recovery splits band list in half.
+    # OOM recovery splits band list in half (use default FIRE step bounds).
+    _, _, oom_relaxer = _make_double_well_relaxer()
     monkeypatch.setattr(
         "scgo.calculators.torchsim_helpers.release_gpu_memory", lambda **_k: "released"
     )
@@ -680,7 +681,7 @@ def test_relax_neb_bands_nan_validation_unwrap_and_oom_recovery(
         return orig_once(rel, bands, **kw)
 
     monkeypatch.setattr(_tsn, "relax_neb_subset_once", _oom_above_one)
-    split_outs = relaxer.relax_neb_bands(
+    split_outs = oom_relaxer.relax_neb_bands(
         [_double_well_band(y_offset=0.1), _double_well_band(y_offset=0.2)],
         fmax=1e-2,
         max_steps=50,

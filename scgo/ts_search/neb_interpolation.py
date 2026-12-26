@@ -184,21 +184,19 @@ def _image_has_cached_forces(img: Atoms) -> bool:
     return True
 
 
-def _anchor_centered_points_are_collinear(
-    centered: np.ndarray, *, tol: float = 1e-8
-) -> bool:
+def _anchor_centered_points_are_collinear(centered: np.ndarray) -> bool:
     """True when all rows of ``centered`` lie on one line through the origin."""
     pts = np.asarray(centered, dtype=float)
     if len(pts) < 3:
         return True
     norms = np.linalg.norm(pts, axis=1)
-    nonzero = pts[norms > tol]
+    nonzero = pts[norms > 1e-8]
     if len(nonzero) < 2:
         return True
     direction = nonzero[0] / float(np.linalg.norm(nonzero[0]))
     for row in nonzero[1:]:
         cross = np.cross(direction, row)
-        if float(np.linalg.norm(cross)) > tol * max(float(np.linalg.norm(row)), 1.0):
+        if float(np.linalg.norm(cross)) > 1e-8 * max(float(np.linalg.norm(row)), 1.0):
             return False
     return True
 
@@ -488,19 +486,20 @@ def resolve_neb_band_params(
         resolved_imgs = int(neb_n_images)
 
     if neb_spring_constant is None or is_auto_sentinel(neb_spring_constant):
-        # Bare paths keep gentle tangent springs (~0.10 eV/A^2); adsorbate paths
-        # require stiffer tangent spacing (~0.45-0.55 eV/A^2) so images do not
-        # slide down shallow rotational/diffusion wells into endpoints.
-        if has_ads:
-            base_k = _NEB_AUTO_SPRING_ADS_NUM / (
-                max(_NEB_AUTO_SPRING_ADS_D_COV_FLOOR_A, d_cov) ** 2
+        k_num, k_floor, k_bounds = (
+            (
+                _NEB_AUTO_SPRING_ADS_NUM,
+                _NEB_AUTO_SPRING_ADS_D_COV_FLOOR_A,
+                _NEB_AUTO_SPRING_ADS_BOUNDS,
             )
-            resolved_k = float(np.clip(base_k, *_NEB_AUTO_SPRING_ADS_BOUNDS))
-        else:
-            base_k = _NEB_AUTO_SPRING_BARE_NUM / (
-                max(_NEB_AUTO_SPRING_BARE_D_COV_FLOOR_A, d_cov) ** 2
+            if has_ads
+            else (
+                _NEB_AUTO_SPRING_BARE_NUM,
+                _NEB_AUTO_SPRING_BARE_D_COV_FLOOR_A,
+                _NEB_AUTO_SPRING_BARE_BOUNDS,
             )
-            resolved_k = float(np.clip(base_k, *_NEB_AUTO_SPRING_BARE_BOUNDS))
+        )
+        resolved_k = float(np.clip(k_num / (max(k_floor, d_cov) ** 2), *k_bounds))
     else:
         resolved_k = float(neb_spring_constant)
 
@@ -919,9 +918,6 @@ def _apply_rigid_adsorbate_pose_interpolation(
             product=p_pos,
             n_slab=n_slab,
         )
-    # When IDPP is requested, refine the full band under holonomic rigid-fragment
-    # bond constraints + FixAtoms so rotated fragments steer clear of support atoms
-    # instead of colliding along a blind post-hoc Euclidean Slerp.
     if method == "idpp" and rigid_specs:
         fixed_set = set(fixed_global_indices or ())
         rigid_edges: list[tuple[int, int]] = list(agreed_bond_pairs)
@@ -936,12 +932,11 @@ def _apply_rigid_adsorbate_pose_interpolation(
             )
             if not (a in fixed_set and b in fixed_set)
         ]
+        work_cons: list[Any] = [
+            *([] if not fixed_set else [FixAtoms(indices=sorted(fixed_set))]),
+            *([] if not rigid_edges else [FixBondLengths(rigid_edges)]),
+        ]
         work_imgs = [img.copy() for img in images]
-        work_cons: list[Any] = []
-        if fixed_set:
-            work_cons.append(FixAtoms(indices=sorted(fixed_set)))
-        if rigid_edges:
-            work_cons.append(FixBondLengths(rigid_edges))
         for w_img in work_imgs:
             w_img.set_constraint([copy(c) for c in work_cons])
         neb_refine = _ConstrainedNEB(work_imgs, method=DEFAULT_NEB_TANGENT_METHOD)
@@ -953,11 +948,11 @@ def _apply_rigid_adsorbate_pose_interpolation(
             fmax=_NEB_IDPP_REFINE_FMAX,
             steps=_NEB_IDPP_REFINE_STEPS,
         )
+        fix_arr = np.asarray(sorted(fixed_set), dtype=int) if fixed_set else None
         for k in range(1, len(images) - 1):
             new_p = neb_refine.images[k].get_positions()
-            if fixed_set:
+            if fix_arr is not None:
                 new_p = new_p.copy()
-                fix_arr = np.asarray(sorted(fixed_set), dtype=int)
                 new_p[fix_arr] = r_pos[fix_arr]
             images[k].set_positions(new_p, apply_constraint=False)
     return posed_atoms
@@ -973,53 +968,29 @@ def _restore_agreed_fixbondlengths(
     n_slab: int = 0,
     n_core: int = 0,
 ) -> None:
-    """Rigidly carry frozen fragments between endpoints.
-
-    Interpolation runs with ``apply_constraint=False`` so slab ``FixAtoms`` can
-    follow the path. Cartesian IDPP then shortens a rotating ``FixBondLengths``
-    fragment along the chord, and that clash keeps NEB off ``fmax`` or leaves a
-    spurious multi-eV barrier. Each connected component whose endpoint distances
-    already agree within ``tol`` is replaced by a rigid slerp.
-
-    When a support block exists (``n_slab`` or ``n_core``), the fragment is
-    rebuilt about a binding-site anchor so the path tracks the metal rather
-    than cutting through it on a center-of-mass chord. Without a support, the
-    fragment center travels on the straight line between the endpoints.
-
-    Components that intersect ``exclude_atoms`` (rigid adsorbate poses already
-    placed about an IDPP anchor) are skipped so a second restore cannot undo
-    the anchored pose.
-    """
+    """Rigidly slerp agreed ``FixBondLengths`` components (about binding anchor if supported)."""
     if len(images) < 3:
         return
-    reactant_atoms = images[0]
-    product_atoms = images[-1]
+    reactant_atoms, product_atoms = images[0], images[-1]
     edges = _agreed_fixbondlengths_pairs(
         reactant_atoms, product_atoms, tol=tol, mic=mic, exclude_atoms=exclude_atoms
     )
     if not edges:
         return
-    reactant = reactant_atoms.get_positions()
-    product = product_atoms.get_positions()
+    reactant, product = reactant_atoms.get_positions(), product_atoms.get_positions()
     skip = exclude_atoms or set()
-    groups = union_find_components_from_edges(edges)
-    components = [sorted(members) for members in groups.values() if len(members) >= 2]
-    if not components:
-        return
-
+    components = [
+        sorted(members)
+        for members in union_find_components_from_edges(edges).values()
+        if len(members) >= 2
+    ]
     support = _support_indices_for_anchor(n_slab=n_slab, n_core=n_core)
     for members in components:
         if any(m in skip for m in members):
             continue
-        idx = np.asarray(members, dtype=int)
         if support:
             anchor = _select_fragment_anchor(
-                reactant_atoms,
-                product_atoms,
-                members,
-                support,
-                mic=mic,
-                n_slab=n_slab,
+                reactant_atoms, product_atoms, members, support, mic=mic, n_slab=n_slab
             )
             _place_rigid_fragment_about_anchor(
                 images,
@@ -1032,7 +1003,7 @@ def _restore_agreed_fixbondlengths(
             continue
         _slerp_rigid_fragment_about_com(
             images,
-            idx,
+            np.asarray(members, dtype=int),
             reactant_pos=reactant,
             product_pos=product,
             mic=(mic if com_mic is None else bool(com_mic)),
@@ -1047,24 +1018,18 @@ def _warn_if_interpolated_bonds_stretch(
     mic: bool,
     verbosity: int = 1,
 ) -> None:
-    """Diagnostic: warn if interior images stretch any ``FixBondLengths`` pair.
-
-    Compares each interpolated interior image's ``FixBondLengths`` pair distance
-    against the endpoint pair distance (the larger of the two endpoints is the
-    reference). This is a diagnostic only: it never raises, so a pathological
-    IDPP interpolation does not abort a normal TS run.
-    """
+    """Diagnostic: warn if interior images stretch any ``FixBondLengths`` pair."""
     if len(images) < 3:
         return
     bond_pairs = extract_fixbondlengths_pairs(images[0])
     if not bond_pairs:
         return
-    reactant = images[0]
-    product = images[-1]
+    reactant, product = images[0], images[-1]
     for a, b in bond_pairs:
-        d_r = float(reactant.get_distance(a, b, mic=mic))
-        d_p = float(product.get_distance(a, b, mic=mic))
-        ref = max(d_r, d_p)
+        ref = max(
+            float(reactant.get_distance(a, b, mic=mic)),
+            float(product.get_distance(a, b, mic=mic)),
+        )
         for img in images[1:-1]:
             d = float(img.get_distance(a, b, mic=mic))
             if abs(d - ref) > tol:
@@ -1079,7 +1044,154 @@ def _warn_if_interpolated_bonds_stretch(
                     tol,
                     verbosity=verbosity,
                 )
-                break  # one warning per violated pair is enough
+                break
+
+
+def _project_idpp_steric_clashes(
+    images: list[Atoms],
+    dims: tuple[int, int, list[int] | None],
+    mic: bool,
+    fixed_interp_indices: set[int],
+    agreed_bonds: list[tuple[int, int]],
+    posed_atoms: set[int],
+) -> None:
+    """Relieve residual steric clashes on interior IDPP images while preserving rigid fragments."""
+    n_slab, n_core, ads_frag_lengths = dims
+    a1 = images[0]
+    soft_blmin = build_blmin_from_zs(
+        sorted({int(z) for z in a1.get_atomic_numbers()}),
+        ratio=min(BLMIN_RATIO_DEFAULT, _IDPP_STERIC_CLASH_FACTOR),
+    )
+    mob_tags = np.arange(-1, -(len(a1) - n_slab) - 1, -1, dtype=int)
+    rigid_merge_edges = list(agreed_bonds)
+    if posed_atoms and ads_frag_lengths:
+        for grp in _adsorbate_fragment_slices(
+            n_slab=n_slab, n_core=n_core, fragment_lengths=ads_frag_lengths
+        ):
+            if len(grp) >= 2 and any(g in posed_atoms for g in grp):
+                rigid_merge_edges.extend(
+                    (grp[k_g], grp[k_g + 1]) for k_g in range(len(grp) - 1)
+                )
+    rigid_groups = (
+        [
+            sorted(m)
+            for m in union_find_components_from_edges(rigid_merge_edges).values()
+            if len(m) >= 2
+        ]
+        if rigid_merge_edges
+        else []
+    )
+    for gid, grp in enumerate(rigid_groups, start=1):
+        for g_atom in grp:
+            if g_atom >= n_slab:
+                mob_tags[g_atom - n_slab] = gid
+    mob_mov_mask = np.array(
+        [g_i not in fixed_interp_indices for g_i in range(n_slab, len(a1))], dtype=bool
+    )
+    if not bool(np.any(mob_mov_mask)):
+        return
+    slab_ref = a1[:n_slab] if n_slab > 0 else None
+    mob_nums = a1.get_atomic_numbers()[n_slab:]
+    pair_plan = _mobile_pair_index_plan(a1, n_slab=n_slab, include_slab=(n_slab > 0))
+    for img in images[1:-1]:
+        dists, ri, rj = _mobile_pair_distances(
+            img, n_slab=n_slab, mic=mic, include_slab=(n_slab > 0), plan=pair_plan
+        )
+        if dists.size > 0 and bool(
+            np.any(dists < (ri + rj) * _IDPP_STERIC_CLASH_FACTOR)
+        ):
+            p_all = img.get_positions().copy()
+            p_all[n_slab:] = project_steric_and_connectivity(
+                p_all[n_slab:],
+                mob_nums,
+                soft_blmin,
+                cell=img.get_cell(),
+                pbc=img.get_pbc(),
+                tags=mob_tags,
+                use_tags=bool(rigid_groups),
+                movable_mask=mob_mov_mask,
+                slab=slab_ref,
+                test_dist_to_slab=n_slab > 0,
+                use_mic=mic,
+                check_connectivity=False,
+                max_steps=6,
+                margin=0.01,
+            )
+            img.set_positions(p_all, apply_constraint=False)
+
+
+def _refine_neb_band_idpp(
+    images: list[Atoms],
+    method: str,
+    mic_opts: tuple[bool, bool],
+    dims: tuple[int, int | None, int | None, list[int] | None],
+    fixed_interp_indices: set[int],
+) -> None:
+    """Run rigid-adsorbate/subset interpolation, linear bond restore, and IDPP steric projection."""
+    mic, linear_seed_mic = mic_opts
+    n_slab, n_core_mobile, n_adsorbate_mobile, ads_frag_lengths = dims
+    a1_copy, a2_copy = images[0], images[-1]
+    n_core, n_ads = int(n_core_mobile or 0), int(n_adsorbate_mobile or 0)
+    use_rigid_pose = (
+        bool(ads_frag_lengths)
+        and n_core_mobile is not None
+        and n_adsorbate_mobile is not None
+        and n_slab + n_core + n_ads == len(a1_copy)
+        and (n_slab > 0 or n_core > 0)
+        and sum(int(x) for x in (ads_frag_lengths or ())) == n_ads
+    )
+    agreed_bonds = _agreed_fixbondlengths_pairs(
+        a1_copy,
+        a2_copy,
+        tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
+        mic=mic,
+        fixed_atoms=fixed_interp_indices,
+    )
+    posed_atoms: set[int] = set()
+    if use_rigid_pose and ads_frag_lengths is not None:
+        posed_atoms = _apply_rigid_adsorbate_pose_interpolation(
+            images,
+            method=method,
+            mic=mic,
+            linear_mic=linear_seed_mic,
+            n_slab=n_slab,
+            n_core=n_core,
+            fragment_lengths=list(ads_frag_lengths),
+            tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
+            fixed_global_indices=fixed_interp_indices or None,
+            agreed_bond_pairs=agreed_bonds,
+        )
+    else:
+        _interpolate_band_subset(
+            images,
+            range(len(a1_copy)),
+            method=method,
+            mic=mic,
+            linear_mic=linear_seed_mic,
+            n_slab=n_slab,
+            fixed_global_indices=fixed_interp_indices or None,
+            agreed_bond_pairs=agreed_bonds,
+        )
+
+    if method == "linear" and len(images) > 2 and (n_slab > 0 or n_core > 0):
+        _restore_agreed_fixbondlengths(
+            images,
+            tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
+            mic=mic,
+            com_mic=linear_seed_mic,
+            exclude_atoms=posed_atoms or None,
+            n_slab=n_slab,
+            n_core=n_core,
+        )
+    elif method == "idpp" and len(images) > 2 and len(a1_copy) > n_slab:
+        _project_idpp_steric_clashes(
+            images,
+            (n_slab, n_core, ads_frag_lengths),
+            mic,
+            fixed_interp_indices,
+            agreed_bonds,
+            posed_atoms,
+        )
 
 
 def interpolate_path(
@@ -1110,7 +1222,7 @@ def interpolate_path(
     """Interpolate a NEB band between two structures (including endpoints).
 
     When ``align_endpoints`` is True, aligns ``atoms2`` onto ``atoms1`` via
-    :func:`align_endpoints_for_interpolation` (surface PBC / discrete slab
+    :func:`~scgo.ts_search.neb_alignment.align_endpoints_for_interpolation` (surface PBC / discrete slab
     symmetries for slabs, Kabsch + spatial rematch for gas clusters; blockwise
     when slab/core/adsorbate counts sum to ``len(atoms1)``). Rigid adsorbate
     fragments with matching endpoint distances are pose-interpolated about
@@ -1129,9 +1241,9 @@ def interpolate_path(
 
     surface_cell_remap = neb_surface_cell_remap
     if align_endpoints and system_type is not None:
-        system_policy = get_system_policy(system_type)
         surface_cell_remap = (
-            system_policy.neb_surface_cell_remap and neb_surface_cell_remap
+            get_system_policy(system_type).neb_surface_cell_remap
+            and neb_surface_cell_remap
         )
 
     moiety_breaks_mic = (
@@ -1153,7 +1265,6 @@ def interpolate_path(
         else False
     )
 
-    # Validate species ordering matches reactant unconditionally before building images.
     if not np.array_equal(a2_copy.numbers, a1_copy.numbers):
         raise SCGOValidationError(
             "Aligned product species do not match reactant species: "
@@ -1162,7 +1273,6 @@ def interpolate_path(
 
     n_slab_i = int(n_slab)
     n_core_i = int(n_core_mobile) if n_core_mobile is not None else 0
-    n_ads_i = int(n_adsorbate_mobile) if n_adsorbate_mobile is not None else 0
     linear_seed_mic = False if moiety_breaks_mic else bool(mic)
 
     n_images_i, _k_unused, _steps_unused = resolve_neb_band_params(
@@ -1181,155 +1291,36 @@ def interpolate_path(
         _clear_cached_energy_tags(img)
     images = [a1_copy, *interiors, a2_copy]
 
-    use_rigid_pose = (
-        adsorbate_fragment_lengths is not None
-        and len(adsorbate_fragment_lengths) > 0
-        and n_core_mobile is not None
-        and n_adsorbate_mobile is not None
-        and n_slab_i + n_core_i + n_ads_i == len(a1_copy)
-        and (n_slab_i > 0 or n_core_i > 0)
-        and sum(int(x) for x in adsorbate_fragment_lengths) == n_ads_i
-    )
     raw_fixed_indices: set[int] = extract_fixatoms_indices(a1_copy)
     if n_slab_i > 0 and not raw_fixed_indices:
         raw_fixed_indices.update(range(min(n_slab_i, len(a1_copy))))
-    if freeze_core_geometry and n_core_i > 0 and n_slab_i + n_core_i <= len(a1_copy):
+    pin_core = (
+        freeze_core_geometry and n_core_i > 0 and n_slab_i + n_core_i <= len(a1_copy)
+    )
+    if pin_core:
+        core_sl = slice(n_slab_i, n_slab_i + n_core_i)
         raw_fixed_indices.update(range(n_slab_i, n_slab_i + n_core_i))
         p_pin = a2_copy.get_positions().copy()
-        core_ref = a1_copy.get_positions()[n_slab_i : n_slab_i + n_core_i]
-        if (
-            float(np.max(np.abs(p_pin[n_slab_i : n_slab_i + n_core_i] - core_ref)))
-            > FROZEN_CORE_SNAP_TOL_A
-        ):
-            p_pin[n_slab_i : n_slab_i + n_core_i] = core_ref
+        core_ref = a1_copy.get_positions()[core_sl]
+        if float(np.max(np.abs(p_pin[core_sl] - core_ref))) > FROZEN_CORE_SNAP_TOL_A:
+            p_pin[core_sl] = core_ref
             a2_copy.set_positions(p_pin, apply_constraint=False)
             _clear_cached_energy_tags(a2_copy)
-    r_all = a1_copy.get_positions()
-    p_all_ep = a2_copy.get_positions()
-    fixed_interp_indices: set[int] = {
+
+    r_all, p_all_ep = a1_copy.get_positions(), a2_copy.get_positions()
+    fixed_interp_indices = {
         g_i
         for g_i in raw_fixed_indices
         if float(np.linalg.norm(p_all_ep[g_i] - r_all[g_i])) <= 1e-8
     }
 
-    agreed_bonds = _agreed_fixbondlengths_pairs(
-        a1_copy,
-        a2_copy,
-        tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
-        mic=bool(mic),
-        fixed_atoms=fixed_interp_indices,
+    _refine_neb_band_idpp(
+        images,
+        method,
+        (bool(mic), linear_seed_mic),
+        (n_slab_i, n_core_mobile, n_adsorbate_mobile, adsorbate_fragment_lengths),
+        fixed_interp_indices,
     )
-
-    posed_atoms: set[int] = set()
-    if use_rigid_pose and adsorbate_fragment_lengths is not None:
-        posed_atoms = _apply_rigid_adsorbate_pose_interpolation(
-            images,
-            method=method,
-            mic=bool(mic),
-            linear_mic=linear_seed_mic,
-            n_slab=n_slab_i,
-            n_core=n_core_i,
-            fragment_lengths=list(adsorbate_fragment_lengths),
-            tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
-            fixed_global_indices=fixed_interp_indices or None,
-            agreed_bond_pairs=agreed_bonds,
-        )
-    else:
-        _interpolate_band_subset(
-            images,
-            range(len(a1_copy)),
-            method=method,
-            mic=bool(mic),
-            linear_mic=linear_seed_mic,
-            n_slab=n_slab_i,
-            fixed_global_indices=fixed_interp_indices or None,
-            agreed_bond_pairs=agreed_bonds,
-        )
-
-    if method == "linear" and len(images) > 2 and (n_slab_i > 0 or n_core_i > 0):
-        _restore_agreed_fixbondlengths(
-            images,
-            tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
-            mic=bool(mic),
-            com_mic=linear_seed_mic,
-            exclude_atoms=posed_atoms or None,
-            n_slab=n_slab_i,
-            n_core=n_core_i,
-        )
-
-    # Steric projection on interior IDPP images to relieve residual clash artifacts
-    # while keeping fixed atoms and rigid fragments intact.
-    if method == "idpp" and len(images) > 2 and len(a1_copy) > n_slab_i:
-        all_zs = sorted({int(z) for z in a1_copy.get_atomic_numbers()})
-        soft_blmin = build_blmin_from_zs(
-            all_zs,
-            ratio=min(BLMIN_RATIO_DEFAULT, _IDPP_STERIC_CLASH_FACTOR),
-        )
-        mob_tags = np.arange(-1, -(len(a1_copy) - n_slab_i) - 1, -1, dtype=int)
-        rigid_merge_edges: list[tuple[int, int]] = list(agreed_bonds)
-        if posed_atoms and adsorbate_fragment_lengths:
-            for grp in _adsorbate_fragment_slices(
-                n_slab=n_slab_i,
-                n_core=n_core_i,
-                fragment_lengths=adsorbate_fragment_lengths,
-            ):
-                if len(grp) >= 2 and any(g in posed_atoms for g in grp):
-                    for k_g in range(len(grp) - 1):
-                        rigid_merge_edges.append((grp[k_g], grp[k_g + 1]))
-        rigid_groups = (
-            [
-                sorted(grp_members)
-                for grp_members in union_find_components_from_edges(
-                    rigid_merge_edges
-                ).values()
-                if len(grp_members) >= 2
-            ]
-            if rigid_merge_edges
-            else []
-        )
-        for gid, grp in enumerate(rigid_groups, start=1):
-            for g_atom in grp:
-                if g_atom >= n_slab_i:
-                    mob_tags[g_atom - n_slab_i] = gid
-        mob_mov_mask = np.array(
-            [g_i not in fixed_interp_indices for g_i in range(n_slab_i, len(a1_copy))],
-            dtype=bool,
-        )
-        if bool(np.any(mob_mov_mask)):
-            slab_ref = a1_copy[:n_slab_i] if n_slab_i > 0 else None
-            mob_nums = a1_copy.get_atomic_numbers()[n_slab_i:]
-            pair_plan = _mobile_pair_index_plan(
-                a1_copy, n_slab=n_slab_i, include_slab=(n_slab_i > 0)
-            )
-            for img in images[1:-1]:
-                dists, ri, rj = _mobile_pair_distances(
-                    img,
-                    n_slab=n_slab_i,
-                    mic=bool(mic),
-                    include_slab=(n_slab_i > 0),
-                    plan=pair_plan,
-                )
-                if dists.size > 0 and bool(
-                    np.any(dists < (ri + rj) * _IDPP_STERIC_CLASH_FACTOR)
-                ):
-                    p_all = img.get_positions().copy()
-                    p_all[n_slab_i:] = project_steric_and_connectivity(
-                        p_all[n_slab_i:],
-                        mob_nums,
-                        soft_blmin,
-                        cell=img.get_cell(),
-                        pbc=img.get_pbc(),
-                        tags=mob_tags,
-                        use_tags=bool(rigid_groups),
-                        movable_mask=mob_mov_mask,
-                        slab=slab_ref,
-                        test_dist_to_slab=n_slab_i > 0,
-                        use_mic=bool(mic),
-                        check_connectivity=False,
-                        max_steps=6,
-                        margin=0.01,
-                    )
-                    img.set_positions(p_all, apply_constraint=False)
 
     if neb_interpolation_bond_tolerance_a is not None and len(images) > 2:
         _warn_if_interpolated_bonds_stretch(
@@ -1340,8 +1331,7 @@ def interpolate_path(
         )
 
     if perturb_sigma > 0.0:
-        if rng is None:
-            rng = np.random.default_rng()
+        rng = np.random.default_rng() if rng is None else rng
         for img in images[1:-1]:
             disp = rng.normal(
                 scale=float(perturb_sigma), size=img.get_positions().shape
@@ -1349,11 +1339,10 @@ def interpolate_path(
             fixed_mask = _fixed_atom_mask(img)
             if n_slab_i > 0:
                 fixed_mask[: min(n_slab_i, len(img))] = True
-            if np.any(fixed_mask):
-                disp[fixed_mask] = 0.0
+            disp[fixed_mask] = 0.0
             img.set_positions(img.get_positions() + disp, apply_constraint=False)
 
-    if freeze_core_geometry and n_core_i > 0 and n_slab_i + n_core_i <= len(a1_copy):
+    if pin_core:
         ref_core_pos = a1_copy.get_positions()[n_slab_i : n_slab_i + n_core_i].copy()
         for img in images:
             pos = img.get_positions().copy()
@@ -1588,11 +1577,9 @@ def validate_initial_neb_path(
     pair_ads_hop_max: float | str | None = None,
 ) -> None:
     """Reject degenerate/clashing/discontinuous IDPP bands before NEB."""
+    reject_prefix = "Initial NEB path rejected (clashing/discontinuous interpolation): "
     if len(images) < 2:
-        raise SCGOValidationError(
-            "Initial NEB path rejected (clashing/discontinuous interpolation): "
-            "fewer than 2 images"
-        )
+        raise SCGOValidationError(f"{reject_prefix}fewer than 2 images")
     for idx_img, img in enumerate(images):
         if not np.all(np.isfinite(img.get_positions())):
             raise SCGOValidationError(
@@ -1601,16 +1588,18 @@ def validate_initial_neb_path(
             )
     i0 = max(0, int(n_slab))
     mob_syms = images[0].get_chemical_symbols()[i0:] if len(images[0]) > i0 else []
-    # Pre-unwrapped surface endpoints already encode the true continuous path length
-    # in R^3; only apply per-atom MIC if the product was not moiety-unwrapped.
     disp_mic = band_uses_mic(mic, images[-1])
     max_disp = _endpoint_mobile_max_displacement(
         images[0], images[-1], n_slab=n_slab, mic=disp_mic
     )
-    if min_endpoint_displacement is None or is_auto_sentinel(min_endpoint_displacement):
-        min_disp = resolve_min_neb_endpoint_displacement(mob_syms)
-    else:
-        min_disp = float(min_endpoint_displacement)
+    min_disp = (
+        resolve_min_neb_endpoint_displacement(mob_syms)
+        if (
+            min_endpoint_displacement is None
+            or is_auto_sentinel(min_endpoint_displacement)
+        )
+        else float(min_endpoint_displacement)
+    )
     if max_disp < min_disp:
         raise SCGOValidationError(
             "Initial NEB path rejected (degenerate interpolation): "
@@ -1627,9 +1616,8 @@ def validate_initial_neb_path(
         limit = _cartesian_displacement_limit(symbols, gate)
         if disp > limit:
             raise SCGOValidationError(
-                "Initial NEB path rejected (clashing/discontinuous interpolation): "
-                f"aligned endpoint {label} max displacement {disp:.3f} Å exceeds "
-                f"cartesian limit {limit:.3f} Å"
+                f"{reject_prefix}aligned endpoint {label} max displacement "
+                f"{disp:.3f} Å exceeds cartesian limit {limit:.3f} Å"
             )
 
     eff_t_mode = effective_cluster_adsorbate_target_mode(
@@ -1653,13 +1641,17 @@ def validate_initial_neb_path(
             freeze_core_geometry=bool(freeze_core_geometry),
         )
         if core_gate is not None:
-            core_max_disp = _endpoint_mobile_max_displacement(
-                images[0][: i0 + n_c],
-                images[-1][: i0 + n_c],
-                n_slab=n_slab,
-                mic=disp_mic,
+            _check_disp_ceiling(
+                _endpoint_mobile_max_displacement(
+                    images[0][: i0 + n_c],
+                    images[-1][: i0 + n_c],
+                    n_slab=n_slab,
+                    mic=disp_mic,
+                ),
+                core_syms,
+                core_gate,
+                "core",
             )
-            _check_disp_ceiling(core_max_disp, core_syms, core_gate, "core")
         _, _, _, ads_hop_limit = resolve_pair_selection_gates(
             surface_aware=(system_type == "surface_cluster_adsorbate"),
             adsorbate_aware=True,
@@ -1670,19 +1662,31 @@ def validate_initial_neb_path(
             pair_ads_hop_max=pair_ads_hop_max,
         )
         if ads_hop_limit is not None:
-            ads_max_disp = _endpoint_mobile_max_displacement(
-                images[0], images[-1], n_slab=n_slab, start_idx=i0 + n_c, mic=disp_mic
+            _check_disp_ceiling(
+                _endpoint_mobile_max_displacement(
+                    images[0],
+                    images[-1],
+                    n_slab=n_slab,
+                    start_idx=i0 + n_c,
+                    mic=disp_mic,
+                ),
+                ads_syms,
+                ads_hop_limit,
+                "adsorbate",
             )
-            _check_disp_ceiling(ads_max_disp, ads_syms, ads_hop_limit, "adsorbate")
     else:
-        mob_gate = resolve_max_endpoint_mismatch(
-            max_endpoint_mismatch,
-            system_type=system_type,
-            symbols=mob_syms,
-            target_mode=eff_t_mode,
-            freeze_core_geometry=bool(freeze_core_geometry),
+        _check_disp_ceiling(
+            max_disp,
+            mob_syms,
+            resolve_max_endpoint_mismatch(
+                max_endpoint_mismatch,
+                system_type=system_type,
+                symbols=mob_syms,
+                target_mode=eff_t_mode,
+                freeze_core_geometry=bool(freeze_core_geometry),
+            ),
+            "mobile",
         )
-        _check_disp_ceiling(max_disp, mob_syms, mob_gate, "mobile")
     interiors = images[1:-1] if len(images) > 2 else images
     factor = float(clash_distance)
     pair_plan = _mobile_pair_index_plan(
@@ -1698,8 +1702,7 @@ def validate_initial_neb_path(
             if np.any(bad):
                 k = int(np.flatnonzero(bad)[0])
                 raise SCGOValidationError(
-                    "Initial NEB path rejected (clashing/discontinuous interpolation): "
-                    f"image {i} mobile pair {float(dists[k]):.3f} Å < "
+                    f"{reject_prefix}image {i} mobile pair {float(dists[k]):.3f} Å < "
                     f"{float(thresh[k]):.3f} Å "
                     f"(neb_prescreen_clash_distance={factor:.3f} x covalent sum)"
                 )
@@ -1838,32 +1841,18 @@ def validate_initial_neb_energy_profile(
     max_endpoint_energy_drift: float = MAX_ENDPOINT_ENERGY_DRIFT_EV,
     min_saddle_prominence: float | None = DEFAULT_MIN_SADDLE_PROMINENCE_EV,
 ) -> None:
-    """Reject IDPP bands with absurdly high barriers (discontinuous paths).
-
-    Endpoint-max IDPP profiles are allowed: climbing NEB can still locate an
-    interior saddle after the band relaxes (observed for adsorbate OH hops).
-    Huge barriers (tens of eV) usually indicate a discontinuous hop.
-
-    When reference endpoint energies are supplied (canonical minima energies),
-    also reject bands whose aligned endpoint single-points drifted by more than
-    ``max_endpoint_energy_drift`` — a signature of registry-breaking alignment.
-
-    When ``min_saddle_prominence`` is set, reject interior maxima that sit less
-    than that above *both* endpoints (one-sided slides that CI-NEB collapses).
-    """
+    """Reject IDPP bands with absurd barriers, endpoint drift, or one-sided slides."""
     e = np.asarray(energies, dtype=float)
     if e.size < 3:
         return
+    ep_prefix = "Initial NEB path rejected (energy profile): "
     if not np.all(np.isfinite(e)):
-        raise SCGOValidationError(
-            "Initial NEB path rejected (energy profile): non-finite image energies"
-        )
+        raise SCGOValidationError(f"{ep_prefix}non-finite image energies")
     if max_spurious_barrier is not None:
         barrier = float(e.max() - min(float(e[0]), float(e[-1])))
         if barrier > float(max_spurious_barrier):
             raise SCGOValidationError(
-                "Initial NEB path rejected (energy profile): "
-                f"IDPP barrier {barrier:.3f} eV exceeds "
+                f"{ep_prefix}IDPP barrier {barrier:.3f} eV exceeds "
                 f"neb_max_spurious_barrier={float(max_spurious_barrier):.3f} eV "
                 "(likely discontinuous)"
             )
@@ -1876,12 +1865,9 @@ def validate_initial_neb_energy_profile(
             drift = abs(float(ep_val) - float(ref_val))
             if drift > drift_limit:
                 raise SCGOValidationError(
-                    "Initial NEB path rejected (energy profile): "
-                    f"aligned {ep_label} energy drifted by {drift:.3f} eV "
+                    f"{ep_prefix}aligned {ep_label} energy drifted by {drift:.3f} eV "
                     f"(limit {drift_limit:.3f} eV)"
                 )
-    # Prominence gate only when validating against canonical minima (adsorbate
-    # TorchSim path). Unit/mock bands without references keep the looser check.
     if (
         min_saddle_prominence is not None
         and reference_reactant_energy is not None
@@ -1892,8 +1878,7 @@ def validate_initial_neb_energy_profile(
             prominence = float(e[max_idx] - max(float(e[0]), float(e[-1])))
             if prominence < float(min_saddle_prominence):
                 raise SCGOValidationError(
-                    "Initial NEB path rejected (energy profile): "
-                    f"interior max prominence {prominence:.3f} eV is below "
+                    f"{ep_prefix}interior max prominence {prominence:.3f} eV is below "
                     f"min_saddle_prominence={float(min_saddle_prominence):.3f} eV "
                     "(one-sided slide)"
                 )

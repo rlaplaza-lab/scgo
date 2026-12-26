@@ -545,27 +545,18 @@ def _analytical_axis_clearance_shift(
     blmin: dict | None,
     *,
     margin: float = _CLEARANCE_MARGIN_A,
-    req_matrix: np.ndarray | None = None,
     is_projectable: bool | None = None,
 ) -> float:
     """Minimum forward shift along unit ``axis`` so ``moving`` clears ``stationary``."""
-    if (
-        len(moving_pos) == 0
-        or len(stationary_pos) == 0
-        or (req_matrix is None and not blmin)
-    ):
+    if len(moving_pos) == 0 or len(stationary_pos) == 0 or not blmin:
         return 0.0
-    if is_projectable is None and req_matrix is None:
+    if is_projectable is None:
         is_projectable = is_blmin_projectable(
             moving_nums, blmin, slab_numbers=stationary_nums
         )
     if is_projectable is False:
         return 0.0
-    req = (
-        blmin_matrix(moving_nums, blmin or {}, stationary_nums)
-        if req_matrix is None
-        else req_matrix
-    )
+    req = blmin_matrix(moving_nums, blmin, stationary_nums)
     diff = moving_pos[:, None, :] - stationary_pos[None, :, :]
     axial = np.einsum("ijk,k->ij", diff, axis)
     perp_vec = diff - axial[:, :, None] * axis[None, None, :]

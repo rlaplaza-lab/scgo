@@ -414,7 +414,6 @@ def _compute_sorted_dist_list(
     atoms: Atoms,
     mic: bool,
     *,
-    n_top: int = 0,
     index_start: int | None = None,
     index_stop: int | None = None,
 ) -> dict[tuple[int, int], np.ndarray]:
@@ -422,15 +421,12 @@ def _compute_sorted_dist_list(
 
     Keys are ``(z_i, z_j)`` with ``z_i <= z_j`` so both homonuclear and
     heteronuclear distances are captured. When ``index_start``/``index_stop``
-    are set they define the window. Otherwise ``n_top > 0`` and
-    ``n_top < len(atoms)`` selects the trailing ``n_top`` atoms (NumPy views,
-    not an Atoms slice).
+    are set they define the atom slice (NumPy views, not an Atoms slice).
     """
     all_pos = atoms.arrays["positions"]
     all_numbers = atoms.arrays["numbers"]
     start, stop = _resolve_fingerprint_window(
         len(atoms),
-        n_top=n_top,
         index_start=index_start,
         index_stop=index_stop,
     )

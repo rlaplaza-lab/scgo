@@ -866,8 +866,8 @@ class TestCutAndSpliceFixedCellBound:
             blmin=blmin_for_atoms(atoms1),
             rng=np.random.default_rng(11),
         )
-        base = pairing._candidate_cut_configurations(atoms1, atoms2, cell)
-        jittered = pairing._jittered_cut_configurations(base, atoms1, atoms2, cell)
+        base = pairing._candidate_cut_configurations(atoms1, atoms2)
+        jittered = pairing._jittered_cut_configurations(base, atoms1, atoms2)
 
         assert len(jittered) == len(base)
 

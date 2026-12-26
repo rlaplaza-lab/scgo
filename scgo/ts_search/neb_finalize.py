@@ -23,8 +23,6 @@ from scgo.pair_selection_defaults import (
 )
 from scgo.system_types import (
     CLUSTER_ADSORBATE_SYSTEM_TYPES,
-    ConnectivityFactorInput,
-    NormalizedConnectivityFactor,
     SystemType,
     effective_cluster_adsorbate_target_mode,
 )
@@ -79,51 +77,20 @@ _MECHANISM_MIN_ADS_MODE_WEIGHT: float = 0.50
 _MECHANISM_MIN_CORE_MODE_WEIGHT: float = 0.20
 _MECHANISM_TIE_CORE_MODE_WEIGHT: float = 0.40
 
-_MECH_KWARG_DEFAULTS: dict[str, Any] = {
-    "system_type": None,
-    "n_slab": 0,
-    "n_core_mobile": None,
-    "n_adsorbate_mobile": None,
-    "use_mic": False,
-    "max_lattice_shift": 1,
-    "ts_target_mode": "any",
-    "freeze_core_geometry": False,
-    "pair_core_rms_min": None,
-    "pair_core_rms_max": None,
-    "pair_ads_hop_min": None,
-    "pair_ads_hop_max": None,
-}
-
 
 def _is_torchsim_band_unusable(
     out: NebBandRelaxOutput,
 ) -> tuple[bool, str | None, bool]:
-    """Return ``(is_unusable, reason, is_runtime_failure)`` for a TorchSim NEB output.
-
-    A band is unusable (must be marked ``"failed"`` without running
-    ``_finalize_neb_result``) when forces or ``final_fmax`` are non-finite,
-    the batch never ran (error text present with zero ``force_calls`` and zero
-    ``steps_taken``), or ``out.failed`` is True.
-
-    ``is_runtime_failure`` is True for hard runtime failures (``batch_never_ran``
-    or ``out.failed`` when not simply non-finite forces) so callers can record
-    them in :class:`UnexpectedPairErrorTracker`.
-    """
+    """Return ``(is_unusable, reason, is_runtime_failure)`` for a TorchSim NEB output."""
     error_text = str(out.error or "")
     final_fmax = out.final_fmax
-    force_calls = int(out.force_calls or 0)
-    steps_taken = int(out.steps_taken or 0)
-    failed = bool(out.failed)
-
-    batch_never_ran = bool(error_text and force_calls == 0 and steps_taken == 0)
-    forces_non_finite = "non-finite" in error_text.lower() or (
+    if "non-finite" in error_text.lower() or (
         final_fmax is not None and not math.isfinite(float(final_fmax))
-    )
-    if forces_non_finite:
+    ):
         return True, "non-finite forces", False
-    if batch_never_ran:
+    if error_text and int(out.force_calls or 0) == 0 and int(out.steps_taken or 0) == 0:
         return True, "no steps taken", True
-    if failed:
+    if out.failed:
         return True, "hard failure", True
     return False, None, False
 
@@ -151,11 +118,10 @@ def _make_neb_hessian_evaluators(
         return out
 
     def _hessian_fn(ts_img: Atoms) -> np.ndarray | None:
-        backend = relaxer if relaxer is not None else calculator
-        get_h = getattr(backend, "get_hessian", None)
-        if not callable(get_h):
-            return None
-        raw = get_h(ts_img)
+        get_h = getattr(
+            relaxer if relaxer is not None else calculator, "get_hessian", None
+        )
+        raw = get_h(ts_img) if callable(get_h) else None
         return None if raw is None else np.asarray(raw, dtype=float)
 
     return _force_fn, _hessian_fn
@@ -191,6 +157,135 @@ def compute_ts_statistics(
     }
 
 
+def _compute_ts_mode_and_overlay_metrics(
+    images: Sequence[Atoms],
+    ts_index: int | None,
+    lowest_mode_cartesian: np.ndarray | None,
+    dims: tuple[int, int, int],
+    overlay_opts: tuple[bool, int, bool],
+) -> tuple[float, float, float, float | None, float | None]:
+    """Compute endpoint/TS core-RMS, adsorbate-hop, and reaction-mode block weights."""
+    n_slab, n_core, n_ads = dims
+    use_mic, max_lattice_shift, freeze_core_geometry = overlay_opts
+    n_total = len(images[0])
+    overlay_kw: dict[str, Any] = {
+        "n_slab": n_slab,
+        "n_core": n_core,
+        "n_adsorbate": n_ads,
+        "use_mic": use_mic,
+        "max_lattice_shift": max_lattice_shift,
+        "fp_cache": {},
+    }
+    endpoint_core_rms, endpoint_ads_hop = _pair_overlay_metrics(
+        images[0], images[-1], compute_ads_hop=True, **overlay_kw
+    )
+    k = (
+        int(ts_index)
+        if (ts_index is not None and 0 <= int(ts_index) < len(images))
+        else len(images) // 2
+    )
+    ts_core_r, _ = _pair_overlay_metrics(
+        images[0], images[k], compute_ads_hop=False, **overlay_kw
+    )
+    ts_core_p, _ = _pair_overlay_metrics(
+        images[k], images[-1], compute_ads_hop=False, **overlay_kw
+    )
+    ts_core_rms = float(max(ts_core_r, ts_core_p))
+
+    mode_vec: np.ndarray | None = None
+    if lowest_mode_cartesian is not None:
+        arr = np.asarray(lowest_mode_cartesian, dtype=float)
+        if arr.shape == (n_total, 3) and np.all(np.isfinite(arr)):
+            mode_vec = arr
+    if mode_vec is None and 0 < k < len(images) - 1:
+        tau = _central_band_tangent(images, k, use_mic=use_mic, n_slab=n_slab).copy()
+        fixed_mask = _fixed_atom_mask(images[k])
+        if n_slab > 0:
+            fixed_mask[: min(n_slab, n_total)] = True
+        tau[fixed_mask] = 0.0
+        mode_vec = tau
+
+    w_core: float | None = None
+    w_ads: float | None = None
+    if mode_vec is not None:
+        c_sl = slice(n_slab, n_slab + n_core)
+        a_sl = slice(n_slab + n_core, n_slab + n_core + n_ads)
+        core_sq = 0.0 if freeze_core_geometry else float(np.sum(mode_vec[c_sl] ** 2))
+        ads_sq = float(np.sum(mode_vec[a_sl] ** 2))
+        denom = core_sq + ads_sq
+        if denom > 1e-15:
+            w_core, w_ads = float(core_sq / denom), float(ads_sq / denom)
+        elif freeze_core_geometry:
+            w_core, w_ads = 0.0, 1.0
+
+    return float(endpoint_core_rms), float(endpoint_ads_hop), ts_core_rms, w_core, w_ads
+
+
+def _resolve_mechanism_thresholds(
+    surface_aware: bool,
+    eff_target: str,
+    freeze_core_geometry: bool,
+    core_syms: list[str],
+    ads_syms: list[str],
+    gate_overrides: tuple[
+        float | str | None, float | str | None, float | str | None, float | str | None
+    ],
+) -> tuple[float, float, float | None, float]:
+    """Resolve (reposition_core_cap, reposition_ads_floor, reposition_ads_ceiling, restructure_core_floor)."""
+    cmin_in, cmax_in, amin_in, amax_in = gate_overrides
+    base_kw: dict[str, Any] = {
+        "surface_aware": surface_aware,
+        "adsorbate_aware": True,
+        "core_symbols": core_syms,
+        "adsorbate_symbols": ads_syms,
+    }
+    _, def_repos_core_cap, def_repos_ads_floor, _ = resolve_pair_selection_gates(
+        target_mode="adsorbate_repositioning",
+        freeze_core_geometry=freeze_core_geometry,
+        pair_core_rms_max="auto",
+        pair_ads_hop_min="auto",
+        **base_kw,
+    )
+    def_restruct_core_floor, *_ = resolve_pair_selection_gates(
+        target_mode="nanoparticle_restructuring",
+        freeze_core_geometry=False,
+        pair_core_rms_min="auto",
+        **base_kw,
+    )
+    if (
+        def_repos_core_cap is None
+        or def_repos_ads_floor is None
+        or def_restruct_core_floor is None
+    ):
+        raise SCGORuntimeError(
+            "Auto pair-selection gate resolution returned None for cluster-adsorbate mechanism defaults"
+        )
+    cmin_eff, cmax_eff, amin_eff, amax_eff = resolve_pair_selection_gates(
+        target_mode=eff_target,
+        freeze_core_geometry=freeze_core_geometry,
+        pair_core_rms_min=cmin_in,
+        pair_core_rms_max=cmax_in,
+        pair_ads_hop_min=amin_in,
+        pair_ads_hop_max=amax_in,
+        **base_kw,
+    )
+    is_repos = eff_target == "adsorbate_repositioning"
+    return (
+        float(cmax_eff if (is_repos and cmax_eff is not None) else def_repos_core_cap),
+        float(
+            amin_eff
+            if (is_repos and amin_eff is not None)
+            else def_repos_ads_floor * _MECHANISM_ADS_FLOOR_SCALE
+        ),
+        float(amax_eff) if (is_repos and amax_eff is not None) else None,
+        float(
+            cmin_eff
+            if (eff_target == "nanoparticle_restructuring" and cmin_eff is not None)
+            else def_restruct_core_floor
+        ),
+    )
+
+
 def classify_cluster_adsorbate_ts_mechanism(
     images: Sequence[Atoms],
     *,
@@ -223,179 +318,61 @@ def classify_cluster_adsorbate_ts_mechanism(
     }
     if system_type is not None and system_type not in CLUSTER_ADSORBATE_SYSTEM_TYPES:
         return empty
+    n_slab_i, n_core, n_ads = (
+        max(0, int(n_slab)),
+        int(n_core_mobile or 0),
+        int(n_adsorbate_mobile or 0),
+    )
     if (
         len(images) < 3
-        or n_core_mobile is None
-        or n_adsorbate_mobile is None
-        or int(n_core_mobile) <= 0
-        or int(n_adsorbate_mobile) <= 0
+        or n_core <= 0
+        or n_ads <= 0
+        or n_slab_i + n_core + n_ads != len(images[0])
     ):
         return empty
-    n_slab_i = max(0, int(n_slab))
-    n_core = int(n_core_mobile)
-    n_ads = int(n_adsorbate_mobile)
-    n_total = len(images[0])
-    if n_slab_i + n_core + n_ads != n_total:
-        return empty
 
-    fp_cache: dict[tuple[int, int, int], np.ndarray] = {}
-
-    def _overlay(
-        a_img: Atoms, b_img: Atoms, *, compute_ads_hop: bool = True
-    ) -> tuple[float, float]:
-        return _pair_overlay_metrics(
-            a_img,
-            b_img,
-            n_slab=n_slab_i,
-            n_core=n_core,
-            n_adsorbate=n_ads,
-            use_mic=bool(use_mic),
-            max_lattice_shift=int(max_lattice_shift),
-            compute_ads_hop=compute_ads_hop,
-            fp_cache=fp_cache,
+    ep_core_rms, ep_ads_hop, ts_core_rms, w_core, w_ads = (
+        _compute_ts_mode_and_overlay_metrics(
+            images,
+            ts_index,
+            lowest_mode_cartesian,
+            (n_slab_i, n_core, n_ads),
+            (bool(use_mic), int(max_lattice_shift), bool(freeze_core_geometry)),
         )
-
-    endpoint_core_rms, endpoint_ads_hop = _overlay(images[0], images[-1])
-    k = (
-        int(ts_index)
-        if (ts_index is not None and 0 <= int(ts_index) < len(images))
-        else len(images) // 2
     )
-    ts_core_r, _ = _overlay(images[0], images[k], compute_ads_hop=False)
-    ts_core_p, _ = _overlay(images[k], images[-1], compute_ads_hop=False)
-    ts_core_rms = float(max(ts_core_r, ts_core_p))
-
-    mode_vec: np.ndarray | None = None
-    if lowest_mode_cartesian is not None:
-        arr = np.asarray(lowest_mode_cartesian, dtype=float)
-        if arr.shape == (n_total, 3) and np.all(np.isfinite(arr)):
-            mode_vec = arr
-    if mode_vec is None and 0 < k < len(images) - 1:
-        tau = _central_band_tangent(
-            images, k, use_mic=bool(use_mic), n_slab=n_slab_i
-        ).copy()
-        fixed_mask = _fixed_atom_mask(images[k])
-        if n_slab_i > 0:
-            fixed_mask[: min(n_slab_i, n_total)] = True
-        if np.any(fixed_mask):
-            tau[fixed_mask] = 0.0
-        mode_vec = tau
-
-    ts_mode_core_weight: float | None = None
-    ts_mode_adsorbate_weight: float | None = None
-    core_slice = slice(n_slab_i, n_slab_i + n_core)
-    ads_slice = slice(n_slab_i + n_core, n_slab_i + n_core + n_ads)
-    if mode_vec is not None:
-        core_sq = (
-            0.0
-            if freeze_core_geometry
-            else float(np.sum(mode_vec[core_slice] * mode_vec[core_slice]))
-        )
-        ads_sq = float(np.sum(mode_vec[ads_slice] * mode_vec[ads_slice]))
-        denom = core_sq + ads_sq
-        if denom > 1e-15:
-            ts_mode_core_weight = float(core_sq / denom)
-            ts_mode_adsorbate_weight = float(ads_sq / denom)
-        elif freeze_core_geometry:
-            ts_mode_core_weight = 0.0
-            ts_mode_adsorbate_weight = 1.0
-
     eff_target = effective_cluster_adsorbate_target_mode(
         ts_target_mode,
         freeze_core_geometry=freeze_core_geometry,
         param_name="ts_target_mode",
     )
-    surface_aware = _requires_surface_pbc_alignment(images[0], n_slab=n_slab_i)
-    max_core_excursion = max(endpoint_core_rms, ts_core_rms)
-
     all_syms = images[0].get_chemical_symbols()
-    core_syms = all_syms[core_slice]
-    ads_syms = all_syms[ads_slice]
-
-    def _resolve_gates(mode: str, *, freeze: bool = freeze_core_geometry, **kw: Any):
-        return resolve_pair_selection_gates(
-            surface_aware=surface_aware,
-            adsorbate_aware=True,
-            target_mode=mode,
-            freeze_core_geometry=freeze,
-            core_symbols=core_syms,
-            adsorbate_symbols=ads_syms,
-            **kw,
-        )
-
-    _r_cmin, default_reposition_core_cap, default_reposition_ads_floor, _r_amax = (
-        _resolve_gates(
-            "adsorbate_repositioning",
-            pair_core_rms_max="auto",
-            pair_ads_hop_min="auto",
+    repos_core_cap, repos_ads_floor, repos_ads_ceil, restruct_core_floor = (
+        _resolve_mechanism_thresholds(
+            _requires_surface_pbc_alignment(images[0], n_slab=n_slab_i),
+            eff_target,
+            freeze_core_geometry,
+            all_syms[n_slab_i : n_slab_i + n_core],
+            all_syms[n_slab_i + n_core : n_slab_i + n_core + n_ads],
+            (pair_core_rms_min, pair_core_rms_max, pair_ads_hop_min, pair_ads_hop_max),
         )
     )
-    default_restructure_core_floor, *_ = _resolve_gates(
-        "nanoparticle_restructuring", freeze=False, pair_core_rms_min="auto"
-    )
-    if (
-        default_reposition_core_cap is None
-        or default_reposition_ads_floor is None
-        or default_restructure_core_floor is None
-    ):
-        raise SCGORuntimeError(
-            "Auto pair-selection gate resolution returned None for cluster-adsorbate mechanism defaults"
-        )
 
-    _cmin_eff, cmax_eff, amin_eff, amax_eff = _resolve_gates(
-        eff_target,
-        pair_core_rms_min=pair_core_rms_min,
-        pair_core_rms_max=pair_core_rms_max,
-        pair_ads_hop_min=pair_ads_hop_min,
-        pair_ads_hop_max=pair_ads_hop_max,
-    )
-    reposition_core_cap = (
-        float(cmax_eff)
-        if (eff_target == "adsorbate_repositioning" and cmax_eff is not None)
-        else float(default_reposition_core_cap)
-    )
-    reposition_ads_floor = (
-        float(amin_eff)
-        if (eff_target == "adsorbate_repositioning" and amin_eff is not None)
-        else float(default_reposition_ads_floor * _MECHANISM_ADS_FLOOR_SCALE)
-    )
-    reposition_ads_ceiling = (
-        float(amax_eff)
-        if (eff_target == "adsorbate_repositioning" and amax_eff is not None)
-        else None
-    )
-    restructure_core_floor = (
-        float(_cmin_eff)
-        if (eff_target == "nanoparticle_restructuring" and _cmin_eff is not None)
-        else float(default_restructure_core_floor)
-    )
-
-    ads_weight_ok = (
-        ts_mode_adsorbate_weight is None
-        or ts_mode_adsorbate_weight >= _MECHANISM_MIN_ADS_MODE_WEIGHT
-    )
-    core_weight_ok = (
-        ts_mode_core_weight is None
-        or ts_mode_core_weight >= _MECHANISM_MIN_CORE_MODE_WEIGHT
-    )
-
+    max_core_exc = max(ep_core_rms, ts_core_rms)
     is_reposition = (
-        max_core_excursion <= reposition_core_cap
-        and endpoint_ads_hop >= reposition_ads_floor
-        and (
-            reposition_ads_ceiling is None or endpoint_ads_hop <= reposition_ads_ceiling
-        )
-        and ads_weight_ok
+        max_core_exc <= repos_core_cap
+        and ep_ads_hop >= repos_ads_floor
+        and (repos_ads_ceil is None or ep_ads_hop <= repos_ads_ceil)
+        and (w_ads is None or w_ads >= _MECHANISM_MIN_ADS_MODE_WEIGHT)
     )
-    is_restructure = max_core_excursion >= restructure_core_floor and core_weight_ok
+    is_restructure = max_core_exc >= restruct_core_floor and (
+        w_core is None or w_core >= _MECHANISM_MIN_CORE_MODE_WEIGHT
+    )
     if is_reposition and is_restructure:
-        if (
-            ts_mode_core_weight is not None
-            and ts_mode_core_weight >= _MECHANISM_TIE_CORE_MODE_WEIGHT
-        ):
-            ts_mechanism = "nanoparticle_restructuring"
-        else:
-            ts_mechanism = "adsorbate_repositioning"
+        ts_mechanism = (
+            "nanoparticle_restructuring"
+            if (w_core is not None and w_core >= _MECHANISM_TIE_CORE_MODE_WEIGHT)
+            else "adsorbate_repositioning"
+        )
     elif is_reposition:
         ts_mechanism = "adsorbate_repositioning"
     elif is_restructure:
@@ -406,34 +383,205 @@ def classify_cluster_adsorbate_ts_mechanism(
     target_ok = eff_target == "any" or ts_mechanism == eff_target
     target_error: str | None = None
     if not target_ok:
-        w_core_str = (
-            f"{ts_mode_core_weight:.3f}" if ts_mode_core_weight is not None else "n/a"
-        )
-        w_ads_str = (
-            f"{ts_mode_adsorbate_weight:.3f}"
-            if ts_mode_adsorbate_weight is not None
-            else "n/a"
-        )
+        w_core_str = f"{w_core:.3f}" if w_core is not None else "n/a"
+        w_ads_str = f"{w_ads:.3f}" if w_ads is not None else "n/a"
         target_error = (
             f"TS mechanism {ts_mechanism!r} does not match requested "
             f"ts_target_mode={eff_target!r} "
-            f"(endpoint_core_rms={endpoint_core_rms:.3f} A, "
-            f"ts_core_rms={ts_core_rms:.3f} A, "
-            f"endpoint_ads_hop={endpoint_ads_hop:.3f} A, "
-            f"ts_mode_core_weight={w_core_str}, "
-            f"ts_mode_adsorbate_weight={w_ads_str})"
+            f"(endpoint_core_rms={ep_core_rms:.3f} A, ts_core_rms={ts_core_rms:.3f} A, "
+            f"endpoint_ads_hop={ep_ads_hop:.3f} A, "
+            f"ts_mode_core_weight={w_core_str}, ts_mode_adsorbate_weight={w_ads_str})"
         )
 
     return {
         "ts_mechanism": ts_mechanism,
-        "endpoint_core_rms": float(endpoint_core_rms),
-        "endpoint_ads_hop": float(endpoint_ads_hop),
-        "ts_core_rms": float(ts_core_rms),
-        "ts_mode_core_weight": ts_mode_core_weight,
-        "ts_mode_adsorbate_weight": ts_mode_adsorbate_weight,
+        "endpoint_core_rms": ep_core_rms,
+        "endpoint_ads_hop": ep_ads_hop,
+        "ts_core_rms": ts_core_rms,
+        "ts_mode_core_weight": w_core,
+        "ts_mode_adsorbate_weight": w_ads,
         "target_ok": target_ok,
         "target_error": target_error,
     }
+
+
+def _evaluate_ts_hessian(
+    ts_atoms: Atoms,
+    pair_id: Any,
+    n_slab: int,
+    n_mobile: int,
+    eval_fns: tuple[
+        Callable[[list[Atoms]], list[np.ndarray]] | None,
+        Callable[[Atoms], np.ndarray | None] | None,
+    ],
+    gate_opts: tuple[bool, int | None],
+    log: Any | None,
+) -> tuple[np.ndarray | None, np.ndarray | None, str | None]:
+    """Compute analytical or finite-difference TS Hessian and optional base forces."""
+    force_fn, hessian_fn = eval_fns
+    require_saddle, hessian_max_mobile = gate_opts
+    hess: np.ndarray | None = None
+    skip_reason: str | None = None
+    if hessian_fn is not None:
+        try:
+            hess = hessian_fn(ts_atoms)
+        except (SCGOConfigurationError, SCGOValidationError):
+            raise
+        except _HESSIAN_UNAVAILABLE_ERRORS as h_exc:
+            skip_reason = (
+                f"Hessian evaluation unavailable: {type(h_exc).__name__}: {h_exc}"
+            )
+            if log is not None:
+                (log.warning if (require_saddle and force_fn is None) else log.debug)(
+                    "Analytical Hessian unavailable for pair %s (%s); falling back to finite differences if within cap",
+                    pair_id,
+                    h_exc,
+                )
+        except RuntimeError as h_exc:
+            if not is_cuda_oom_error(h_exc):
+                raise
+            release_gpu_memory(logger=log)
+            skip_reason = f"Hessian evaluation failed: {type(h_exc).__name__}: {h_exc}"
+            if log is not None:
+                log.warning(
+                    "Analytical Hessian hit CUDA OOM for pair %s (%s: %s); falling back to finite differences if within cap",
+                    pair_id,
+                    type(h_exc).__name__,
+                    h_exc,
+                )
+
+    has_fix_bonds = bool(extract_fixbondlengths_pairs(ts_atoms))
+    base_forces: np.ndarray | None = (
+        np.asarray(ts_atoms.calc.results["forces"], dtype=float)
+        if (
+            has_fix_bonds
+            and _image_has_cached_forces(ts_atoms)
+            and ts_atoms.calc is not None
+        )
+        else None
+    )
+    if hess is None and force_fn is not None:
+        if hessian_max_mobile is None or n_mobile <= hessian_max_mobile:
+            skip_reason = None
+            if has_fix_bonds and base_forces is None:
+                ffn = force_fn
+
+                def _fused_force_fn(disp_imgs: list[Atoms]) -> list[np.ndarray]:
+                    nonlocal base_forces
+                    all_forces = ffn([ts_atoms, *disp_imgs])
+                    base_forces = all_forces[0]
+                    return all_forces[1:]
+
+                hess = finite_difference_hessian(
+                    ts_atoms, _fused_force_fn, n_slab=n_slab
+                )
+            else:
+                hess = finite_difference_hessian(ts_atoms, force_fn, n_slab=n_slab)
+        else:
+            skip_reason = (
+                f"n_mobile={n_mobile} exceeds hessian_max_mobile={hessian_max_mobile} "
+                "(no analytical Hessian available)"
+            )
+            if log is not None:
+                log.warning("Skipping FD Hessian for pair %s: %s", pair_id, skip_reason)
+    if (
+        hess is not None
+        and has_fix_bonds
+        and base_forces is None
+        and force_fn is not None
+    ):
+        base_forces = force_fn([ts_atoms])[0]
+    return hess, base_forces, skip_reason
+
+
+def _verify_ts_saddle_hessian(
+    result: dict[str, Any],
+    images: list[Atoms],
+    max_energy_idx: int,
+    n_slab: int,
+    eval_fns: tuple[
+        Callable[[list[Atoms]], list[np.ndarray]] | None,
+        Callable[[Atoms], np.ndarray | None] | None,
+    ],
+    gate_opts: tuple[bool, int | None],
+    log: Any | None,
+    mark_failed: Callable[..., None],
+) -> np.ndarray | None:
+    """Compute constrained vibrational spectrum, enforce saddle-order gate, return lowest mode."""
+    ts_atoms = images[max_energy_idx]
+    pair_id = result.get("pair_id")
+    require_saddle = gate_opts[0]
+    n_mobile = len(_mobile_hessian_indices(ts_atoms, n_slab=n_slab))
+    lowest_mode_cart: np.ndarray | None = None
+    skip_reason: str | None = None
+
+    if result.get("status") == "success" and n_mobile > 0:
+        try:
+            hess, base_forces, skip_reason = _evaluate_ts_hessian(
+                ts_atoms, pair_id, n_slab, n_mobile, eval_fns, gate_opts, log
+            )
+            if hess is not None:
+                spec = constrained_vibrational_spectrum(
+                    ts_atoms,
+                    hess,
+                    forces=base_forces,
+                    n_slab=n_slab,
+                    band_images=images,
+                    ts_index=max_energy_idx,
+                )
+                result.update(
+                    {
+                        "n_imaginary_modes": spec["n_imaginary_modes"],
+                        "ts_imaginary_freq_cm": spec["ts_imaginary_freq_cm"],
+                        "ts_mode_tangent_overlap": spec["ts_mode_tangent_overlap"],
+                    }
+                )
+                lowest_mode_cart = spec.get("lowest_mode_cartesian")
+        except (SCGOConfigurationError, SCGOValidationError):
+            raise
+        except _HESSIAN_OUTER_ERRORS as exc:
+            if is_cuda_oom_error(exc):
+                release_gpu_memory(logger=log)
+            skip_reason = f"Hessian evaluation failed: {type(exc).__name__}: {exc}"
+            if log is not None:
+                (log.warning if require_saddle else log.debug)(
+                    "Imaginary-mode count failed for pair %s: %s", pair_id, exc
+                )
+
+    result["saddle_verified"] = is_verified_first_order_saddle(result)
+    if (
+        require_saddle
+        and result.get("status") == "success"
+        and not result["saddle_verified"]
+    ):
+        n_imag = result.get("n_imaginary_modes")
+        if isinstance(n_imag, (int, np.integer)) and not isinstance(n_imag, bool):
+            n_imag_i = int(n_imag)
+            kind = (
+                "local minimum / flat plateau"
+                if n_imag_i == 0
+                else f"higher-order saddle (order {n_imag_i})"
+            )
+            mark_failed(
+                f"Stationary point rejected by saddle-order gate: n_imaginary_modes={n_imag_i} ({kind}); "
+                "expected 1 for a first-order saddle"
+            )
+        else:
+            reason = (
+                "no mobile atoms for Hessian evaluation"
+                if n_mobile == 0
+                else (
+                    "no Hessian or force evaluator supplied"
+                    if eval_fns == (None, None)
+                    else (skip_reason or "Hessian unavailable")
+                )
+            )
+            mark_failed(
+                f"Stationary point rejected by saddle-order gate: imaginary modes could not be verified ({reason}); "
+                "pass require_first_order_saddle=False or raise hessian_max_mobile to override",
+                warn=True,
+            )
+    return lowest_mode_cart
 
 
 def _finalize_neb_result(
@@ -442,25 +590,10 @@ def _finalize_neb_result(
     *,
     logger: Any | None = None,
     neb_cfg: NebRunConfig | None = None,
-    max_spurious_barrier: float | None | _Unset = _UNSET,
     n_slab: int | _Unset = _UNSET,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor
-    | None
-    | _Unset = _UNSET,
     force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None = None,
     hessian_fn: Callable[[Atoms], np.ndarray | None] | None = None,
     system_type: SystemType | None | _Unset = _UNSET,
-    n_core_mobile: int | None | _Unset = _UNSET,
-    n_adsorbate_mobile: int | None | _Unset = _UNSET,
-    use_mic: bool | _Unset = _UNSET,
-    max_lattice_shift: int | _Unset = _UNSET,
-    ts_target_mode: str | None | _Unset = _UNSET,
-    freeze_core_geometry: bool | _Unset = _UNSET,
-    pair_core_rms_min: float | str | None | _Unset = _UNSET,
-    pair_core_rms_max: float | str | None | _Unset = _UNSET,
-    pair_ads_hop_min: float | str | None | _Unset = _UNSET,
-    pair_ads_hop_max: float | str | None | _Unset = _UNSET,
     require_first_order_saddle: bool | None = None,
     hessian_max_mobile: int | None | _Unset = _UNSET,
 ) -> None:
@@ -479,33 +612,23 @@ def _finalize_neb_result(
     Raises:
         SCGORuntimeError: If no image energy could be read.
     """
-    local_vars = locals()
-    mech_kwargs = (
-        neb_cfg.to_mechanism_kwargs()
+    mech_kwargs: dict[str, Any] = (
+        neb_cfg.to_mechanism_kwargs() if neb_cfg is not None else {}
+    )
+    if not isinstance(n_slab, _Unset):
+        mech_kwargs["n_slab"] = n_slab
+    if not isinstance(system_type, _Unset):
+        mech_kwargs["system_type"] = system_type
+    eff_n_slab = int(mech_kwargs.get("n_slab", 0))
+    eff_max_spurious_barrier = (
+        neb_cfg.neb_max_spurious_barrier
         if neb_cfg is not None
-        else dict(_MECH_KWARG_DEFAULTS)
+        else MAX_SPURIOUS_NEB_BARRIER_EV
     )
-    for k in _MECH_KWARG_DEFAULTS:
-        if not isinstance(local_vars[k], _Unset):
-            mech_kwargs[k] = local_vars[k]
-    eff_n_slab = int(mech_kwargs["n_slab"])
-    eff_max_spurious_barrier: float | None = (
-        max_spurious_barrier
-        if not isinstance(max_spurious_barrier, _Unset)
-        else (
-            neb_cfg.neb_max_spurious_barrier
-            if neb_cfg is not None
-            else MAX_SPURIOUS_NEB_BARRIER_EV
-        )
+    eff_connectivity_factor = (
+        neb_cfg.connectivity_factor if neb_cfg is not None else None
     )
-    eff_connectivity_factor: (
-        ConnectivityFactorInput | NormalizedConnectivityFactor | None
-    ) = (
-        connectivity_factor
-        if not isinstance(connectivity_factor, _Unset)
-        else (neb_cfg.connectivity_factor if neb_cfg is not None else None)
-    )
-    eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
+    eff_require_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
         neb_cfg, require_first_order_saddle, hessian_max_mobile
     )
 
@@ -518,50 +641,51 @@ def _finalize_neb_result(
         if logger is not None:
             (logger.warning if warn else logger.debug)("Pair %s: %s", pair_id, msg)
 
-    result["reactant_structure"] = copy_atoms(images[0])
-    result["product_structure"] = copy_atoms(images[-1])
-    result["n_imaginary_modes"] = None
-    result["saddle_verified"] = False
-    result["ts_imaginary_freq_cm"] = None
-    result["ts_mode_tangent_overlap"] = None
+    result.update(
+        {
+            "reactant_structure": copy_atoms(images[0]),
+            "product_structure": copy_atoms(images[-1]),
+            "n_imaginary_modes": None,
+            "saddle_verified": False,
+            "ts_imaginary_freq_cm": None,
+            "ts_mode_tangent_overlap": None,
+        }
+    )
 
-    band_energies: list[float] = [
-        float(_image_potential_energy(atoms)) for atoms in images
-    ]
-
+    band_energies = [float(_image_potential_energy(atoms)) for atoms in images]
     if not all(np.isfinite(band_energies)):
         _mark_failed(f"Non-finite band energy encountered after NEB for pair {pair_id}")
-        result["fidelity_single_step"] = None
-        result["fidelity_energy_at_bond_change"] = None
-        for key in TS_MECHANISM_KEYS:
-            result[key] = None
+        result.update(
+            {
+                "fidelity_single_step": None,
+                "fidelity_energy_at_bond_change": None,
+                **dict.fromkeys(TS_MECHANISM_KEYS),
+            }
+        )
         return
 
-    # Use band endpoint energies consistently so TS and endpoint energies come
-    # from the same calculator/precision (avoiding float64-GO vs float32-NEB drift).
-    reactant_energy = float(band_energies[0])
-    product_energy = float(band_energies[-1])
-    result["reactant_energy"] = reactant_energy
-    result["product_energy"] = product_energy
-
+    reactant_energy, product_energy = float(band_energies[0]), float(band_energies[-1])
     max_energy_idx = int(np.argmax(band_energies))
     ts_energy = float(band_energies[max_energy_idx])
     ts_atoms = images[max_energy_idx]
     barrier_height = ts_energy - min(reactant_energy, product_energy)
 
-    result["transition_state"] = copy_atoms(ts_atoms)
-    result["ts_energy"] = ts_energy
-    result["ts_image_index"] = int(max_energy_idx)
-    result["barrier_height"] = barrier_height
-    result["barrier_forward"] = ts_energy - reactant_energy
-    result["barrier_reverse"] = ts_energy - product_energy
+    result.update(
+        {
+            "reactant_energy": reactant_energy,
+            "product_energy": product_energy,
+            "transition_state": copy_atoms(ts_atoms),
+            "ts_energy": ts_energy,
+            "ts_image_index": max_energy_idx,
+            "barrier_height": barrier_height,
+            "barrier_forward": ts_energy - reactant_energy,
+            "barrier_reverse": ts_energy - product_energy,
+        }
+    )
 
-    endpoint_ts = max_energy_idx == 0 or max_energy_idx == len(images) - 1
-    # Match pre-NEB IDPP gate: absurd barriers are discontinuous / unphysical.
-    if endpoint_ts:
+    if max_energy_idx == 0 or max_energy_idx == len(images) - 1:
         _mark_failed(
-            f"Highest-energy image is an endpoint (image {max_energy_idx}); "
-            "no interior saddle found"
+            f"Highest-energy image is an endpoint (image {max_energy_idx}); no interior saddle found"
         )
     elif (
         eff_max_spurious_barrier is not None
@@ -569,8 +693,7 @@ def _finalize_neb_result(
     ):
         _mark_failed(
             f"NEB barrier {barrier_height:.3f} eV exceeds "
-            f"neb_max_spurious_barrier={eff_max_spurious_barrier:.3f} eV "
-            "(likely discontinuous path)"
+            f"neb_max_spurious_barrier={eff_max_spurious_barrier:.3f} eV (likely discontinuous path)"
         )
     else:
         result["status"] = "success" if result.get("neb_converged") else "failed"
@@ -584,156 +707,16 @@ def _finalize_neb_result(
     result["fidelity_single_step"] = single_step
     result["fidelity_energy_at_bond_change"] = energy_at_bond
 
-    mobile_idx = _mobile_hessian_indices(ts_atoms, n_slab=eff_n_slab)
-    n_mobile = len(mobile_idx)
-    lowest_mode_cart: np.ndarray | None = None
-    hessian_skip_reason: str | None = None
-    if result.get("status") == "success" and n_mobile > 0:
-        try:
-            hess: np.ndarray | None = None
-            if hessian_fn is not None:
-                try:
-                    hess = hessian_fn(ts_atoms)
-                except (SCGOConfigurationError, SCGOValidationError):
-                    raise
-                except _HESSIAN_UNAVAILABLE_ERRORS as h_exc:  # fall back to FD
-                    hessian_skip_reason = f"Hessian evaluation unavailable: {type(h_exc).__name__}: {h_exc}"
-                    if logger is not None:
-                        log_fn = (
-                            logger.warning
-                            if (eff_require_first_order_saddle and force_fn is None)
-                            else logger.debug
-                        )
-                        log_fn(
-                            "Analytical Hessian unavailable for pair %s (%s); "
-                            "falling back to finite differences if within cap",
-                            pair_id,
-                            h_exc,
-                        )
-                except RuntimeError as h_exc:  # fall back to FD on CUDA OOM only
-                    if not is_cuda_oom_error(h_exc):
-                        raise
-                    release_gpu_memory(logger=logger)
-                    hessian_skip_reason = (
-                        f"Hessian evaluation failed: {type(h_exc).__name__}: {h_exc}"
-                    )
-                    if logger is not None:
-                        logger.warning(
-                            "Analytical Hessian hit CUDA OOM for pair %s (%s: %s); "
-                            "falling back to finite differences if within cap",
-                            pair_id,
-                            type(h_exc).__name__,
-                            h_exc,
-                        )
-            has_fix_bonds = bool(extract_fixbondlengths_pairs(ts_atoms))
-            base_forces: np.ndarray | None = (
-                np.asarray(ts_atoms.calc.results["forces"], dtype=float)
-                if (
-                    has_fix_bonds
-                    and _image_has_cached_forces(ts_atoms)
-                    and ts_atoms.calc is not None
-                )
-                else None
-            )
-            if hess is None and force_fn is not None:
-                if eff_hessian_max_mobile is None or n_mobile <= eff_hessian_max_mobile:
-                    hessian_skip_reason = None
-                    ffn = force_fn
-                    if has_fix_bonds and base_forces is None:
-
-                        def _fused_force_fn(disp_imgs: list[Atoms]) -> list[np.ndarray]:
-                            nonlocal base_forces
-                            all_forces = ffn([ts_atoms, *disp_imgs])
-                            base_forces = all_forces[0]
-                            return all_forces[1:]
-
-                        hess = finite_difference_hessian(
-                            ts_atoms, _fused_force_fn, n_slab=eff_n_slab
-                        )
-                    else:
-                        hess = finite_difference_hessian(
-                            ts_atoms, ffn, n_slab=eff_n_slab
-                        )
-                else:
-                    hessian_skip_reason = (
-                        f"n_mobile={n_mobile} exceeds "
-                        f"hessian_max_mobile={eff_hessian_max_mobile} "
-                        "(no analytical Hessian available)"
-                    )
-                    if logger is not None:
-                        logger.warning(
-                            "Skipping FD Hessian for pair %s: %s",
-                            pair_id,
-                            hessian_skip_reason,
-                        )
-            if hess is not None:
-                if has_fix_bonds and base_forces is None and force_fn is not None:
-                    base_forces = force_fn([ts_atoms])[0]
-                spec = constrained_vibrational_spectrum(
-                    ts_atoms,
-                    hess,
-                    forces=base_forces,
-                    n_slab=eff_n_slab,
-                    band_images=images,
-                    ts_index=max_energy_idx,
-                )
-                result["n_imaginary_modes"] = spec["n_imaginary_modes"]
-                result["ts_imaginary_freq_cm"] = spec["ts_imaginary_freq_cm"]
-                result["ts_mode_tangent_overlap"] = spec["ts_mode_tangent_overlap"]
-                lowest_mode_cart = spec.get("lowest_mode_cartesian")
-        except (SCGOConfigurationError, SCGOValidationError):
-            raise
-        except _HESSIAN_OUTER_ERRORS as exc:
-            if is_cuda_oom_error(exc):
-                release_gpu_memory(logger=logger)
-            hessian_skip_reason = (
-                f"Hessian evaluation failed: {type(exc).__name__}: {exc}"
-            )
-            if logger is not None:
-                log_fn = (
-                    logger.warning if eff_require_first_order_saddle else logger.debug
-                )
-                log_fn(
-                    "Imaginary-mode count failed for pair %s: %s",
-                    pair_id,
-                    exc,
-                )
-
-    result["saddle_verified"] = is_verified_first_order_saddle(result)
-    if (
-        eff_require_first_order_saddle
-        and result.get("status") == "success"
-        and not result["saddle_verified"]
-    ):
-        n_imag = result.get("n_imaginary_modes")
-        if isinstance(n_imag, (int, np.integer)) and not isinstance(n_imag, bool):
-            n_imag_i = int(n_imag)
-            kind = (
-                "local minimum / flat plateau"
-                if n_imag_i == 0
-                else f"higher-order saddle (order {n_imag_i})"
-            )
-            _mark_failed(
-                "Stationary point rejected by saddle-order gate: "
-                f"n_imaginary_modes={n_imag_i} ({kind}); expected 1 for a first-order saddle"
-            )
-        else:
-            reason = (
-                "no mobile atoms for Hessian evaluation"
-                if n_mobile == 0
-                else (
-                    "no Hessian or force evaluator supplied"
-                    if (hessian_fn is None and force_fn is None)
-                    else (hessian_skip_reason or "Hessian unavailable")
-                )
-            )
-            _mark_failed(
-                "Stationary point rejected by saddle-order gate: "
-                f"imaginary modes could not be verified ({reason}); "
-                "pass require_first_order_saddle=False or raise "
-                "hessian_max_mobile to override",
-                warn=True,
-            )
+    lowest_mode_cart = _verify_ts_saddle_hessian(
+        result,
+        images,
+        max_energy_idx,
+        eff_n_slab,
+        (force_fn, hessian_fn),
+        (eff_require_saddle, eff_hessian_max_mobile),
+        logger,
+        _mark_failed,
+    )
 
     mech = classify_cluster_adsorbate_ts_mechanism(
         images,

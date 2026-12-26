@@ -1910,7 +1910,7 @@ def build_torchsim_fixbondlengths_from_ase_batch(
 ) -> TorchSimFixBondLengths | None:
     """Map per-structure ASE ``FixBondLengths`` to one global TorchSim constraint.
 
-    Mirrors :func:`~scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch`: torch-sim does not
+    Mirrors :func:`build_torchsim_fixatoms_from_ase_batch`: torch-sim does not
     read ``atoms.constraints`` so SCGO builds the TorchSim constraint explicitly
     and attaches it to the ``SimState`` before calling ``ts.optimize``.
 

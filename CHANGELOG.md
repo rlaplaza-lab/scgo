@@ -790,7 +790,13 @@
     cached ``DiversityScorer`` reference sums and bond scales, avoided
     non-periodic MIC matrices and redundant key sorts in ``comparators``,
     unified runner preambles, and consolidated/tightened the test suite
-    (including unified parametrized GPU MLIP smoke tests).
+    (including unified parametrized GPU MLIP smoke tests); decomposed
+    high-cyclomatic-complexity orchestrators (``run_transition_state_search``,
+    ``bh_go``, ``ga_go``, ``select_structure_pairs``, ``run_trials``,
+    ``interpolate_path``, ``constrained_vibrational_spectrum``,
+    ``_relax_batch_once``, ``_finalize_neb_result``,
+    ``create_mutation_operators``, and ``_align_matched_reps``) into focused
+    helpers and removed 26 unused/never-passed private parameters.
 - **Template initialization robustness (`templates.py`, `symmetry_templates.py`, `initializers.py`)**:
   - Preserved coordination-balanced surface/core alloy placement and
     ``[s_min, s_max]`` rescaling in ``_adjust_template_to_target`` instead of

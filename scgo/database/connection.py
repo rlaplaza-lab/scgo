@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -236,7 +236,6 @@ def _apply_scgo_sqlite_settings(
     wal_mode: bool | None,
     cache_size_mb: int,
     close_after: bool,
-    on_open: Callable[[sqlite3.Connection], None] | None = None,
 ) -> None:
     """Open ASE backend, apply SCGO SQLite settings, optionally close afterward."""
     backend = getattr(da, "c", None)
@@ -261,8 +260,6 @@ def _apply_scgo_sqlite_settings(
             cache_size_mb=cache_size_mb,
             wal_active=wal_active,
         )
-        if on_open is not None:
-            on_open(conn)
     except BaseException:
         failed = True
         raise
@@ -343,7 +340,6 @@ def _open_data_connection(
     wal_mode: bool | None = None,
     cache_size_mb: int = DEFAULT_SQLITE_CACHE_SIZE_MB,
     close_after: bool = False,
-    on_open: Callable[[sqlite3.Connection], None] | None = None,
 ) -> DataConnection:
     """Open a :class:`~ase_ga.data.DataConnection` and apply SCGO SQLite settings."""
     da = DataConnection(str(db_path))
@@ -353,7 +349,6 @@ def _open_data_connection(
         wal_mode=wal_mode,
         cache_size_mb=cache_size_mb,
         close_after=close_after,
-        on_open=on_open,
     )
     return da
 

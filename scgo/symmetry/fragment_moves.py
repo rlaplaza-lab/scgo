@@ -90,7 +90,6 @@ def _solve_clash_free_linear_step(
     min_rms: float = _MIN_CORE_RMS,
     max_t: float = 1.0,
     prefer_max: bool = True,
-    rng: Generator | None = None,
 ) -> float | None:
     """Analytical 1D step ``t in [t_rms, max_t]`` satisfying ``||x0_ij + t v_ij|| >= d_min,ij``."""
     n = len(zs)
@@ -153,10 +152,7 @@ def _solve_clash_free_linear_step(
 
     if not allowed:
         return None
-    if prefer_max or rng is None:
-        return float(allowed[-1][1])
-    seg_lo, seg_hi = allowed[int(rng.integers(len(allowed)))]
-    return float(rng.uniform(seg_lo, seg_hi))
+    return float(allowed[-1][1])
 
 
 def _solve_reconstructed_rep_step(
@@ -170,7 +166,6 @@ def _solve_reconstructed_rep_step(
     clash_ratio: float,
     min_rms: float = _MIN_CORE_RMS,
     max_t: float | None = 1.0,
-    prefer_max: bool = True,
 ) -> np.ndarray | None:
     """Solve clash-free affine step in full core coordinates toward ``target_rep_pos``."""
     base_reps = pos[list(reps)]
@@ -203,7 +198,6 @@ def _solve_reconstructed_rep_step(
         clash_ratio=clash_ratio,
         min_rms=min_rms,
         max_t=eff_max_t,
-        prefer_max=prefer_max,
     )
     if t_star is None:
         return None

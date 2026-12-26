@@ -114,8 +114,6 @@ def _default_surface_system_config(
     slab: Atoms,
     name: str,
     *,
-    adsorption_height_min: float | None = None,
-    adsorption_height_max: float | None = None,
     structure_connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor,
     defect_bias_probability: float = 0.0,
@@ -125,8 +123,6 @@ def _default_surface_system_config(
     return SurfaceSystemConfig(
         slab=slab,
         name=name,
-        adsorption_height_min=adsorption_height_min,
-        adsorption_height_max=adsorption_height_max,
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=n_relax_top_slab_layers,
         comparator_use_mic=True,
@@ -136,14 +132,11 @@ def _default_surface_system_config(
     )
 
 
-def _central_atom_index(atoms: Atoms, *, surface_normal_axis: int = 2) -> int:
+def _central_atom_index(atoms: Atoms) -> int:
     """Index of the atom closest to the in-plane cell center in Cartesian distance."""
     scaled = atoms.get_scaled_positions(wrap=True)
-    in_plane = [i for i in range(3) if i != surface_normal_axis]
-    pts = scaled[:, in_plane]
-    cart_deltas = (pts - 0.5) @ np.asarray(atoms.cell, dtype=float)[in_plane]
-    dist2 = np.sum(cart_deltas**2, axis=1)
-    return int(np.argmin(dist2))
+    cart_deltas = (scaled[:, :2] - 0.5) @ np.asarray(atoms.cell, dtype=float)[:2]
+    return int(np.argmin(np.sum(cart_deltas**2, axis=1)))
 
 
 def build_graphene_slab(

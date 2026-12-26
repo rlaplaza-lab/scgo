@@ -243,8 +243,7 @@ def validate_safe_path_segment(value: Any, label: str) -> str:
     stripped = value.strip()
     if (
         not stripped
-        or stripped == "."
-        or ".." in value
+        or stripped in {".", ".."}
         or "/" in value
         or "\\" in value
         or "\x00" in value

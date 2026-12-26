@@ -201,7 +201,7 @@ def _patch_bare_relaxer_env(
 ) -> None:
     relaxer._ts = fake_ts
     monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
+        "scgo.calculators.torchsim_constraints.build_torchsim_fixatoms_from_ase_batch",
         lambda *_a, **_k: None,
     )
 

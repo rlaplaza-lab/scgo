@@ -2387,13 +2387,18 @@ def test_select_structure_pairs_and_classify_mechanism_discriminate_hop_vs_restr
         product_energy=-9.8,
     )
     res["neb_converged"] = True
+    from scgo.utils.ts_runner_kwargs import resolve_ts_neb_knobs
+
     _finalize_neb_result(
         res,
         hop_band,
-        n_core_mobile=5,
-        n_adsorbate_mobile=2,
-        system_type="gas_cluster_adsorbate",
-        ts_target_mode="nanoparticle_restructuring",
+        neb_cfg=NebRunConfig.from_resolved_knobs(
+            resolve_ts_neb_knobs("gas_cluster_adsorbate", {}),
+            system_type="gas_cluster_adsorbate",
+            n_core_mobile=5,
+            n_adsorbate_mobile=2,
+            ts_target_mode="nanoparticle_restructuring",
+        ),
         require_first_order_saddle=False,
     )
     assert res["status"] == "failed" and res["neb_converged"] is False
