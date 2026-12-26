@@ -19,6 +19,7 @@ from scgo.system_types import (
     StructureValidationPolicy,
     SystemType,
     get_system_policy,
+    resolve_mobile_composition,
     uses_surface,
     validate_composition_against_adsorbate,
     validate_minimum_structure,
@@ -67,11 +68,19 @@ def _resolve_validated_core_ads(
     allow_empty_ads: bool = False,
 ) -> tuple[list[str], list[str], list[int]] | None:
     """Validate and unpack ``(core_symbols, ads_symbols, fragment_lengths)``."""
-    if not get_system_policy(system_type).has_adsorbate or adsorbate_definition is None:
+    policy = get_system_policy(system_type)
+    if not policy.has_adsorbate or adsorbate_definition is None:
         return None
-    core_list, ads_list = validate_composition_against_adsorbate(
-        composition, adsorbate_definition, context=context
-    )
+    if policy.slab_is_search_target and not adsorbate_definition.core_symbols:
+        _, reconciled = resolve_mobile_composition(
+            composition, adsorbate_definition, context=context
+        )
+        core_list = list(reconciled.core_symbols)
+        ads_list = list(reconciled.adsorbate_symbols)
+    else:
+        core_list, ads_list = validate_composition_against_adsorbate(
+            composition, adsorbate_definition, context=context
+        )
     if not allow_empty_ads and len(ads_list) == 0:
         return None
     if not allow_empty_core and len(core_list) == 0:
