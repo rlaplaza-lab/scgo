@@ -202,6 +202,7 @@ def _pythagorean_site_height_bounds(
         ceiling = max(raw_pair_bounds[int(j)][1] for j in coord)
         return _intersect_height_window(floor, ceiling, cfg_min, cfg_max)
 
+    n_unit = normalize_or(cand.normal)
     floors: list[float] = []
     ceils: list[float] = []
     for j_raw in coord:
@@ -209,20 +210,27 @@ def _pythagorean_site_height_bounds(
         r_j = float(dists[j])
         d_min_j, d_max_j = raw_pair_bounds[j]
         d_ceil_3d_j = max(d_min_j, BOND_REPAIR_INSET * d_max_j)
-        floor_j = float(
-            np.sqrt(
-                max(
-                    (_PYTHAGOREAN_FLOOR_SCALE * d_min_j) ** 2,
-                    d_min_j * d_min_j - r_j * r_j,
-                )
-            )
+        delta_j = cand.anchor - site_pos[j]
+        # Account for non-orthogonal offset along ``normal`` (e.g. concave edges)
+        # when ``cand.anchor`` and ``site_pos[j]`` are in the same periodic image.
+        z_j = (
+            float(np.dot(delta_j, n_unit))
+            if abs(float(np.linalg.norm(delta_j)) - r_j) < 1e-3
+            else 0.0
         )
+        r_perp_sq = max(0.0, r_j * r_j - z_j * z_j)
+        h_min_exact = (
+            -z_j + float(np.sqrt(d_min_j * d_min_j - r_perp_sq))
+            if r_perp_sq < d_min_j * d_min_j
+            else 0.0
+        )
+        floor_j = max(_PYTHAGOREAN_FLOOR_SCALE * d_min_j, h_min_exact)
         floors.append(floor_j)
-        if r_j < d_ceil_3d_j:
-            ceil_j = float(
-                np.sqrt(max(floor_j * floor_j, d_ceil_3d_j * d_ceil_3d_j - r_j * r_j))
-            )
-            ceils.append(ceil_j)
+        if r_perp_sq < d_ceil_3d_j * d_ceil_3d_j:
+            ceil_raw = -z_j + float(np.sqrt(d_ceil_3d_j * d_ceil_3d_j - r_perp_sq))
+            ceil_hard = -z_j + float(np.sqrt(d_max_j * d_max_j - r_perp_sq))
+            if ceil_hard >= floor_j:
+                ceils.append(max(floor_j, ceil_raw))
     if not ceils:
         # Lateral radius exceeds every coordinating atom's 3D covalent bond ceiling.
         return None
