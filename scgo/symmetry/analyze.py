@@ -62,23 +62,6 @@ def resolve_core_bounds(
     return n_slab_i, core_end
 
 
-def extract_cluster_core(
-    atoms: Atoms,
-    *,
-    n_slab: int = 0,
-    n_core: int | None = None,
-    adsorbate_definition: AdsorbateDefinition | None = None,
-) -> Atoms:
-    """Return a copy of the cluster-core atoms only."""
-    start, end = resolve_core_bounds(
-        atoms,
-        n_slab=n_slab,
-        n_core=n_core,
-        adsorbate_definition=adsorbate_definition,
-    )
-    return atoms[start:end].copy()
-
-
 def _atomic_numbers_from_atoms(core: Atoms) -> list[int]:
     zs: list[int] = []
     for raw in core.get_atomic_numbers():

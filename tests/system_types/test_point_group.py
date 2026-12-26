@@ -14,7 +14,6 @@ from scgo.metadata.atoms import get_tag
 from scgo.symmetry.analyze import (
     analyze_cluster_symmetry,
     analyze_positions,
-    extract_cluster_core,
     molsymm_analysis_for_core,
 )
 from scgo.symmetry.metadata import (
@@ -93,18 +92,6 @@ def test_enforce_exact_only_for_gas_cluster() -> None:
     assert enforce_exact_symmetry("gas_cluster")
     assert not enforce_exact_symmetry("surface_cluster")
     assert not enforce_exact_symmetry("gas_cluster_adsorbate")
-
-
-def test_core_extraction_ignores_slab_and_ads() -> None:
-    slab = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
-    core = Atoms(
-        "Pt4",
-        positions=[[0, 0, 3], [2, 0, 3], [0, 2, 3], [2, 2, 3]],
-    )
-    ads = Atoms("O", positions=[[1, 1, 5]])
-    extracted = extract_cluster_core(slab + core + ads, n_slab=2, n_core=4)
-    assert len(extracted) == 4
-    assert extracted.get_chemical_symbols() == ["Pt", "Pt", "Pt", "Pt"]
 
 
 def test_reconstruct_round_trip() -> None:
@@ -410,9 +397,10 @@ def test_analyze_and_symmetrize_reject_nonfinite_and_invalid_tol() -> None:
         symmetrize_cluster_core(nan_atoms, point_group="Dinfh")
 
 
-def test_decode_point_group_subgroups_tuple_and_whitespace() -> None:
-    assert decode_point_group_subgroups(("C1", " C2v ", "")) == ["C1", "C2v"]
+def test_decode_point_group_subgroups_whitespace() -> None:
     assert decode_point_group_subgroups(" C1 , Cs , C2v ") == ["C1", "Cs", "C2v"]
+    assert decode_point_group_subgroups("") == []
+    assert decode_point_group_subgroups(None) == []
 
 
 def test_symmetrize_escalates_past_incomplete_order_boundary() -> None:

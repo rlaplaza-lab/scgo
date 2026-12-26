@@ -24,24 +24,13 @@ from tests.constants import (
 from tests.helpers import (
     assert_nn_distances_in_band,
     assert_ts_result_valid,
+    pt3_triangle,
     ts_band_is_barrierless_endpoint,
     ts_result_degraded_reason,
 )
 from tests.helpers import (
     oh_template as _oh_template,
 )
-
-
-def _pt3_triangle() -> Atoms:
-    return Atoms(
-        "Pt3",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.5, 0.0, 0.0],
-            [1.25, 2.165, 0.0],
-        ],
-        pbc=False,
-    )
 
 
 def test_pt2_bond_length_at_emt_minimum() -> None:
@@ -61,7 +50,7 @@ def test_pt3_nn_distances_after_init(rng) -> None:
 
 
 def test_oh_placement_height_within_bounds() -> None:
-    core = _pt3_triangle()
+    core = pt3_triangle()
     frag = _oh_template()
     cfg = ClusterAdsorbateConfig(max_placement_attempts=200)
     rng = default_rng(42)

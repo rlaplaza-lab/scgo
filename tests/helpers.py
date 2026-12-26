@@ -109,6 +109,30 @@ def pt4_td_atoms() -> Atoms:
     )
 
 
+def pt3_triangle(
+    bond_length: float = 2.5, *, cell: float | None = None, height: float | None = None
+) -> Atoms:
+    """Equilateral-ish Pt3 triangle in the xy plane."""
+    h = height if height is not None else bond_length * 0.866
+    pos = [[0.0, 0.0, 0.0], [bond_length, 0.0, 0.0], [0.5 * bond_length, h, 0.0]]
+    kwargs: dict[str, Any] = {"positions": pos, "pbc": False}
+    if cell is not None:
+        kwargs["cell"] = [cell, cell, cell]
+    return Atoms("Pt3", **kwargs)
+
+
+def planar_co4_square() -> Atoms:
+    """Planar Co4 square in the yz plane at covalent bond spacing."""
+    from ase.data import atomic_numbers, covalent_radii
+
+    s = 2.0 * float(covalent_radii[atomic_numbers["Co"]]) / np.sqrt(2.0)
+    return Atoms(
+        "Co4",
+        positions=[[0.0, -s, 0.0], [0.0, 0.0, -s], [0.0, s, 0.0], [0.0, 0.0, s]],
+        pbc=False,
+    )
+
+
 def build_layered_slab(n_per_layer: int = 2, n_layers: int = 3) -> Atoms:
     """Minimal layered C/N slab for slab-search and dedup-geometry tests."""
     pos = np.zeros((n_per_layer * n_layers, 3))

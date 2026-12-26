@@ -35,7 +35,6 @@ __all__ = [
     "displace_core_representatives_along_free_axes",
     "enforce_exact_symmetry",
     "exchange_core_fragments",
-    "extract_cluster_core",
     "is_symmetry_broken",
     "mutate_core_fragment",
     "mutate_core_operators",
@@ -126,7 +125,6 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "scgo.symmetry.fragment_moves",
         "exchange_core_fragments",
     ),
-    "extract_cluster_core": ("scgo.symmetry.analyze", "extract_cluster_core"),
     "is_symmetry_broken": ("scgo.symmetry.metadata", "is_symmetry_broken"),
     "mutate_core_fragment": ("scgo.symmetry.fragment_moves", "mutate_core_fragment"),
     "mutate_core_operators": (

@@ -35,7 +35,7 @@ from scgo.initialization.geometry_helpers import (
 from scgo.initialization.initializers import compute_cell_side
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
-from tests.helpers import create_paired_rngs
+from tests.helpers import create_paired_rngs, planar_co4_square
 
 
 class TestComputeBondDistanceParams:
@@ -750,21 +750,6 @@ def _linear_co4() -> Atoms:
     return Atoms("Co4", positions=[[0.0, 0.0, i * a] for i in range(4)], pbc=False)
 
 
-def _planar_co4_square() -> Atoms:
-    a = _co_bond()
-    s = a / np.sqrt(2.0)
-    return Atoms(
-        "Co4",
-        positions=[
-            [0.0, -s, 0.0],
-            [0.0, 0.0, -s],
-            [0.0, s, 0.0],
-            [0.0, 0.0, s],
-        ],
-        pbc=False,
-    )
-
-
 def _center_in_vacuum(atoms: Atoms) -> Atoms:
     out = atoms.copy()
     side = compute_cell_side(["Co"] * len(out), vacuum=8.0)
@@ -777,7 +762,7 @@ def _center_in_vacuum(atoms: Atoms) -> Atoms:
 def test_linear_and_planar_extent() -> None:
     """Linear and planar clusters resolve 1D/2D extent classifications and vertices."""
     linear = _linear_co4()
-    planar = _planar_co4_square()
+    planar = planar_co4_square()
     linear_extent = resolve_cluster_extent(linear.get_positions())
     assert linear_extent.kind == "linear"
     assert _classify_seed_geometry(linear) == "linear"

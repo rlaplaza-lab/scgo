@@ -79,11 +79,6 @@ from tests.helpers import (
 )
 
 
-def _stamp_init_test_db(db_path: str | Path) -> None:
-    """Mark raw ASE-DB test files as SCGO databases for candidate discovery."""
-    stamp_db(db_path)
-
-
 def _discovery_db_path(
     tmp_path: Path, formula_hint: str, filename: str = "cluster.db"
 ) -> Path:
@@ -233,16 +228,7 @@ class TestCacheBehavior:
         """Database cache hits on unchanged file and invalidates on file modification."""
         from scgo.initialization import candidate_discovery as cd_mod
 
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(
-                pt2,
-                relaxed=True,
-                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-                gaid=1,
-            )
-        _stamp_init_test_db(db_path)
+        db_path = write_minima_db(tmp_path / "test.db", [(pt2_atoms.copy(), 10.0)])
 
         load_calls = 0
         real_load = cd_mod._load_candidates_from_file
@@ -257,36 +243,25 @@ class TestCacheBehavior:
 
         _, entries1 = _load_db_candidates(str(db_path))
         _, entries2 = _load_db_candidates(str(db_path))
-        assert len(entries1) == 1
-        assert len(entries2) == 1
-        assert load_calls == 1
+        assert len(entries1) == 1 and len(entries2) == 1 and load_calls == 1
 
-        # Modify DB file (add a second final candidate + advance mtime)
-        with connect(str(db_path)) as db:
-            pt2_b = pt2_atoms.copy()
-            pt2_b.positions[1, 0] += 0.3
-            db.write(
-                pt2_b,
-                relaxed=True,
-                key_value_pairs={"raw_score": -11.0, "final_unique_minimum": True},
-                gaid=2,
-            )
+        # Modify DB file (append a second final candidate + advance mtime)
+        pt2_b = pt2_atoms.copy()
+        pt2_b.positions[1, 0] += 0.3
+        write_minima_db(db_path, [(pt2_b, 11.0)])
         future = time.time() + 2.0
         os.utime(db_path, (future, future))
 
         _, entries3 = _load_db_candidates(str(db_path))
-        assert len(entries3) == 2
-        assert load_calls == 2
+        assert len(entries3) == 2 and load_calls == 2
 
     def test_load_candidates_from_file_primary_failure_propagates(
         self, tmp_path, monkeypatch, pt2_atoms
     ):
         """Unexpected extractor failures propagate to the caller."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
+        db_path = write_minima_db(
+            tmp_path / "test.db", [(pt2_atoms.copy(), 10.0)], final=False
+        )
 
         def _bad_extract(*_args, **_kwargs):
             raise AttributeError("simulated DB internals error")
@@ -305,11 +280,9 @@ class TestCacheBehavior:
         self, tmp_path, monkeypatch, pt2_atoms
     ):
         """When extraction raises sqlite3 errors, return empty list."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
+        db_path = write_minima_db(
+            tmp_path / "test.db", [(pt2_atoms.copy(), 10.0)], final=False
+        )
 
         def _bad_extract(*_args, **_kwargs):
             raise sqlite3.OperationalError("simulated DB error")
@@ -320,8 +293,7 @@ class TestCacheBehavior:
             raising=True,
         )
 
-        entries = _load_candidates_from_file(str(db_path))
-        assert entries == []
+        assert _load_candidates_from_file(str(db_path)) == []
 
     def test_candidate_discovery_matches_extract_minima(self, tmp_path, pt2_atoms):
         """Initialization discovery and extract_minima_from_database_file agree.
@@ -351,7 +323,7 @@ class TestCacheBehavior:
             db.write(
                 non_final, relaxed=True, key_value_pairs={"raw_score": -7.0}, gaid=3
             )
-        _stamp_init_test_db(db_path)
+        stamp_db(db_path)
 
         # Default require_final=True matches extract_minima_from_database_file default
         extracted_final = extract_minima_from_database_file(
@@ -379,16 +351,9 @@ class TestCacheBehavior:
         """Composition cache reuses results on repeat query and isolates cached atoms."""
         from scgo.initialization import candidate_discovery as cd_mod
 
-        db_path = _discovery_db_path(tmp_path, "Pt2")
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(
-                pt2,
-                relaxed=True,
-                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-                gaid=1,
-            )
-        _stamp_init_test_db(db_path)
+        db_path = write_minima_db(
+            _discovery_db_path(tmp_path, "Pt2"), [(pt2_atoms.copy(), 10.0)]
+        )
 
         db_loads = 0
         real_load_db = cd_mod._load_db_candidates
@@ -405,8 +370,7 @@ class TestCacheBehavior:
         candidates1, _ = _discover_all_candidates(
             target1, str(db_path), include_exact=False
         )
-        assert "Pt2" in candidates1 and len(candidates1["Pt2"]) == 1
-        assert db_loads == 1
+        assert "Pt2" in candidates1 and len(candidates1["Pt2"]) == 1 and db_loads == 1
 
         # Mutate returned atoms' nested key_value_pairs to prove cache isolation
         candidates1["Pt2"][0][1].info["key_value_pairs"]["final_unique_minimum"] = False
@@ -416,25 +380,15 @@ class TestCacheBehavior:
         candidates2, _ = _discover_all_candidates(
             target1, str(db_path), include_exact=False
         )
-        assert db_loads == 1
-        assert "Pt2" in candidates2 and len(candidates2["Pt2"]) == 1
+        assert db_loads == 1 and "Pt2" in candidates2 and len(candidates2["Pt2"]) == 1
         kvp = candidates2["Pt2"][0][1].info["key_value_pairs"]
-        assert kvp.get("final_unique_minimum") is True
-        assert "corrupted" not in kvp
+        assert kvp.get("final_unique_minimum") is True and "corrupted" not in kvp
 
     def test_load_db_candidates_isolates_nested_key_value_pairs(
         self, tmp_path, pt2_atoms
     ):
         """Mutating atoms.info['key_value_pairs'] from _load_db_candidates does not pollute cache."""
-        db_path = tmp_path / "iso.db"
-        with connect(str(db_path)) as db:
-            db.write(
-                pt2_atoms.copy(),
-                relaxed=True,
-                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-                gaid=1,
-            )
-        _stamp_init_test_db(db_path)
+        db_path = write_minima_db(tmp_path / "iso.db", [(pt2_atoms.copy(), 10.0)])
 
         _, entries1 = _load_db_candidates(str(db_path))
         assert len(entries1) == 1
@@ -444,8 +398,7 @@ class TestCacheBehavior:
         _, entries2 = _load_db_candidates(str(db_path))
         assert len(entries2) == 1
         kvp = entries2[0][2].info["key_value_pairs"]
-        assert kvp.get("final_unique_minimum") is True
-        assert "mutated" not in kvp
+        assert kvp.get("final_unique_minimum") is True and "mutated" not in kvp
 
     def test_small_position_array_handling(self):
         """Fewer than 4 points return None from try_convex_hull."""
@@ -463,75 +416,42 @@ class TestCacheBehavior:
         props = gh._get_cached_facet_properties(hull, pt4_tetrahedron)
         assert props
         for centroid, normal, _area, _dists in props:
-            assert not centroid.flags.writeable
-            assert not normal.flags.writeable
+            assert not centroid.flags.writeable and not normal.flags.writeable
 
     def test_concurrent_db_cache_access(self, tmp_path, pt2_atoms):
         """Test that database cache is thread-safe under concurrent access."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(
-                pt2,
-                relaxed=True,
-                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-                gaid=1,
-            )
-        _stamp_init_test_db(db_path)
+        from concurrent.futures import ThreadPoolExecutor
 
-        results = []
-
-        # Use ThreadPoolExecutor so worker exceptions are surfaced in main thread
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
+        db_path = write_minima_db(tmp_path / "test.db", [(pt2_atoms.copy(), 10.0)])
         with ThreadPoolExecutor(max_workers=10) as ex:
-            futures = [ex.submit(_load_db_candidates, str(db_path)) for _ in range(10)]
-            for f in as_completed(futures):
-                mtime, entries = f.result()
-                results.append((mtime, len(entries)))
-
-        # All should succeed and return identical non-empty results
-        assert len(results) == 10, "All threads should complete"
-        assert all(r == results[0] and r[1] == 1 for r in results), (
-            "All threads should get same cached result"
-        )
+            results = [
+                (m, len(e))
+                for m, e in ex.map(
+                    lambda _: _load_db_candidates(str(db_path)), range(10)
+                )
+            ]
+        assert len(results) == 10
+        assert all(r == results[0] and r[1] == 1 for r in results)
 
     def test_concurrent_composition_cache_access(self, tmp_path, pt2_atoms):
         """Test that composition cache is thread-safe under concurrent access."""
-        db_path = _discovery_db_path(tmp_path, "Pt2")
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(
-                pt2,
-                relaxed=True,
-                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-                gaid=1,
-            )
-        _stamp_init_test_db(db_path)
+        from concurrent.futures import ThreadPoolExecutor
 
-        target = ["Pt", "Pt", "Pt", "Pt"]
-        results = []
-
-        # Use ThreadPoolExecutor so worker exceptions are surfaced in main thread
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        with ThreadPoolExecutor(max_workers=10) as ex:
-            futures = [
-                ex.submit(
-                    _discover_all_candidates,
-                    target,
-                    str(db_path),
-                    include_exact=False,
-                )
-                for _ in range(10)
-            ]
-            for f in as_completed(futures):
-                candidates, _ = f.result()
-                results.append(len(candidates))
-
-        assert results == [1] * 10, (
-            f"Expected 1 cached candidate per thread, got {results}"
+        db_path = write_minima_db(
+            _discovery_db_path(tmp_path, "Pt2"), [(pt2_atoms.copy(), 10.0)]
         )
+        target = ["Pt", "Pt", "Pt", "Pt"]
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            results = [
+                len(c)
+                for c, _ in ex.map(
+                    lambda _: _discover_all_candidates(
+                        target, str(db_path), include_exact=False
+                    ),
+                    range(10),
+                )
+            ]
+        assert results == [1] * 10
 
 
 class TestStructureDiagnostics:
@@ -658,7 +578,7 @@ class TestDatabaseIntegration:
                 key_value_pairs={"raw_score": -12.0, "final_unique_minimum": True},
                 gaid=4,
             )
-        _stamp_init_test_db(db_path)
+        stamp_db(db_path)
 
         # Test with a target composition that has smaller candidates
         target_comp = ["Pt", "Pt", "Pt", "Au"]  # Pt3Au1
@@ -843,7 +763,7 @@ class TestLoadAndFilterCandidates:
             db.write(
                 Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]]), relaxed=True, gaid=1
             )
-        _stamp_init_test_db(invalid_db)
+        stamp_db(invalid_db)
         assert _load_db_candidates(str(invalid_db))[1] == []
 
     def test_find_smaller_candidates_edge_filters(self, tmp_path):
@@ -855,16 +775,10 @@ class TestLoadAndFilterCandidates:
             == {}
         )
 
-        db_path = _discovery_db_path(tmp_path, "Pt5", "large.db")
-        with connect(str(db_path)) as db:
-            pt5 = Atoms("Pt5", positions=[[i * 2.5, 0, 0] for i in range(5)])
-            db.write(
-                pt5,
-                relaxed=True,
-                key_value_pairs={"raw_score": -25.0, "final_unique_minimum": True},
-                gaid=1,
-            )
-        _stamp_init_test_db(db_path)
+        db_path = write_minima_db(
+            _discovery_db_path(tmp_path, "Pt5", "large.db"),
+            [(Atoms("Pt5", positions=[[i * 2.5, 0, 0] for i in range(5)]), 25.0)],
+        )
         assert (
             _discover_all_candidates(
                 ["Pt", "Pt", "Pt"], str(db_path), include_exact=False

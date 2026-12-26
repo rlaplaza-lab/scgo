@@ -38,52 +38,6 @@ def _yield_candidate(
     yield (energy, candidate)
 
 
-def _iter_via_get_atoms(
-    conn: sqlite3.Connection,
-    da,
-    where_sql: str,
-    json_col: str,
-    chunk_size: int,
-) -> Generator[tuple[float, Atoms], None, None]:
-    """Fallback streaming path decoding one row id at a time via ``da.get_atoms``."""
-    cursor = conn.execute(
-        f"SELECT id FROM systems WHERE {where_sql} "
-        f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
-    )
-    try:
-        while True:
-            rows = cursor.fetchmany(chunk_size)
-            if not rows:
-                break
-            for (raw_id,) in rows:
-                row_id = int(raw_id)
-                try:
-                    candidate = da.get_atoms(row_id)
-                except (
-                    KeyError,
-                    IndexError,
-                    sqlite3.DatabaseError,
-                    ValueError,
-                    TypeError,
-                ) as row_exc:
-                    if isinstance(
-                        row_exc, sqlite3.OperationalError
-                    ) and is_retryable_error(row_exc):
-                        raise
-                    logger.warning(
-                        "Failed to fetch atoms id=%s from chunked stream: %s",
-                        row_id,
-                        row_exc,
-                    )
-                    continue
-                if candidate is None:
-                    continue
-                yield from _yield_candidate(row_id, candidate)
-    finally:
-        with contextlib.suppress(sqlite3.Error):
-            cursor.close()
-
-
 def relaxed_rows_where_clause(
     *,
     require_final_minimum: bool = False,
@@ -115,8 +69,10 @@ def iter_relaxed_structures(
         exclude_transition_states=exclude_transition_states,
     )
 
-    convert = getattr(da.c, "_convert_tuple_to_row", None)
-    colnames = getattr(da.c, "columnnames", None)
+    convert = da.c._convert_tuple_to_row
+    colnames = list(da.c.columnnames)
+    row_columns = tuple(colnames[: colnames.index("data") + 1])
+    what = ", ".join(f"systems.{col}" for col in row_columns)
 
     with da.c.managed_connection() as conn:
         json_col = SYSTEMS_JSON_COLUMN
@@ -135,70 +91,42 @@ def iter_relaxed_structures(
                 chunk_size,
             )
 
-        row_columns: tuple[str, ...] | None = None
-        if convert is not None and colnames is not None and "data" in colnames:
-            row_columns = tuple(colnames[: list(colnames).index("data") + 1])
-
-        if convert is not None and row_columns is not None:
-            what = ", ".join(f"systems.{col}" for col in row_columns)
-            try:
-                cursor = conn.execute(
-                    f"SELECT {what} FROM systems WHERE {where_sql} "
-                    f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
-                )
-            except (
-                sqlite3.DatabaseError,
-                OSError,
-                ValueError,
-                TypeError,
-                AttributeError,
-            ) as exc:
-                if isinstance(exc, sqlite3.OperationalError) and is_retryable_error(
-                    exc
-                ):
-                    raise
-                logger.warning(
-                    "Failed projected stream query for %s (%s); "
-                    "falling back to per-id get_atoms",
-                    db_path,
-                    exc,
-                )
-            else:
-                try:
-                    while True:
-                        rows = cursor.fetchmany(chunk_size)
-                        if not rows:
-                            break
-                        for values in rows:
-                            try:
-                                row = convert(values)
-                                candidate = row.toatoms(add_additional_information=True)
-                                row_id = int(row.id)
-                            except (
-                                KeyError,
-                                IndexError,
-                                sqlite3.DatabaseError,
-                                ValueError,
-                                TypeError,
-                                AttributeError,
-                            ) as exc:
-                                if isinstance(
-                                    exc, sqlite3.OperationalError
-                                ) and is_retryable_error(exc):
-                                    raise
-                                raw_id = values[0] if values else None
-                                logger.warning(
-                                    "Failed to decode atoms id=%s from chunked stream: %s",
-                                    raw_id,
-                                    exc,
-                                )
-                                continue
-                            if candidate is None:
-                                continue
-                            yield from _yield_candidate(row_id, candidate)
-                finally:
-                    with contextlib.suppress(sqlite3.Error):
-                        cursor.close()
-                return
-
-        yield from _iter_via_get_atoms(conn, da, where_sql, json_col, chunk_size)
+        cursor = conn.execute(
+            f"SELECT {what} FROM systems WHERE {where_sql} "
+            f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
+        )
+        try:
+            while True:
+                rows = cursor.fetchmany(chunk_size)
+                if not rows:
+                    break
+                for values in rows:
+                    try:
+                        row = convert(values)
+                        candidate = row.toatoms(add_additional_information=True)
+                        row_id = int(row.id)
+                    except (
+                        KeyError,
+                        IndexError,
+                        sqlite3.DatabaseError,
+                        ValueError,
+                        TypeError,
+                        AttributeError,
+                    ) as exc:
+                        if isinstance(
+                            exc, sqlite3.OperationalError
+                        ) and is_retryable_error(exc):
+                            raise
+                        raw_id = values[0] if values else None
+                        logger.warning(
+                            "Failed to decode atoms id=%s from chunked stream: %s",
+                            raw_id,
+                            exc,
+                        )
+                        continue
+                    if candidate is None:
+                        continue
+                    yield from _yield_candidate(row_id, candidate)
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                cursor.close()

@@ -19,7 +19,7 @@ from scgo.cluster_adsorbate import (
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
-from tests.helpers import assert_pt_o_distance_reasonable, oh_template
+from tests.helpers import assert_pt_o_distance_reasonable, oh_template, pt3_triangle
 
 _OH_BOND = 0.96
 
@@ -33,21 +33,8 @@ def _pt_linear_dimer() -> Atoms:
     )
 
 
-def _pt_triangle() -> Atoms:
-    return Atoms(
-        "Pt3",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.3, 0.0, 0.0],
-            [1.15, 2.0, 0.0],
-        ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-
-
 def test_place_oh_succeeds_pt3_fixed_seed() -> None:
-    core = _pt_triangle()
+    core = pt3_triangle(2.3, cell=20.0, height=2.0)
     rng = default_rng(42)
     cfg = ClusterAdsorbateConfig(max_placement_attempts=200)
     oh = place_fragment_on_cluster(
@@ -110,7 +97,7 @@ def test_oh_relax_reports_connected_structure_emt() -> None:
 
 
 def test_relax_metal_cluster_with_adsorbate_oh_placement_emt() -> None:
-    core = _pt_triangle()
+    core = pt3_triangle(2.3, cell=20.0, height=2.0)
     rng = default_rng(123)
     cfg = ClusterAdsorbateConfig(
         max_placement_attempts=300, height_min=0.85, height_max=2.0

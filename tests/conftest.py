@@ -291,12 +291,6 @@ def pt2_with_calc():
 
 
 @pytest.fixture
-def pt3_with_calc():
-    """Create a Pt3 cluster with EMT calculator attached."""
-    return create_test_atoms("Pt3", positions=PT3_TRIANGLE_POSITIONS, calc=EMT())
-
-
-@pytest.fixture
 def test_database(tmp_path):
     """Create a temporary database with sample structures.
 

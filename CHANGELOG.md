@@ -90,7 +90,10 @@
     ``_inplane_lattice_shifts``, ``_intact_nonperiodic_components_and_adjacency``,
     ``_unwrap_torchsim_base_model`` / ``_classify_torchsim_model``,
     ``CAMPAIGN_RECOVERABLE_ERRORS`` / ``_resolve_campaign_compositions``, and
-    ``_validate_and_merge_cluster_adsorbate_config``).
+    ``_validate_and_merge_cluster_adsorbate_config``); removed dead
+    ``SCGODatabaseManager.load_previous_results``, legacy pre-3.28 ASE N+1
+    ``_iter_via_get_atoms`` streaming fallback, ``extract_cluster_core``, and
+    legacy tuple fallback in ``decode_point_group_subgroups``.
   - Hardened ``benchmark/benchmark_Pt.py`` and
     ``benchmark/benchmark_Pt_surface_graphite.py`` for standalone invocation,
     aligned ``benchmark_common.get_benchmark_params`` MACE budgets with UMA/UPET
@@ -175,8 +178,7 @@
     read-only stamp timeout with ``DEFAULT_SQLITE_TIMEOUT_S``; rejected
     ``scgo_metadata`` tables missing ``schema_version`` in ``is_scgo_db``.
   - Fixed ``load_reference_structures`` breaking early when ``raw_score IS NULL``
-    rows precede scored rows; excluded ``current_run_id`` before probing in
-    ``SCGODatabaseManager.load_previous_results``; keyed ``_filter_by_composition``
+    rows precede scored rows; keyed ``_filter_by_composition``
     run-record cache by actual ``run_*`` ancestor directory; deduplicated
     ``explicit_db_files`` by resolved path, skipped unrelaxed-only ``final_id``
     rows, and deleted stale ``final_rank``/``final_written`` when passed
@@ -218,9 +220,10 @@
     non-slab ``FixAtoms`` via shared ``merge_fixatoms``.
   - Fixed ``_ray_cast_drop_interval`` floor/empty-interval handling (admitting
     hollow-site H on Au(111)), exact tangent-sphere ``estimate_core_site_capacity``,
-    order-invariant heteronuclear bridge height windows in
-    ``_pythagorean_site_height_bounds``, invalid height-window fallback in
-    ``placement.py``, planar hollow sites on primitive periodic slabs,
+    order-invariant and non-orthogonal concave-edge site height bounds in
+    ``_pythagorean_site_height_bounds``, mobile-slab ``surface_adsorbate``
+    partition reconciliation in ``partition_metadata``, invalid height-window
+    fallback in ``placement.py``, planar hollow sites on primitive periodic slabs,
     MST-based unwrapping of periodic chains wider than ``L/2`` in
     ``unwrap_core_for_hull_sites``, and ``query_r`` truncation in ``sites.py``.
   - Enabled ``FragmentRepositionMutation`` on adsorbate-only fixed-slab

@@ -95,15 +95,10 @@ def _build_relaxed_db(tmp_path: Path, filename: str, n_rows: int) -> Path:
 
 
 class _RecordingConnection:
-    """Proxy around a live sqlite3 connection that records ``execute`` calls.
+    """Proxy around a live sqlite3 connection that records ``execute`` calls."""
 
-    Statements containing ``fail_on`` raise ``sqlite3.OperationalError`` so the
-    caller's error handling can be exercised.
-    """
-
-    def __init__(self, real: Any, fail_on: str | None = None) -> None:
+    def __init__(self, real: Any) -> None:
         self._real = real
-        self._fail_on = fail_on
         self.statements: list[str] = []
 
     def __getattr__(self, name: str) -> Any:
@@ -111,13 +106,11 @@ class _RecordingConnection:
 
     def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
         self.statements.append(sql)
-        if self._fail_on is not None and self._fail_on in sql:
-            raise sqlite3.OperationalError(f"simulated failure for {self._fail_on!r}")
         return self._real.execute(sql, *args, **kwargs)
 
 
 def _stream_with_recording_connection(
-    db_file: Path, *, fail_on: str | None = None, chunk_size: int = 2
+    db_file: Path, *, chunk_size: int = 2
 ) -> tuple[list[tuple[float, Atoms]], list[str]]:
     """Stream ``db_file`` while recording SQL issued on the streaming connection."""
     proxies: list[_RecordingConnection] = []
@@ -128,7 +121,7 @@ def _stream_with_recording_connection(
         @contextmanager
         def _managed(commit_frequency: int = 5000) -> Iterator[_RecordingConnection]:
             with real_managed(commit_frequency) as real:
-                proxy = _RecordingConnection(real, fail_on=fail_on)
+                proxy = _RecordingConnection(real)
                 proxies.append(proxy)
                 yield proxy
 
@@ -1207,24 +1200,6 @@ class TestFilesystemSync:
 class TestDiscovery:
     """Database discovery."""
 
-    def test_discovery_find_databases(self, tmp_path: Path) -> None:
-        run_dir = tmp_path / "run_20260204_120000"
-        run_dir.mkdir(parents=True)
-
-        atoms = Atoms("Pt3")
-        da = setup_database(run_dir, "ga_go.db", atoms, initial_candidate=atoms)
-        close_data_connection(da)
-        del da
-
-        db_files = discover_db_files(
-            tmp_path,
-            merge_registry=True,
-            require_scgo=True,
-            nested_under_run=True,
-        )
-
-        assert [p.resolve() for p in db_files] == [(run_dir / "ga_go.db").resolve()]
-
     def test_discovery_filter_by_run(self, tmp_path: Path) -> None:
         for run_num in range(2):
             run_dir = tmp_path / f"run_2026020{run_num}_120000"
@@ -1246,26 +1221,6 @@ class TestDiscovery:
         assert [p.resolve() for p in db_files] == [
             (tmp_path / "run_20260200_120000" / "ga_go.db").resolve()
         ]
-
-    def test_find_databases_uncached(self, tmp_path: Path) -> None:
-        run_dir = tmp_path / "run_20260204_120000"
-        run_dir.mkdir(parents=True)
-
-        atoms = Atoms("Pt3")
-        with _setup_test_db(run_dir, "ga_go.db", atoms, initial_candidate=atoms) as (
-            _da,
-            _db_path,
-        ):
-            pass
-
-        db_files = discover_db_files(
-            tmp_path,
-            db_filename="*.db",
-            merge_registry=True,
-            require_scgo=True,
-            nested_under_run=True,
-        )
-        assert [p.resolve() for p in db_files] == [(run_dir / "ga_go.db").resolve()]
 
     def test_empty_result_is_not_cached(self, tmp_path: Path) -> None:
         """Discovery must see DBs written after an earlier miss or hit.
@@ -1774,18 +1729,6 @@ class TestDatabaseStreaming:
         assert not any("WHERE ID IN" in s.upper() for s in statements)
         assert any("SELECT systems.id," in s for s in statements)
         assert get_atoms_calls == []
-
-    def test_streaming_survives_failing_projected_query(self, tmp_path: Path) -> None:
-        """A failing projected query must fall back to per-id get_atoms cleanly."""
-        n_rows = 4
-        db_file = _build_relaxed_db(tmp_path, "stream_failure.db", n_rows)
-
-        yielded, _statements = _stream_with_recording_connection(
-            db_file, fail_on="systems.positions"
-        )
-
-        assert len(yielded) == n_rows
-        assert sorted(e for e, _ in yielded) == [10.0 + i for i in range(n_rows)]
 
 
 def test_apply_sqlite_pragmas_refused_wal_skips_synchronous_normal(caplog) -> None:

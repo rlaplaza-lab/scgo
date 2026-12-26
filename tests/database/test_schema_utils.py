@@ -25,15 +25,6 @@ def _create_dummy_db(db_path: Path) -> None:
         conn.commit()
 
 
-def test_get_db_stamp_returns_empty_for_non_scgo_db(tmp_path: Path):
-    run_dir = tmp_path / "run_000"
-    db_path = run_dir / "ga_go.db"
-    _create_dummy_db(db_path)
-
-    assert get_db_stamp(db_path) == {}
-    assert not is_scgo_db(db_path)
-
-
 def test_find_databases_skips_non_scgo_db(tmp_path: Path):
     run_dir = tmp_path / "run_000"
     db_path = run_dir / "ga_go.db"

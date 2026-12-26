@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.cluster import Icosahedron
-from ase.data import atomic_numbers, covalent_radii
 from numpy.random import Generator
 
 from scgo.exceptions import SCGOValidationError
@@ -60,6 +59,7 @@ from tests.helpers import (
     assert_cluster_valid,
     cluster_passes_ga_blmin,
     create_paired_rngs,
+    planar_co4_square,
     positions_equal,
 )
 
@@ -1264,25 +1264,6 @@ class TestTemplateSelectionWithLowBasePool:
         assert len(result) == 8
 
 
-def _co_bond() -> float:
-    return 2.0 * float(covalent_radii[atomic_numbers["Co"]])
-
-
-def _planar_co4_square() -> Atoms:
-    a = _co_bond()
-    s = a / np.sqrt(2.0)
-    return Atoms(
-        "Co4",
-        positions=[
-            [0.0, -s, 0.0],
-            [0.0, 0.0, -s],
-            [0.0, s, 0.0],
-            [0.0, 0.0, s],
-        ],
-        pbc=False,
-    )
-
-
 @pytest.mark.requires_cache_isolation
 def test_co4_template_matches_reject_linear(rng: Generator) -> None:
     """Co4 template matches exclude collinear 4-atom structures."""
@@ -1295,7 +1276,7 @@ def test_co4_template_matches_reject_linear(rng: Generator) -> None:
 @pytest.mark.requires_cache_isolation
 def test_planar_shrink_does_not_use_pca_vertices(rng: Generator) -> None:
     """Planar magic shells cannot be shrunk via 2D extent vertices."""
-    planar = _planar_co4_square()
+    planar = planar_co4_square()
     assert remove_atoms_from_vertices(planar, n_remove=1, rng=rng) is None
 
 

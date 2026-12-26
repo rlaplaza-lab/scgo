@@ -26,24 +26,12 @@ from scgo.system_types import (
     validate_structure_for_system_type,
 )
 from scgo.utils.helpers import get_composition_counts
-
-
-def _pt_triangle() -> Atoms:
-    return Atoms(
-        "Pt3",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.3, 0.0, 0.0],
-            [1.15, 2.0, 0.0],
-        ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
+from tests.helpers import pt3_triangle
 
 
 @pytest.mark.parametrize(("symbol", "seed"), [("O", 0), ("H", 1)])
 def test_place_monatomic_adsorbate_pt3(symbol: str, seed: int) -> None:
-    core = _pt_triangle()
+    core = pt3_triangle(2.3, cell=20.0, height=2.0)
     tmpl = Atoms(symbol, positions=[[0.0, 0.0, 0.0]], cell=core.get_cell(), pbc=False)
     frag = place_fragment_on_cluster(
         core,
@@ -61,7 +49,7 @@ def test_place_monatomic_adsorbate_pt3(symbol: str, seed: int) -> None:
 
 
 def test_place_water_pt3() -> None:
-    core = _pt_triangle()
+    core = pt3_triangle(2.3, cell=20.0, height=2.0)
     h2o = molecule("H2O")
     rng = default_rng(2)
     cfg = ClusterAdsorbateConfig(max_placement_attempts=400)

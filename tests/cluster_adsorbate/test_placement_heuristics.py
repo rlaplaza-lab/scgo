@@ -28,19 +28,7 @@ from scgo.cluster_adsorbate.validation import validate_combined_cluster_structur
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.system_types import AdsorbateDefinition, normalize_connectivity_factor
-from tests.helpers import oh_template
-
-
-def _pt3_triangle() -> Atoms:
-    return Atoms(
-        "Pt3",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.5, 0.0, 0.0],
-            [1.25, 2.165, 0.0],
-        ],
-        pbc=False,
-    )
+from tests.helpers import oh_template, pt3_triangle
 
 
 def test_pair_height_bounds_positive() -> None:
@@ -54,7 +42,7 @@ def test_pair_height_bounds_positive() -> None:
 
 
 def test_ranked_placement_succeeds_with_few_attempts() -> None:
-    core = _pt3_triangle()
+    core = pt3_triangle()
     frag = oh_template()
     cfg = ClusterAdsorbateConfig(max_placement_attempts=20)
     rng = default_rng(42)
@@ -67,7 +55,7 @@ def test_ranked_placement_succeeds_with_few_attempts() -> None:
 
 
 def test_multi_fragment_placement_with_relaxation() -> None:
-    core = _pt3_triangle()
+    core = pt3_triangle()
     oh1 = oh_template()
     oh2 = oh_template()
     cfg = ClusterAdsorbateConfig(max_placement_attempts=120)
@@ -118,7 +106,7 @@ def test_infer_bond_axis_for_single_neighbor_anchors() -> None:
 
 
 def test_omitted_bond_axis_points_oh_hydrogen_outward() -> None:
-    core = _pt3_triangle()
+    core = pt3_triangle()
     placed = place_fragment_on_cluster(
         core,
         oh_template(),
@@ -130,7 +118,7 @@ def test_omitted_bond_axis_points_oh_hydrogen_outward() -> None:
 
 
 def test_explicit_bond_axis_is_not_replaced() -> None:
-    core = _pt3_triangle()
+    core = pt3_triangle()
     placed = place_fragment_on_cluster(
         core,
         oh_template(),
@@ -152,7 +140,7 @@ def test_exhausted_placement_logs_only_at_debug(
     logger_name = "scgo.cluster_adsorbate.placement"
     with caplog.at_level(logging.INFO, logger=logger_name):
         placed = place_fragment_on_cluster(
-            _pt3_triangle(),
+            pt3_triangle(),
             oh_template(),
             default_rng(5),
             ClusterAdsorbateConfig(max_placement_attempts=2),
@@ -163,7 +151,7 @@ def test_exhausted_placement_logs_only_at_debug(
     caplog.clear()
     with caplog.at_level(logging.DEBUG, logger=logger_name):
         place_fragment_on_cluster(
-            _pt3_triangle(),
+            pt3_triangle(),
             oh_template(),
             default_rng(5),
             ClusterAdsorbateConfig(max_placement_attempts=2),
@@ -213,7 +201,7 @@ def test_height_window_and_bond_axis_validation() -> None:
 
 def test_place_fragments_on_core_mixed_lengths_with_bond_axis() -> None:
     """Monatomic fragments ignore multi-atom bond_axis in mixed fragment lists."""
-    core = _pt3_triangle()
+    core = pt3_triangle()
     oh = oh_template()
     h_atom = Atoms("H", positions=[[0.0, 0.0, 0.0]], pbc=False)
     out = place_fragments_on_core(

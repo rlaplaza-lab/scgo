@@ -13,7 +13,7 @@ import glob
 import os
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -326,26 +326,6 @@ def discover_db_files(
     return list(by_resolved.values())
 
 
-def annotate_db_paths_with_run(
-    base_dir: str | Path,
-    db_paths: Sequence[str | Path],
-) -> list[tuple[str, str | None]]:
-    """Return ``(abspath, run_id)`` tuples, warning when ``run_id`` is absent."""
-    base_s = os.path.abspath(str(base_dir))
-    out: list[tuple[str, str | None]] = []
-    for db_path in db_paths:
-        db_path_str = os.path.abspath(str(db_path))
-        run_id = resolve_run_id_from_db_path(db_path_str, base_dir=base_s)
-        if not run_id:
-            logger.warning(
-                "Could not resolve run_id for database %s under %s",
-                db_path_str,
-                base_s,
-            )
-        out.append((db_path_str, run_id))
-    return out
-
-
 def list_discovered_db_paths_with_run(
     base_dir: str | Path,
     *,
@@ -367,4 +347,15 @@ def list_discovered_db_paths_with_run(
         require_scgo=True,
         nested_under_run=True,
     )
-    return annotate_db_paths_with_run(base_s, db_paths)
+    out: list[tuple[str, str | None]] = []
+    for db_path in db_paths:
+        db_path_str = os.path.abspath(str(db_path))
+        run_id = resolve_run_id_from_db_path(db_path_str, base_dir=base_s)
+        if not run_id:
+            logger.warning(
+                "Could not resolve run_id for database %s under %s",
+                db_path_str,
+                base_s,
+            )
+        out.append((db_path_str, run_id))
+    return out

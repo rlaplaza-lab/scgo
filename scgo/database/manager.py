@@ -15,16 +15,8 @@ from ase import Atoms
 from scgo.constants import DEFAULT_DIVERSITY_MAX_REFERENCES
 from scgo.database.connection import SqliteFileFingerprint, stat_sqlite_fingerprint
 from scgo.database.constants import DEFAULT_DB_MANAGER_CACHE_TTL_S
-from scgo.database.discovery import (
-    _filter_by_composition,
-    _filter_scgo_databases,
-    discover_db_files,
-)
-from scgo.database.helpers import (
-    load_previous_run_results,
-    load_reference_structures,
-)
-from scgo.metadata.run_dir import resolve_run_id_from_db_path
+from scgo.database.discovery import discover_db_files
+from scgo.database.helpers import load_reference_structures
 from scgo.utils.cache import get_global_cache
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.helpers import get_cluster_formula
@@ -89,18 +81,6 @@ class SCGODatabaseManager:
             entries.append(fp)
         return tuple(sorted(entries))
 
-    def _resolve_discovered_entries(
-        self,
-        candidate_paths: list[Path],
-        composition: list[str],
-        *,
-        run_id_by_path: dict[Path, str | None],
-    ) -> list[tuple[str, str | None]]:
-        """Filter already-discovered DB paths to SCGO + matching composition with run IDs."""
-        scgo_paths = _filter_scgo_databases(candidate_paths)
-        matching_paths = _filter_by_composition(self.base_dir, scgo_paths, composition)
-        return [(str(p), run_id_by_path[p]) for p in matching_paths]
-
     def _get_valid_cached(
         self, cache_key: str, fingerprint: _FilesFingerprint
     ) -> tuple[bool, Any]:
@@ -138,87 +118,6 @@ class SCGODatabaseManager:
         """Clear cached results scoped to this manager's ``base_dir``."""
         self._cache.clear_prefix(self._cache_namespace, self._cache_key_prefix)
         logger.debug("Cleared database manager cache for %s", self.base_dir)
-
-    def load_previous_results(
-        self,
-        composition: list[str],
-        current_run_id: str | None = None,
-        db_filename: str | None = None,
-        force_reload: bool = False,
-        prefer_final_unique: bool = True,
-    ) -> list[tuple[float, Atoms]]:
-        """Load all minima from previous runs for this composition.
-
-        Results are cached for improved performance on repeated calls.
-
-        Args:
-            composition: List of atomic symbols to filter by
-            current_run_id: Current run ID to exclude from loading
-            db_filename: Specific database filename to look for (optional)
-            force_reload: Force reload from disk, bypassing cache
-            prefer_final_unique: If True (default), only ``final_unique_minimum``
-                rows are loaded. Set False to include all relaxed structures.
-                Transition states are excluded either way.
-
-        Returns:
-            List of (energy, Atoms) tuples from all previous runs
-        """
-        formula = get_cluster_formula(composition)
-        cache_key = self._make_cache_key(
-            "prev_results",
-            formula,
-            current_run_id,
-            db_filename,
-            prefer_final_unique,
-        )
-        # Cheap file discovery (stat + glob only, no SQLite opens) to validate cache.
-        # Exclude current_run_id BEFORE fingerprinting/probing so active writes to
-        # the current run's DB never bust the cache or open SQLite needlessly.
-        raw_candidates = discover_db_files(
-            self.base_dir,
-            db_filename=db_filename if db_filename else "*.db",
-            merge_registry=True,
-            require_scgo=False,
-            nested_under_run=True,
-        )
-        base_s = str(self.base_dir)
-        run_id_by_path: dict[Path, str | None] = {}
-        candidate_paths: list[Path] = []
-        for p in raw_candidates:
-            rid = resolve_run_id_from_db_path(str(p), base_dir=base_s)
-            if current_run_id and rid == current_run_id:
-                continue
-            run_id_by_path[p] = rid
-            candidate_paths.append(p)
-
-        fp: _FilesFingerprint | None = None
-        if self.enable_caching:
-            fp = self._compute_files_fingerprint(candidate_paths)
-            if not force_reload:
-                hit, cached = self._get_valid_cached(cache_key, fp)
-                if hit:
-                    logger.debug("Using cached previous results for %s", formula)
-                    return [(float(e), copy_atoms(a)) for e, a in cached]
-
-        logger.info("Attempting to load previous results for %s", formula)
-
-        discovered = self._resolve_discovered_entries(
-            candidate_paths, composition, run_id_by_path=run_id_by_path
-        )
-        minima = load_previous_run_results(
-            base_output_dir=str(self.base_dir),
-            db_filename=db_filename,
-            composition=composition,
-            current_run_id=current_run_id,
-            prefer_final_unique=prefer_final_unique,
-            discovered_entries=discovered,
-        )
-
-        logger.debug("Loaded %s minima from previous runs", len(minima))
-        if self.enable_caching and fp is not None:
-            self._store_cached(cache_key, minima, fp)
-            return [(float(e), copy_atoms(a)) for e, a in minima]
-        return minima
 
     def load_reference_structures(
         self,
