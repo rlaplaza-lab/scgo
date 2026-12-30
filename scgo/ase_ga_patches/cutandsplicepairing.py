@@ -986,6 +986,18 @@ class CutAndSplicePairing(OffspringCreator):
                 if len(numbers) >= 2
                 else None
             )
+            if self.use_tags and req_mat is not None and bond_thresh is not None:
+                pos_tags = orig_tags > 0
+                cross_ads = (
+                    pos_tags[:, None]
+                    & pos_tags[None, :]
+                    & (orig_tags[:, None] != orig_tags[None, :])
+                )
+                if bool(np.any(cross_ads)):
+                    req_mat = req_mat.copy()
+                    req_mat[cross_ads] = np.maximum(
+                        req_mat[cross_ads], bond_thresh[cross_ads] + 1e-3
+                    )
             self._pair_tables_cache = (table_key, (req_mat, same_mask, bond_thresh))
 
         return _PreparedCutParents(

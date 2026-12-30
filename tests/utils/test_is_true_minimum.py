@@ -169,7 +169,7 @@ def test_is_true_minimum_real_hessian(
         atoms,
         calculator=calc,
         optimizer=LBFGS,
-        fmax=0.05,
+        fmax=1e-4,
         steps=50,
     )
 
