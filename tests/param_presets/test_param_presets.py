@@ -16,13 +16,10 @@ from scgo.param_presets import (
     AVAILABLE_UMA_MODELS,
     AVAILABLE_UPET_MODELS,
     TS_DEFAULTS_BY_SYSTEM_TYPE,
-    _apply_low_effort_ga_budget,
-    _get_base_ga_benchmark_params,
     get_default_params,
     get_diversity_params,
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
-    get_minimal_ga_params,
     get_torchsim_ga_params,
     get_ts_defaults,
     get_ts_search_params,
@@ -96,9 +93,6 @@ def test_ts_defaults_and_preset_contract_by_system_type(
     from scgo.initialization.initialization_config import (
         CLASH_HARD_CAP_FACTOR as PROD_CLASH_HARD_CAP_FACTOR,
     )
-    from scgo.initialization.initialization_config import (
-        MIN_DISTANCE_FACTOR_DEFAULT as PROD_MIN_DISTANCE_FACTOR_DEFAULT,
-    )
     from scgo.initialization.initializers import _VALID_MODES
     from tests.constants import (
         BLMIN_RATIO_DEFAULT as TEST_BLMIN_RATIO_DEFAULT,
@@ -111,7 +105,6 @@ def test_ts_defaults_and_preset_contract_by_system_type(
     )
 
     assert PROD_BLMIN_RATIO_DEFAULT == TEST_BLMIN_RATIO_DEFAULT
-    assert PROD_MIN_DISTANCE_FACTOR_DEFAULT == TEST_MIN_DISTANCE_FACTOR_DEFAULT
     assert PROD_CLASH_HARD_CAP_FACTOR == TEST_MIN_DISTANCE_FACTOR_DEFAULT
     assert set(INITIALIZATION_MODES) == _VALID_MODES
 
@@ -507,7 +500,9 @@ def test_low_effort_ga_params_shrink_budget_only(system_type: SystemType) -> Non
     assert ga["detailed_timing"] is False
     # Budget is genuinely below the production benchmark reference.
     base: dict[str, Any] = dict(
-        param_presets_module._get_base_ga_benchmark_params(7)["optimizer_params"]["ga"]
+        get_torchsim_ga_params("MACE", effort="benchmark", **kwargs)[
+            "optimizer_params"
+        ]["ga"]
     )
     assert isinstance(ga["niter"], int) and ga["niter"] < int(base["niter"])
     assert isinstance(ga["population_size"], int) and ga["population_size"] < int(
@@ -684,16 +679,17 @@ def test_tag_ts_in_db_coercion(raw_val: Any, expected: bool) -> None:
 
 
 def test_presets_leave_slot_knobs_unset_for_top_level_inheritance() -> None:
-    minimal = get_minimal_ga_params()
-    assert minimal["n_jobs"] == 1
-    assert minimal["optimizer_params"]["ga"]["n_jobs_population_init"] is None
-    assert minimal["optimizer_params"]["ga"]["n_jobs_offspring"] is None
-
-    low = _get_base_ga_benchmark_params(7)
-    _apply_low_effort_ga_budget(low, system_type="gas_cluster")
+    low = get_low_effort_torchsim_ga_params("MACE", system_type="gas_cluster", seed=7)
     assert low["n_jobs"] == 1
     assert low["optimizer_params"]["ga"]["n_jobs_population_init"] is None
     assert low["optimizer_params"]["ga"]["n_jobs_offspring"] is None
+
+    bench = get_torchsim_ga_params(
+        "MACE", system_type="gas_cluster", seed=7, effort="benchmark"
+    )
+    assert bench["n_jobs"] == -2
+    assert bench["optimizer_params"]["ga"]["n_jobs_population_init"] is None
+    assert bench["optimizer_params"]["ga"]["n_jobs_offspring"] is None
 
     div = get_diversity_params("run_*/ga_go.db")
     assert div["diversity_reference_db"] == "run_*/ga_go.db"
@@ -884,7 +880,7 @@ def test_get_ts_search_params_rejects_non_bool_freeze_core_geometry(
         )
 
 
-def test_neb_run_config_from_resolved_knobs_preserves_saddle_default_and_ignores_extra_keys() -> (
+def test_neb_run_config_from_resolved_knobs_preserves_saddle_default_and_rejects_extra_keys() -> (
     None
 ):
     from scgo.utils.ts_runner_kwargs import NebRunConfig, resolve_ts_neb_knobs
@@ -893,7 +889,6 @@ def test_neb_run_config_from_resolved_knobs_preserves_saddle_default_and_ignores
     cfg = NebRunConfig.from_resolved_knobs(
         knobs,
         require_first_order_saddle=None,
-        parallel_neb_max_bands=4,
     )
     assert cfg.require_first_order_saddle is True
     assert cfg.neb_tangent_method == knobs["neb_tangent_method"]
@@ -904,41 +899,44 @@ def test_neb_run_config_from_resolved_knobs_preserves_saddle_default_and_ignores
     assert cfg_false.require_first_order_saddle is False
     assert cfg_false.neb_tangent_method == "itangent"
 
+    with pytest.raises(SCGOValidationError, match="Unknown NebRunConfig override"):
+        NebRunConfig.from_resolved_knobs(knobs, parallel_neb_max_bands=4)
+
 
 def test_benchmark_common_normalizes_and_validates_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import benchmark.benchmark_common as bc
 
-    def _stub_mace(**_kwargs: Any) -> dict[str, Any]:
-        return {"calculator": "MACE", "optimizer_params": {"ga": {}}}
+    seen: list[tuple[str, str | None]] = []
 
-    def _stub_uma(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {"calculator": "UMA", "optimizer_params": {"ga": {}}}
+    def _stub_ga_params(
+        calculator: str, *_args: Any, effort: str | None = None, **_kwargs: Any
+    ) -> dict[str, Any]:
+        seen.append((calculator, effort))
+        return {"calculator": calculator, "optimizer_params": {"ga": {}}}
 
-    def _stub_upet(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {"calculator": "UPET", "optimizer_params": {"ga": {}}}
-
-    monkeypatch.setattr(bc, "get_torchsim_ga_params", _stub_mace)
-    monkeypatch.setattr(bc, "get_uma_ga_benchmark_params", _stub_uma)
-    monkeypatch.setattr(bc, "get_upet_ga_benchmark_params", _stub_upet)
+    monkeypatch.setattr(bc, "get_torchsim_ga_params", _stub_ga_params)
 
     assert bc.get_benchmark_params(42, backend=" MACE ")["calculator"] == "MACE"
     assert bc.get_benchmark_params(42, backend="UMA")["calculator"] == "UMA"
     assert bc.get_benchmark_params(42, backend=" upet ")["calculator"] == "UPET"
+    assert seen == [("MACE", "benchmark"), ("UMA", "benchmark"), ("UPET", "benchmark")]
     with pytest.raises(SCGOValidationError, match="Unsupported benchmark backend"):
         bc.get_benchmark_params(42, backend="unknown_backend")
 
 
 def test_ga_calc_builder_validation_ts_mode_switch_and_matpes_inheritance() -> None:
-    """Reject unknown calculators, normalize MACE dispersion, and upgrade switched TS modes."""
+    """Reject unknown calculators/effort, normalize MACE dispersion, preserve explicit GO dispersion_xc, and upgrade switched TS modes."""
     from scgo.utils.run_helpers import initialize_ts_params
 
     with pytest.raises(SCGOValidationError, match="Unsupported TorchSim calculator"):
-        param_presets_module._build_ga_calculator_params("BOGUS", effort="default")
+        get_torchsim_ga_params("BOGUS", system_type="gas_cluster")
+    with pytest.raises(SCGOValidationError, match="Unsupported GA preset effort"):
+        get_torchsim_ga_params("MACE", system_type="gas_cluster", effort="turbo")
 
-    p_non_matpes = param_presets_module._build_ga_calculator_params(
-        "MACE", effort="default", calculator_kwargs={"model_name": "mace_mp_small"}
+    p_non_matpes = get_torchsim_ga_params(
+        "MACE", {"model_name": "mace_mp_small"}, system_type="gas_cluster"
     )
     assert "dispersion_xc" not in p_non_matpes["calculator_kwargs"]
 
@@ -951,6 +949,40 @@ def test_ga_calc_builder_validation_ts_mode_switch_and_matpes_inheritance() -> N
         },
     )
     assert ts_matpes["calculator_kwargs"]["dispersion_xc"] == "r2scan"
+
+    # Explicit GO dispersion_xc is preserved when ts_params only overrides default_dtype.
+    ts_keep_pbe = initialize_ts_params(
+        {"calculator_kwargs": {"default_dtype": "float64"}},
+        system_type="gas_cluster",
+        go_params={
+            "calculator": "MACE",
+            "calculator_kwargs": {
+                "model_name": "mace_mp_small",
+                "dispersion_xc": "pbe",
+            },
+        },
+    )
+    assert ts_keep_pbe["calculator_kwargs"] == {
+        "model_name": "mace_mp_small",
+        "dispersion_xc": "pbe",
+        "default_dtype": "float64",
+    }
+    ts_keep_none = initialize_ts_params(
+        {"calculator_kwargs": {"default_dtype": "float64"}},
+        system_type="gas_cluster",
+        go_params={
+            "calculator": "MACE",
+            "calculator_kwargs": {
+                "model_name": "mace_matpes_0",
+                "dispersion_xc": None,
+            },
+        },
+    )
+    assert ts_keep_none["calculator_kwargs"] == {
+        "model_name": "mace_matpes_0",
+        "dispersion_xc": None,
+        "default_dtype": "float64",
+    }
 
     # Mutating ts_target_mode between targeted presets upgrades the other mode's gate.
     p_ads = get_ts_search_params(

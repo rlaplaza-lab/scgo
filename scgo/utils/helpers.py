@@ -6,15 +6,11 @@ import contextlib
 import json
 import logging
 import math
-import os
 import re
-import shutil
-import tempfile
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from typing import Any
-from uuid import uuid4
 
 import numpy as np
 from ase import Atoms
@@ -23,7 +19,6 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixBondLengths as ASEFixBondLengths
 from ase.geometry import wrap_positions
 from ase.optimize.optimize import Optimizer
-from ase.vibrations import Vibrations
 
 from scgo.constants import (
     AUTO_ENERGY_TOL_BASE_EV,
@@ -32,6 +27,7 @@ from scgo.constants import (
     AUTO_ENERGY_TOL_MIN_EV,
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_CROSS_WEIGHT,
+    DEFAULT_FD_HESSIAN_DELTA_A,
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_FREQ_REF_MASS_AMU,
     DEFAULT_IMAG_FREQ_THRESHOLD,
@@ -69,7 +65,6 @@ from scgo.utils.validation import (
 logger = get_logger(__name__)
 
 _MIN_MASS_AMU: float = 1e-6
-_MIN_ENERGY_BIN_EV: float = 1e-9
 
 
 def finite_float_or_none(value: Any) -> float | None:
@@ -334,7 +329,7 @@ def perform_local_relaxation(
         atoms.calc = SinglePointCalculator(atoms, energy=energy, forces=raw_forces)
 
         return energy
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SCGORuntimeError):
         raise
     except (RuntimeError, ValueError, FloatingPointError) as e:
         if is_cuda_oom_error(e):
@@ -491,6 +486,8 @@ def extract_energy_from_atoms(atoms: Atoms) -> float | None:
     # Fallback to calculator energy
     try:
         return atoms.get_potential_energy()
+    except SCGORuntimeError:
+        raise
     except (RuntimeError, AttributeError) as exc:
         if is_cuda_oom_error(exc):
             raise
@@ -572,16 +569,20 @@ def get_system_path_key(
     ``Pt5``, ``Pt5_OH_OH``, ``Pt5_OH_OH_graphite``, ``Pt5_slab``.
 
     Chemical composition matching still uses :func:`.get_cluster_formula`.
-    ``adsorbate_definition`` may be a plain dict or an
-    :class:`~scgo.system_types.AdsorbateDefinition`.
     """
     # Deferred: ``system_types`` loads while ``utils.__init__`` is still importing
-    # this module (via geometry_helpers → database → utils), so a top-level
-    # import of ``as_adsorbate_definition`` would see a partial ``system_types``.
-    from scgo.system_types import as_adsorbate_definition
+    # this module (via geometry_helpers → database → utils).
+    from scgo.system_types import AdsorbateDefinition
 
     parts: list[str] = []
-    ads_def = as_adsorbate_definition(adsorbate_definition)
+    ads_def: AdsorbateDefinition | None = None
+    if adsorbate_definition is not None:
+        if not isinstance(adsorbate_definition, AdsorbateDefinition):
+            raise SCGOValidationError(
+                "adsorbate_definition must be an AdsorbateDefinition or None, "
+                f"got {type(adsorbate_definition).__name__}."
+            )
+        ads_def = adsorbate_definition
     if ads_def is not None:
         core = list(ads_def.core_symbols)
         ads = list(ads_def.adsorbate_symbols)
@@ -737,6 +738,31 @@ def hessian_eigval_to_ev() -> float:
     return float(units._hbar * 1e10 / math.sqrt(units._e * units._amu))
 
 
+def _frequencies_from_mobile_hessian(
+    atoms_check: Atoms,
+    h_sub: np.ndarray,
+    vib_indices: list[int],
+) -> np.ndarray | None:
+    """Convert a ``(3M, 3M)`` mobile Cartesian Hessian into complex cm-1 frequencies."""
+    h_sym = 0.5 * (h_sub + h_sub.T)
+    if not np.all(np.isfinite(h_sym)):
+        return None
+    masses = np.asarray(atoms_check.get_masses(), dtype=np.float64)[vib_indices]
+    if np.any(masses <= 0.0):
+        return None
+    inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
+    dyn_mat = h_sym * np.outer(inv_sqrt_m, inv_sqrt_m)
+    eigvals = np.linalg.eigvalsh(dyn_mat)
+    import ase.units as units
+
+    factor_cm1 = hessian_eigval_to_ev() / units.invcm
+    freqs = np.empty(len(eigvals), dtype=np.complex128)
+    pos_mask = eigvals >= 0.0
+    freqs[pos_mask] = np.sqrt(eigvals[pos_mask]) * factor_cm1
+    freqs[~pos_mask] = 1j * np.sqrt(-eigvals[~pos_mask]) * factor_cm1
+    return freqs
+
+
 def _frequencies_from_analytical_hessian(
     atoms_check: Atoms,
     calculator: Calculator,
@@ -749,22 +775,22 @@ def _frequencies_from_analytical_hessian(
     dof_idx = np.array(
         [3 * int(a) + k for a in vib_indices for k in range(3)], dtype=int
     )
-    h_sub = h_2d[np.ix_(dof_idx, dof_idx)]
-    h_sub = 0.5 * (h_sub + h_sub.T)
-    masses = np.asarray(atoms_check.get_masses(), dtype=np.float64)[vib_indices]
-    if np.any(masses <= 0.0):
-        return None
-    inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
-    dyn_mat = h_sub * np.outer(inv_sqrt_m, inv_sqrt_m)
-    eigvals = np.linalg.eigvalsh(dyn_mat)
-    import ase.units as units
+    return _frequencies_from_mobile_hessian(
+        atoms_check, h_2d[np.ix_(dof_idx, dof_idx)], vib_indices
+    )
 
-    factor_cm1 = hessian_eigval_to_ev() / units.invcm
-    freqs = np.empty(len(eigvals), dtype=np.complex128)
-    pos_mask = eigvals >= 0.0
-    freqs[pos_mask] = np.sqrt(eigvals[pos_mask]) * factor_cm1
-    freqs[~pos_mask] = 1j * np.sqrt(-eigvals[~pos_mask]) * factor_cm1
-    return freqs
+
+def _eval_raw_fd_forces(
+    calculator: Calculator, displaced: list[Atoms]
+) -> list[np.ndarray]:
+    """Evaluate unconstrained forces on displaced FD images in memory."""
+    out_f: list[np.ndarray] = []
+    for disp_img in displaced:
+        disp_img.calc = calculator
+        out_f.append(
+            np.asarray(disp_img.get_forces(apply_constraint=False), dtype=float)
+        )
+    return out_f
 
 
 def is_true_minimum(
@@ -786,8 +812,9 @@ def is_true_minimum(
     spurious saddle points.
 
     We compute the vibration indices explicitly from ``atoms``' ``FixAtoms``
-    constraints and pass them as ``Vibrations(atoms_check, indices=..., ...)``
-    so only mobile DOFs are displaced.
+    constraints and evaluate the mobile-subspace Hessian in memory (analytical
+    ``calculator.get_hessian`` when available, otherwise central finite
+    differences with ``DEFAULT_FD_HESSIAN_DELTA_A``).
 
     ``imag_freq_threshold="auto"`` scales the 50 cm-1 finite-difference noise
     tolerance by ``1 / sqrt(mu_eff)`` for heavy species; callers may pass an
@@ -908,21 +935,11 @@ def is_true_minimum(
             )
             hess_for_spec = _try_analytical_hessian(atoms_check, calculator)
             if hess_for_spec is None:
-
-                def _eval_raw_fd_forces(displaced: list[Atoms]) -> list[np.ndarray]:
-                    out_f: list[np.ndarray] = []
-                    for disp_img in displaced:
-                        disp_img.calc = calculator
-                        out_f.append(
-                            np.asarray(
-                                disp_img.get_forces(apply_constraint=False),
-                                dtype=float,
-                            )
-                        )
-                    return out_f
-
                 hess_for_spec = finite_difference_hessian(
-                    atoms_check, _eval_raw_fd_forces, n_slab=0
+                    atoms_check,
+                    lambda displaced: _eval_raw_fd_forces(calculator, displaced),
+                    n_slab=0,
+                    delta=DEFAULT_FD_HESSIAN_DELTA_A,
                 )
             return constrained_vibrational_spectrum(
                 atoms_check,
@@ -967,27 +984,23 @@ def is_true_minimum(
     if analytical_freqs is not None:
         frequencies = np.atleast_1d(analytical_freqs)
     else:
-        # Fallback to ASE finite-difference Vibrations when analytical get_hessian is unavailable.
-        vib_dir = tempfile.mkdtemp(prefix="scgo_vib_")
-        vib_name = os.path.join(vib_dir, f"vib_check_{os.getpid()}_{uuid4().hex[:8]}")
-        vib: Vibrations | None = None
-        try:
+        # In-memory central finite-difference Hessian (same 0.002 Å delta as
+        # constrained/TS checks, avoiding temporary Vibrations JSON files).
+        from scgo.ts_search.neb_surface import finite_difference_hessian
 
-            def _run_fd_vib() -> np.ndarray:
-                nonlocal vib
-                vib = Vibrations(atoms_check, indices=vib_indices, name=vib_name)
-                vib.run()
-                return np.atleast_1d(np.asarray(vib.get_frequencies()))
+        def _run_fd_hessian() -> np.ndarray | None:
+            h_sub = finite_difference_hessian(
+                atoms_check,
+                lambda displaced: _eval_raw_fd_forces(calculator, displaced),
+                n_slab=0,
+                delta=DEFAULT_FD_HESSIAN_DELTA_A,
+            )
+            return _frequencies_from_mobile_hessian(atoms_check, h_sub, vib_indices)
 
-            ok, fd_freqs = _run_hessian_guard("Vibrational analysis", _run_fd_vib)
-            if not ok or fd_freqs is None:
-                return False
-            frequencies = fd_freqs
-        finally:
-            if vib is not None:
-                with contextlib.suppress(OSError, RuntimeError, ValueError):
-                    vib.clean()
-            shutil.rmtree(vib_dir, ignore_errors=True)
+        ok, fd_freqs = _run_hessian_guard("Vibrational analysis", _run_fd_hessian)
+        if not ok or fd_freqs is None:
+            return False
+        frequencies = np.atleast_1d(fd_freqs)
 
     if not np.all(np.isfinite(frequencies)):
         logger.debug("Check failed: Non-finite vibrational frequencies detected")
@@ -1040,26 +1053,6 @@ def is_true_minimum(
     return True
 
 
-def _check_duplicate_in_energy_bins(
-    atoms: Atoms,
-    energy: float,
-    bins_to_check: Iterable[int],
-    energy_bins: dict[int, list[tuple[float, Atoms]]],
-    comparer: Any,
-    energy_tolerance: float,
-) -> bool:
-    """Return True if ``atoms`` matches an existing entry in ``bins_to_check``."""
-    for check_bin in bins_to_check:
-        for unique_energy, unique_atoms_object in energy_bins.get(check_bin, ()):
-            if (
-                len(atoms) == len(unique_atoms_object)
-                and abs(energy - unique_energy) <= energy_tolerance
-                and comparer.looks_like(atoms, unique_atoms_object)
-            ):
-                return True
-    return False
-
-
 def energy_bin_index(energy: float, bin_width: float) -> int:
     """Map *energy* to a floor bin index."""
     if bin_width <= 0:
@@ -1067,31 +1060,26 @@ def energy_bin_index(energy: float, bin_width: float) -> int:
     return math.floor(energy / bin_width)
 
 
-def _find_unique_minima_with_binning(
+def _find_unique_minima_sorted(
     sorted_minima: list[tuple[float, Atoms]],
     comparer: Any,
     energy_tolerance: float,
 ) -> list[tuple[float, Atoms]]:
-    """Deduplicate energy-sorted ``(energy, Atoms)`` pairs via adjacent-bin lookup."""
-    bin_width = max(energy_tolerance, _MIN_ENERGY_BIN_EV)
-    first_energy, first_atoms = sorted_minima[0]
-    energy_bins: dict[int, list[tuple[float, Atoms]]] = {
-        energy_bin_index(first_energy, bin_width): [(first_energy, first_atoms)]
-    }
-    unique_minima: list[tuple[float, Atoms]] = [(first_energy, first_atoms)]
-
+    """Deduplicate energy-sorted ``(energy, Atoms)`` via exact backward window scan."""
+    unique_minima: list[tuple[float, Atoms]] = [sorted_minima[0]]
     for energy, atoms in sorted_minima[1:]:
-        bin_idx = energy_bin_index(energy, bin_width)
-        if not _check_duplicate_in_energy_bins(
-            atoms,
-            energy,
-            (bin_idx - 1, bin_idx),
-            energy_bins,
-            comparer,
-            energy_tolerance,
-        ):
+        n_atoms = len(atoms)
+        is_dup = False
+        for unique_energy, unique_atoms in reversed(unique_minima):
+            if energy - unique_energy > energy_tolerance:
+                break
+            if n_atoms == len(unique_atoms) and comparer.looks_like(
+                atoms, unique_atoms
+            ):
+                is_dup = True
+                break
+        if not is_dup:
             unique_minima.append((energy, atoms))
-            energy_bins.setdefault(bin_idx, []).append((energy, atoms))
     return unique_minima
 
 
@@ -1201,7 +1189,7 @@ def filter_unique_minima(
     bin_comparer = struct_cmp if struct_cmp is not None else comparer
 
     sorted_minima = sorted(valid_minima, key=lambda item: item[0])
-    unique_minima = _find_unique_minima_with_binning(
+    unique_minima = _find_unique_minima_sorted(
         sorted_minima, bin_comparer, resolved_energy_tol
     )
 

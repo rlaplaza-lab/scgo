@@ -42,6 +42,9 @@ _KICK_TRIES = 8
 _KICK_STRENGTH_REF = 1.6
 _KICK_MIN_DISPLACEMENT = 0.8
 _HALF_STEP_FLOOR_FRACTION = 0.5
+_DEFAULT_RATTLE_BOND_FRAC = 0.30
+_DEFAULT_ANISO_IN_PLANE_BOND_FRAC = 0.38
+_DEFAULT_ANISO_NORMAL_BOND_FRAC = 0.08
 
 __all__ = ["AnisotropicRattleMutation", "RattleMutation"]
 
@@ -177,6 +180,8 @@ class _RattleBase(MutationOperator):
                 ):
                     return ctx.lift_clear_of_slab(cand, movable_mask=movable_mask)
                 return cand
+            if self._policy.slab_is_search_target:
+                return cand
             return ctx.apply_surface_placement(
                 cand, parent_pos=pos_ref, movable_mask=movable_mask, mode="seat"
             )
@@ -226,7 +231,7 @@ class _RattleBase(MutationOperator):
             movable_mask=movable_mask,
             max_steps=DEFAULT_RESCUE_MAX_STEPS,
             margin=DEFAULT_PROJECTION_MARGIN,
-            surface_mode="seat",
+            surface_mode="none" if self._policy.slab_is_search_target else "seat",
             try_fast_reconnect=True,
             already_gathered=already_gathered,
         )
@@ -309,7 +314,10 @@ class RattleMutation(_RattleBase):
             nonlocal base_strength
             if base_strength is None:
                 base_strength = _resolve_rattle_amplitude(
-                    self.rattle_strength, num, 0.30, self.move_scale
+                    self.rattle_strength,
+                    num,
+                    _DEFAULT_RATTLE_BOND_FRAC,
+                    self.move_scale,
                 )
             s = base_strength * scale
             st, floor = 2.0 * s, _HALF_STEP_FLOOR_FRACTION * s
@@ -424,10 +432,16 @@ class AnisotropicRattleMutation(_RattleBase):
             if bases is None:
                 bases = (
                     _resolve_rattle_amplitude(
-                        self.in_plane_strength, num, 0.38, self.move_scale
+                        self.in_plane_strength,
+                        num,
+                        _DEFAULT_ANISO_IN_PLANE_BOND_FRAC,
+                        self.move_scale,
                     ),
                     _resolve_rattle_amplitude(
-                        self.normal_strength, num, 0.08, self.move_scale
+                        self.normal_strength,
+                        num,
+                        _DEFAULT_ANISO_NORMAL_BOND_FRAC,
+                        self.move_scale,
                     ),
                 )
             ip, ns = bases[0] * scale, bases[1] * scale

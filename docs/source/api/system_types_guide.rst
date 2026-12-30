@@ -49,7 +49,7 @@ otherwise, while keeping ``allow_adsorbate_surface_detachment=False``):
   fragmentation is off).
 
 For ``*_adsorbate`` types, ``n_core_mobile`` is inferred from
-``adsorbate_definition['core_symbols']``.
+``adsorbate_definition.core_symbols``.
 
 Adsorbate subgraph integrity
 ----------------------------
@@ -181,7 +181,7 @@ When a system has adsorbates, the GA partitions the mobile region with ASE tags
   true.
 
 Operator clash checks use
-:func:`~scgo.initialization.atomic_radii.build_blmin`
+:func:`~scgo.initialization.atomic_radii.build_blmin_from_zs`
 (``BLMIN_RATIO_DEFAULT = 0.7``). Post-operator validation uses the shared
 ``connectivity_factor`` spec via
 :func:`~scgo.system_types.validate_structure_for_system_type`.

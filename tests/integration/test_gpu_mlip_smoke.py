@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -87,20 +86,21 @@ def _make_cuda_calc(backend: str) -> Calculator:
     )
 
 
-def _low_effort_go_params(backend: str) -> tuple[dict[str, Any], str]:
-    from scgo.param_presets import (
-        get_low_effort_torchsim_ga_params,
-        get_low_effort_uma_ga_params,
-        get_low_effort_upet_ga_params,
-    )
+def _low_effort_go_params(backend: str) -> tuple[Any, str]:
+    from scgo.param_presets import get_low_effort_torchsim_ga_params
 
-    builders: dict[str, tuple[Callable[..., Any], str]] = {
-        "mace": (get_low_effort_torchsim_ga_params, "mace"),
-        "uma": (get_low_effort_uma_ga_params, "fairchem"),
-        "upet": (get_low_effort_upet_ga_params, "upet"),
+    specs: dict[str, tuple[str, str]] = {
+        "mace": ("MACE", "mace"),
+        "uma": ("UMA", "fairchem"),
+        "upet": ("UPET", "upet"),
     }
-    fn, model_kind = builders[backend]
-    return fn(system_type="gas_cluster", seed=42), model_kind
+    calculator, model_kind = specs[backend]
+    return (
+        get_low_effort_torchsim_ga_params(
+            calculator, system_type="gas_cluster", seed=42
+        ),
+        model_kind,
+    )
 
 
 @pytest.mark.gpu_smoke

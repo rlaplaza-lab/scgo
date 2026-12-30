@@ -12,7 +12,6 @@ from numpy.random import default_rng
 from scgo.cluster_adsorbate import (
     ClusterAdsorbateConfig,
     attach_fix_bond_lengths,
-    combine_core_adsorbate,
     place_fragment_on_cluster,
     relax_metal_cluster_with_adsorbate,
 )
@@ -23,6 +22,7 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
 )
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 from tests.helpers import assert_pt_o_distance_reasonable, oh_template, pt3_triangle
 
 _OH_BOND = 0.96
@@ -47,7 +47,7 @@ def test_place_oh_succeeds_pt3_fixed_seed() -> None:
     assert oh is not None
     assert oh.get_chemical_symbols() == ["O", "H"]
     assert oh.get_distance(0, 1) == pytest.approx(_OH_BOND, abs=1e-6)
-    combined = combine_core_adsorbate(core, oh)
+    combined = concatenate_inherit_cell_pbc(core, oh)
     assert len(combined) == 5
     ok, err = validate_cluster_structure(
         combined, BLMIN_RATIO_DEFAULT, CONNECTIVITY_FACTOR

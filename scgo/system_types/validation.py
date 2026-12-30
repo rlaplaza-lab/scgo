@@ -107,7 +107,6 @@ def validate_structure_for_system_type(
         get_structure_diagnostics,
     )
     from scgo.surface.validation import (
-        effective_deposit_validation_policy,
         layer_stacking_cutoff_from_template,
         not_connected_message,
         resolve_slab_stacking_cutoff,
@@ -258,11 +257,11 @@ def validate_structure_for_system_type(
                 stacking: float | None,
                 allow_fragmentation_override: bool = False,
             ) -> None:
-                eff_flags = effective_deposit_validation_policy(
-                    flags, n_core_mobile=n_core, adsorbate_fragment_lengths=frags
+                eff_flags = (
+                    replace(flags, allow_cluster_fragmentation=True)
+                    if allow_fragmentation_override
+                    else flags
                 )
-                if allow_fragmentation_override:
-                    eff_flags = replace(eff_flags, allow_cluster_fragmentation=True)
                 ok, msg = validate_supported_cluster_deposit(
                     target,
                     prefix_len,
@@ -304,13 +303,13 @@ def validate_structure_for_system_type(
                 policy.slab_is_search_target
                 and policy.has_adsorbate
                 and n_mobile_slab_search > 0
-                and n_slab_full < len(atoms)
+                and n_slab_full < len(atoms_for_surface)
             ):
                 # Validate slab-as-search-target + adsorbate in two layers:
                 # (1) mobile top slab layer(s) against frozen prefix, then
                 # (2) adsorbate fragment(s) against the full slab.
                 _check_deposit(
-                    atoms[:n_slab_full],
+                    atoms_for_surface[:n_slab_full],
                     n_slab_eff,
                     n_core=None,
                     frags=None,
@@ -318,12 +317,12 @@ def validate_structure_for_system_type(
                     allow_fragmentation_override=True,
                 )
                 _check_deposit(
-                    atoms,
+                    atoms_for_surface,
                     n_slab_full,
                     n_core=0,
                     frags=frag_lengths,
                     stacking=_slab_vdw_cutoff(
-                        atoms.get_chemical_symbols()[n_slab_full:]
+                        atoms_for_surface.get_chemical_symbols()[n_slab_full:]
                     ),
                 )
             else:

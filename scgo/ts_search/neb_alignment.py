@@ -38,19 +38,15 @@ from scgo.ts_search.neb_surface import (
     _SYMMETRY_ROT_ATOL,
     _SYMMETRY_SHIFT_DUP_TOL_A,
     _best_lattice_shift,
-    _cell_array,
     _compact_bonded_positions,
     _displacement_score_improves,
-    _effective_mic_pbc,
     _inplane_periodic_axes,
     _mobile_bond_edge_set,
     _mobile_intact_components,
-    _pbc_for_mic_alignment,
     _requires_surface_pbc_alignment,
     _shared_image_candidates,
     apply_inplane_symmetry,
     consistent_product_positions,
-    extract_fixbondlengths_pairs,
     inplane_symmetry_operations,
     symmetry_anchor_center,
     unwrap_breaks_mic,
@@ -62,7 +58,9 @@ from scgo.utils.comparators import (
     resolve_pair_cor_max,
 )
 from scgo.utils.geometry_math import (
+    effective_mic_pbc,
     find_mic_fast,
+    kabsch_proper_and_improper,
     pairwise_distances,
     rotation_matrix_axis_angle,
     unwrap_fragment_positions,
@@ -81,7 +79,10 @@ from scgo.utils.logging import (
 from scgo.utils.ts_runner_kwargs import (
     NebRunConfig,
 )
-from scgo.utils.validation import extract_fixatoms_indices
+from scgo.utils.validation import (
+    extract_fixatoms_indices,
+    extract_fixbondlengths_pairs,
+)
 
 logger = get_logger(__name__)
 
@@ -345,7 +346,9 @@ def _mic_matching_context(
     """Return (cell, pbc) for MIC-aware fingerprint matching, or (None, None)."""
     if not _requires_surface_pbc_alignment(reactant, n_slab=n_slab):
         return None, None
-    return _cell_array(reactant.cell), _pbc_for_mic_alignment(reactant.pbc)
+    return np.asarray(reactant.cell.array, dtype=float), effective_mic_pbc(
+        reactant, n_slab=n_slab
+    )
 
 
 def _hungarian_per_species(
@@ -955,8 +958,8 @@ def _align_product_surface_pbc(
     shifts. Returns ``(positions, used_symmetry_copy)``.
     """
     ref_pos = reactant.get_positions()
-    cell = _cell_array(reactant.cell)
-    pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
+    cell = np.asarray(reactant.cell.array, dtype=float)
+    pbc_mic = effective_mic_pbc(reactant, n_slab=n_slab)
     axis_a, axis_b = _inplane_periodic_axes(pbc_mic)
 
     fixed_mask = _fixed_atom_mask(reactant)
@@ -1273,22 +1276,6 @@ def _align_product_kabsch_to_reactant(
     return (prod - center_prod) @ rot.T + center_ref
 
 
-def _improper_o3_rotation(
-    ref_centered: np.ndarray, mov_centered: np.ndarray
-) -> np.ndarray:
-    """Best improper orthogonal matrix ``Q in O(3)`` (``det Q = -1``) mapping ``mov_centered @ Q.T ≈ ref_centered``."""
-    if len(ref_centered) == 0:
-        return np.diag([1.0, 1.0, -1.0])
-    corr = mov_centered.T @ ref_centered
-    u, _s, vt = np.linalg.svd(corr)
-    rot = vt.T @ u.T
-    if float(np.linalg.det(rot)) > 0.0:
-        vt = vt.copy()
-        vt[-1, :] *= -1.0
-        rot = vt.T @ u.T
-    return rot
-
-
 def _rematch_gas_core_and_kabsch(
     reactant: Atoms,
     pos_j: np.ndarray,
@@ -1325,22 +1312,28 @@ def _rematch_gas_core_and_kabsch(
     for base_p, base_n in seed_orders:
         c_prod0 = base_p[:n_core].mean(axis=0)
         prod_c0 = base_p[:n_core] - c_prod0
-        rot_prop = _kabsch_rotation(ref_c, prod_c0) if n_core >= 2 else np.eye(3)
-        rot_refl = (
-            _improper_o3_rotation(ref_c, prod_c0)
-            if n_core >= 2
-            else np.diag([1.0, 1.0, -1.0])
-        )
-        for seed_rot in (rot_prop, rot_refl):
+        if n_core >= 2:
+            rot_prop, rot_refl = kabsch_proper_and_improper(ref_c, prod_c0)
+        else:
+            rot_prop, rot_refl = np.eye(3), np.diag([1.0, 1.0, -1.0])
+        for is_refl, seed_rot in ((False, rot_prop), (True, rot_refl)):
             # Seed permutation from proper or reflected frame, then apply ONLY
             # proper SO(3) Kabsch rotations to original unreflected coordinates.
             cand_pos, cand_nums = base_p.copy(), base_n.copy()
             query_core = (base_p[:n_core] - c_prod0) @ seed_rot.T + c_ref
+            skip_cand = False
             for step in range(_GAS_CORE_REMATCH_MAX_ITERS):
                 order, _ = _hungarian_species_order(
                     ref_core, query_core, nums_i, cand_nums[:n_core], squared=True
                 )
-                if step > 0 and np.array_equal(order, identity_order):
+                if np.array_equal(order, identity_order):
+                    if step == 0:
+                        if is_refl:
+                            skip_cand = True
+                            break
+                        cand_pos = _align_product_kabsch_to_reactant(
+                            reactant, cand_pos, n_slab=0, n_core_mobile=n_core
+                        )
                     break
                 cand_pos[:n_core] = cand_pos[:n_core][order]
                 cand_nums[:n_core] = cand_nums[:n_core][order]
@@ -1348,6 +1341,8 @@ def _rematch_gas_core_and_kabsch(
                     reactant, cand_pos, n_slab=0, n_core_mobile=n_core
                 )
                 query_core = cand_pos[:n_core]
+            if skip_cand:
+                continue
             diff = cand_pos[:n_core] - ref_core
             ssd = float(np.sum(diff * diff))
             if ssd < best_ssd - 1e-12:
@@ -1427,7 +1422,9 @@ def _pair_mic_context(
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Return ``(cell, pbc)`` for MIC pair gates, or ``(None, None)``."""
     if use_mic and bool(np.any(atoms.pbc)):
-        return _cell_array(atoms.cell), _effective_mic_pbc(atoms, n_slab=n_slab)
+        return np.asarray(atoms.cell.array, dtype=float), effective_mic_pbc(
+            atoms, n_slab=n_slab
+        )
     return None, None
 
 
@@ -1625,6 +1622,19 @@ def align_and_polish_frozen_core_pair(
 
     _pin_frozen(prod_ep, pos_j)
     prod_ep.numbers = nums_j
+    n_ads_i = int(neb_cfg.n_adsorbate_mobile or 0)
+    if n_ads_i > 0 and i1 + n_ads_i <= len(react_ep):
+        _match_adsorbate_block(
+            react_ep,
+            prod_ep,
+            n_slab_i,
+            n_core_i,
+            n_ads_i,
+            mic_cell=mic_cell,
+            mic_pbc=mic_pbc,
+            adsorbate_fragment_lengths=neb_cfg.adsorbate_fragment_lengths,
+            max_lattice_shift=int(neb_cfg.neb_surface_max_lattice_shift),
+        )
     _align_fixbondlengths_to_reactant(prod_ep, react_ep.constraints)
     prod_ep.calc = None
     prod_ep.arrays.pop("forces", None)
@@ -1787,7 +1797,7 @@ def align_endpoints_for_interpolation(
     """Align ``a2_copy`` onto ``a1_copy`` in-place and return ``moiety_breaks_mic``."""
     orig_a2_pos = a2_copy.get_positions().copy()
     orig_a2_nums = a2_copy.numbers.copy()
-    orig_a2_cell = _cell_array(a2_copy.cell).copy()
+    orig_a2_cell = np.asarray(a2_copy.cell.array, dtype=float).copy()
 
     n_slab_i = int(n_slab)
     n_atom = len(a1_copy)
@@ -1800,7 +1810,7 @@ def align_endpoints_for_interpolation(
         if len(mobile_a1) >= 2:
             compacted_r = _compact_bonded_positions(
                 a1_copy[mobile_a1],
-                pbc=_pbc_for_mic_alignment(a1_copy.pbc),
+                pbc=effective_mic_pbc(a1_copy, n_slab=n_slab_i),
                 connectivity_factor=connectivity_factor,
             )
             r_pos = a1_copy.get_positions().copy()
@@ -1907,7 +1917,7 @@ def align_endpoints_for_interpolation(
                 anchor_mask = _anchor_mask(
                     a1_copy, n_slab=n_slab_i, fixed_mask=_fixed_atom_mask(a1_copy)
                 )
-                pbc_mic_arr = _pbc_for_mic_alignment(a1_copy.pbc)
+                pbc_mic_arr = effective_mic_pbc(a1_copy, n_slab=n_slab_i)
                 axis_a, axis_b = _inplane_periodic_axes(pbc_mic_arr)
                 ads_components = _mobile_intact_components(
                     a1_copy,
@@ -1920,7 +1930,7 @@ def align_endpoints_for_interpolation(
                     _collective_mobile_lattice_snap(
                         a1_copy.get_positions(),
                         a2_copy.get_positions(),
-                        _cell_array(a1_copy.cell),
+                        np.asarray(a1_copy.cell.array, dtype=float),
                         pbc_mic_arr,
                         ads_components,
                         axis_a=axis_a,
@@ -1998,7 +2008,9 @@ def align_endpoints_for_interpolation(
         or moiety_unwrapped
         or not np.array_equal(a2_copy.numbers, orig_a2_nums)
         or not np.allclose(a2_copy.get_positions(), orig_a2_pos, atol=1e-12)
-        or not np.allclose(_cell_array(a2_copy.cell), orig_a2_cell, atol=1e-12)
+        or not np.allclose(
+            np.asarray(a2_copy.cell.array, dtype=float), orig_a2_cell, atol=1e-12
+        )
     )
     if a2_transformed:
         _clear_cached_energy_tags(a2_copy)

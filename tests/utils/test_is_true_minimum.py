@@ -15,9 +15,9 @@ from ase import Atoms
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms
 from ase.optimize import LBFGS
-from ase.vibrations import Vibrations
 
 from scgo.utils.helpers import (
+    _frequencies_from_mobile_hessian,
     is_true_minimum,
     perform_local_relaxation,
     resolve_imag_freq_threshold,
@@ -67,87 +67,52 @@ def _vib_leftovers() -> list[str]:
     return found
 
 
-def _make_mock_vibrations(freqs: list[float | complex]) -> type:
-    """Build a minimal ``Vibrations`` stub returning *freqs*."""
-    freq_arr = np.array(freqs)
+def _patch_mock_mobile_freqs(
+    monkeypatch: pytest.MonkeyPatch, freqs: list[float | complex] | np.ndarray
+) -> dict[str, Any]:
+    """Stub in-memory FD Hessian + frequency conversion to return *freqs*."""
+    freq_arr = np.asarray(freqs)
+    state: dict[str, Any] = {"last_indices": None, "fd_calls": 0, "freq_calls": 0}
 
-    class _MockVibrations:
-        def __init__(
-            self,
-            atoms: Atoms,
-            name: str | None = None,
-            indices: list[int] | None = None,
-        ) -> None:
-            self.atoms = atoms
-            self.indices = indices
+    def _fake_fd_hessian(atoms: Atoms, *_args: Any, **_kwargs: Any) -> np.ndarray:
+        state["fd_calls"] += 1
+        n_dof = 3 * len(atoms)
+        return np.eye(n_dof, dtype=np.float64)
 
-        def run(self) -> None:
-            pass
+    def _fake_mobile_freqs(
+        _atoms: Atoms, _h_sub: np.ndarray, vib_indices: list[int]
+    ) -> np.ndarray:
+        state["freq_calls"] += 1
+        state["last_indices"] = list(vib_indices)
+        return freq_arr
 
-        def get_frequencies(self) -> np.ndarray:
-            return freq_arr
-
-        def clean(self) -> None:
-            pass
-
-    return _MockVibrations
-
-
-MockVibrationsSaddle = _make_mock_vibrations([-100.0, 0.0, 0.0, 50.0, 100.0, 150.0])
-MockVibrationsTrueMinimum = _make_mock_vibrations([-0.1, 0.0, 0.1, 50.0, 100.0, 150.0])
-MockVibrationsImaginary = _make_mock_vibrations(
-    [0 + 965j, 0 + 0j, 0 + 0j, 50 + 0j, 100 + 0j, 150 + 0j]
-)
-MockVibrationsComplexRealMinimum = _make_mock_vibrations(
-    [-0.1 + 0j, 0 + 0j, 0.1 + 0j, 50 + 0j, 100 + 0j, 150 + 0j]
-)
-
-
-def _make_vibrations_capture() -> tuple[type, dict[str, Any]]:
-    """Return a fresh Vibrations mock class and per-test capture dict (no class globals)."""
-    state: dict[str, Any] = {"last_indices": None, "call_count": 0}
-
-    class _VibrationsCapture:
-        def __init__(
-            self,
-            atoms: Atoms,
-            name: str | None = None,
-            indices: list[int] | None = None,
-        ) -> None:
-            self.atoms = atoms
-            state["last_indices"] = indices
-            state["call_count"] += 1
-
-        def run(self) -> None:
-            pass
-
-        def get_frequencies(self) -> np.ndarray:
-            return np.array([0.0, 0.0, 0.0, 50.0, 100.0, 150.0])
-
-        def clean(self) -> None:
-            pass
-
-    return _VibrationsCapture, state
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_surface.finite_difference_hessian", _fake_fd_hessian
+    )
+    monkeypatch.setattr(
+        "scgo.utils.helpers._frequencies_from_mobile_hessian", _fake_mobile_freqs
+    )
+    return state
 
 
 @pytest.mark.parametrize(
-    "mock_cls,expected",
+    "freqs,expected",
     [
-        (MockVibrationsImaginary, False),
-        (MockVibrationsSaddle, False),
-        (MockVibrationsComplexRealMinimum, True),
-        (MockVibrationsTrueMinimum, True),
+        ([0 + 965j, 0 + 0j, 0 + 0j, 50 + 0j, 100 + 0j, 150 + 0j], False),
+        ([-100.0, 0.0, 0.0, 50.0, 100.0, 150.0], False),
+        ([-0.1 + 0j, 0 + 0j, 0.1 + 0j, 50 + 0j, 100 + 0j, 150 + 0j], True),
+        ([-0.1, 0.0, 0.1, 50.0, 100.0, 150.0], True),
     ],
 )
-def test_is_true_minimum_via_vibrations_mock(
-    monkeypatch: pytest.MonkeyPatch, mock_cls: type[Any], expected: bool
+def test_is_true_minimum_via_mobile_frequency_spectra(
+    monkeypatch: pytest.MonkeyPatch, freqs: list[float | complex], expected: bool
 ) -> None:
-    """Mocked vibration spectra drive the Hessian-based minimum verdict."""
+    """In-memory mobile Hessian frequency spectra drive the minimum verdict."""
     atoms = Atoms(["Pt", "Pt"], positions=[[0, 0, 0], [0, 0, 2.5]])
     atoms.calc = EMT()
     perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.01, steps=20)
 
-    monkeypatch.setattr("scgo.utils.helpers.Vibrations", mock_cls)
+    state = _patch_mock_mobile_freqs(monkeypatch, freqs)
 
     is_min = is_true_minimum(
         atoms,
@@ -157,6 +122,7 @@ def test_is_true_minimum_via_vibrations_mock(
         imag_freq_threshold=50.0,
     )
     assert is_min is expected
+    assert state["fd_calls"] == 1 and state["freq_calls"] == 1
 
 
 def test_is_true_minimum_high_forces() -> None:
@@ -189,7 +155,12 @@ def test_is_true_minimum_hessian_skipped() -> None:
 def test_is_true_minimum_real_hessian(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from scgo.ts_search.neb_surface import finite_difference_hessian
+    from scgo.utils.helpers import _eval_raw_fd_forces
+
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
     atoms = Atoms(["Pt", "Pt"], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]])
     calc = EMT()
@@ -202,6 +173,7 @@ def test_is_true_minimum_real_hessian(
         steps=50,
     )
 
+    before_entries = set(tmp_path.iterdir())
     is_min = is_true_minimum(
         atoms,
         calculator=calc,
@@ -209,15 +181,15 @@ def test_is_true_minimum_real_hessian(
         check_hessian=True,
         imag_freq_threshold=50.0,
     )
-
     assert is_min is True
-    atoms.calc = calc
-    vib = Vibrations(atoms, name="vib_modes")
-    try:
-        vib.run()
-        freqs = vib.get_frequencies()
-    finally:
-        vib.clean()
+    # Unified in-memory FD Hessian creates zero temp dirs or vibration JSON files.
+    assert set(tmp_path.iterdir()) == before_entries
+
+    h_sub = finite_difference_hessian(
+        atoms, lambda imgs: _eval_raw_fd_forces(calc, imgs), n_slab=0
+    )
+    freqs = _frequencies_from_mobile_hessian(atoms, h_sub, [0, 1])
+    assert freqs is not None
 
     moi = atoms.get_moments_of_inertia(vectors=False)
     is_linear = any(np.isclose(moi, 0, atol=1e-5))
@@ -262,15 +234,12 @@ def test_is_true_minimum_fmax_threshold_variations() -> None:
 def test_is_true_minimum_imag_freq_threshold_variations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test various imag_freq_threshold values with mocked vibrations."""
+    """Test various imag_freq_threshold values with mocked mobile frequencies."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
     atoms.calc = EMT()
     perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.01, steps=10)
 
-    monkeypatch.setattr(
-        "scgo.utils.helpers.Vibrations",
-        _make_mock_vibrations([-5.0, 0.0, 0.0, 50.0, 100.0, 150.0]),
-    )
+    _patch_mock_mobile_freqs(monkeypatch, [-5.0, 0.0, 0.0, 50.0, 100.0, 150.0])
 
     is_min_strict = is_true_minimum(
         atoms,
@@ -319,16 +288,26 @@ def test_is_true_minimum_force_threshold_boundary() -> None:
 
 
 def test_is_true_minimum_passes_explicit_vibration_indices(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """SCGO derives Vibrations indices from FixAtoms and passes them explicitly."""
+    """SCGO derives mobile indices from FixAtoms and builds the in-memory FD Hessian without temp dirs."""
+    monkeypatch.chdir(tmp_path)
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
     atoms.calc = EMT()
     atoms.set_constraint(FixAtoms(indices=[0]))  # freeze atom 0
     perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.01, steps=10)
 
-    capture_cls, state = _make_vibrations_capture()
-    monkeypatch.setattr("scgo.utils.helpers.Vibrations", capture_cls)
+    seen: list[tuple[list[int], tuple[int, ...]]] = []
+
+    def _spy_mobile_freqs(
+        atoms_check: Atoms, h_sub: np.ndarray, vib_indices: list[int]
+    ) -> np.ndarray | None:
+        seen.append((list(vib_indices), tuple(h_sub.shape)))
+        return _frequencies_from_mobile_hessian(atoms_check, h_sub, vib_indices)
+
+    monkeypatch.setattr(
+        "scgo.utils.helpers._frequencies_from_mobile_hessian", _spy_mobile_freqs
+    )
 
     is_min = is_true_minimum(
         atoms,
@@ -338,8 +317,8 @@ def test_is_true_minimum_passes_explicit_vibration_indices(
         imag_freq_threshold=50.0,
     )
     assert is_min is True
-    assert list(state["last_indices"]) == [1]
-    assert state["call_count"] == 1
+    assert seen == [([1], (3, 3))]
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_is_true_minimum_unconstrained_full_indices(
@@ -350,8 +329,7 @@ def test_is_true_minimum_unconstrained_full_indices(
     atoms.calc = EMT()
     perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.05, steps=10)
 
-    capture_cls, state = _make_vibrations_capture()
-    monkeypatch.setattr("scgo.utils.helpers.Vibrations", capture_cls)
+    state = _patch_mock_mobile_freqs(monkeypatch, [0.0, 0.0, 0.0, 50.0, 100.0, 150.0])
 
     is_true_minimum(
         atoms,
@@ -360,19 +338,19 @@ def test_is_true_minimum_unconstrained_full_indices(
         check_hessian=True,
         imag_freq_threshold=50.0,
     )
-    assert list(state["last_indices"]) == [0, 1, 2]
+    assert state["last_indices"] == [0, 1, 2]
+    assert state["fd_calls"] == 1
 
 
 def test_is_true_minimum_all_fixed_skips_hessian(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When every atom is fixed, the Hessian check is skipped (no Vibrations call)."""
+    """When every atom is fixed, the Hessian check is skipped (no FD call)."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.0]])
     atoms.calc = EMT()
     atoms.set_constraint(FixAtoms(indices=[0, 1]))
 
-    capture_cls, state = _make_vibrations_capture()
-    monkeypatch.setattr("scgo.utils.helpers.Vibrations", capture_cls)
+    state = _patch_mock_mobile_freqs(monkeypatch, [0.0, 0.0, 0.0, 50.0, 100.0, 150.0])
 
     is_min = is_true_minimum(
         atoms,
@@ -382,13 +360,15 @@ def test_is_true_minimum_all_fixed_skips_hessian(
         imag_freq_threshold=50.0,
     )
     assert is_min is True
-    assert state["call_count"] == 0
+    assert state["fd_calls"] == 0 and state["freq_calls"] == 0
 
 
 def test_is_true_minimum_no_moments_of_inertia_for_periodic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Periodic / constrained checks log zero modes as 0, skipping inertia calc."""
+    import logging
+
     atoms = Atoms(
         "Pt2",
         positions=[[0, 0, 0], [0, 0, 2.0]],
@@ -404,9 +384,9 @@ def test_is_true_minimum_no_moments_of_inertia_for_periodic(
         moi_calls["n"] += 1
         return np.array([1.0, 1.0, 1.0])
 
-    capture_cls, _ = _make_vibrations_capture()
+    _patch_mock_mobile_freqs(monkeypatch, [0.0, 0.0, 0.0, 50.0, 100.0, 150.0])
     monkeypatch.setattr(type(atoms), "get_moments_of_inertia", _moi)
-    monkeypatch.setattr("scgo.utils.helpers.Vibrations", capture_cls)
+    logging.getLogger("scgo.utils.helpers").setLevel(logging.DEBUG)
 
     is_min = is_true_minimum(
         atoms,
@@ -445,27 +425,9 @@ def test_is_true_minimum_rejects_non_finite_forces(bad_val: float) -> None:
 def test_is_true_minimum_rejects_non_finite_frequencies(
     monkeypatch: pytest.MonkeyPatch, bad_freqs: np.ndarray
 ) -> None:
-    class _BadFreqVib:
-        def __init__(
-            self,
-            atoms: Atoms,
-            name: str | None = None,
-            indices: list[int] | None = None,
-        ) -> None:
-            pass
-
-        def run(self) -> None:
-            pass
-
-        def get_frequencies(self) -> np.ndarray:
-            return bad_freqs
-
-        def clean(self) -> None:
-            pass
-
     atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]])
     perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.01, steps=20)
-    monkeypatch.setattr("scgo.utils.helpers.Vibrations", _BadFreqVib)
+    _patch_mock_mobile_freqs(monkeypatch, bad_freqs)
 
     assert is_true_minimum(atoms, calculator=EMT(), check_hessian=True) is False
 
@@ -473,7 +435,7 @@ def test_is_true_minimum_rejects_non_finite_frequencies(
 def test_is_true_minimum_prefers_analytical_get_hessian_and_mass_scales_auto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Calculators exposing get_hessian bypass Vibrations; auto cutoff scales with mass."""
+    """Calculators exposing get_hessian bypass finite-difference Hessian; auto cutoff scales with mass."""
     ch4 = Atoms(
         "CH4", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [-1, 0, 0]]
     )
@@ -482,13 +444,14 @@ def test_is_true_minimum_prefers_analytical_get_hessian_and_mass_scales_auto(
     pt_cut = resolve_imag_freq_threshold("auto", atoms=pt2)
     assert 15.0 <= pt_cut <= 17.5
 
-    class _FailIfCalledVib:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            raise AssertionError(
-                "Vibrations must not run when get_hessian is available"
-            )
+    def _forbid_fd_hessian(*_args: Any, **_kwargs: Any) -> np.ndarray:
+        raise AssertionError(
+            "finite_difference_hessian must not run when get_hessian is available"
+        )
 
-    monkeypatch.setattr("scgo.utils.helpers.Vibrations", _FailIfCalledVib)
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_surface.finite_difference_hessian", _forbid_fd_hessian
+    )
 
     class _AnalyticalCalc:
         def __init__(self, eigval_ev_per_ang2: float) -> None:

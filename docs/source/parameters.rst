@@ -317,7 +317,9 @@ sequential). Set ``-2`` or ``-1`` to parallelize population initialization,
 offspring construction, and post-GO validation together. Per-stage keys
 (``n_jobs_population_init``, ``n_jobs_offspring``, ``validation_n_jobs``)
 override that default when set. See :doc:`/installation` for full semantics.
-The full TorchSim/UMA/UPET benchmark presets default to ``-2`` (low-effort presets default to ``1``).
+:func:`~scgo.param_presets.get_torchsim_ga_params` (MACE/UMA/UPET,
+``effort="auto"`` and ``effort="benchmark"``) defaults to ``-2``
+(:func:`~scgo.param_presets.get_low_effort_torchsim_ga_params` defaults to ``1``).
 
 .. code-block:: python
 
@@ -715,7 +717,7 @@ when a finite cap truncates the list.
   screening runs both when ``max_pairs=None`` and when ``max_pairs=N`` is
   positive; for positive ``max_pairs=N``, the select pool oversamples
   monotonically to ``min(10 * max_pairs, max(2 * max_pairs, 50))``
-  (:func:`~scgo.ts_search.transition_state_io.ts_pair_select_cap`) before
+  (:func:`~scgo.ts_search.transition_state_io.resolve_ts_pair_select_cap`) before
   truncating to ``max_pairs`` for NEB.
 
 Per-system-type defaults (with a caller-set ``max_pairs=N``):

@@ -7,7 +7,6 @@ Pure validation and coercion (no EMT/GA). Complements
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
-from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -17,7 +16,6 @@ from ase import Atoms
 from scgo.exceptions import SCGOValidationError
 from scgo.system_types import (
     AdsorbateDefinition,
-    as_adsorbate_definition,
     extract_adsorbate_definition_from_params,
     flatten_adsorbate_symbols,
     normalize_adsorbates_input,
@@ -32,33 +30,15 @@ def test_adsorbate_definition_frozen_and_effective_lengths() -> None:
         core_symbols=["Pt", "Pt"],
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[],
+        fragment_bond_axis=(0, 1),
     )
     assert ads.n_core == 2
     assert ads.n_adsorbate == 2
     assert ads.effective_fragment_lengths == [2]
+    assert ads.fragment_bond_axis == [0, 1]
     assert AdsorbateDefinition(core_symbols=["Pt"]).effective_fragment_lengths == []
     with pytest.raises(FrozenInstanceError):
         ads.core_symbols = ["Au"]  # type: ignore[misc]
-
-
-def test_from_dict_defaults_and_fields() -> None:
-    empty = AdsorbateDefinition.from_dict({})
-    assert empty.core_symbols == []
-    assert empty.adsorbate_symbols == []
-    assert empty.adsorbate_fragment_lengths == []
-
-    ads = AdsorbateDefinition.from_dict(
-        {
-            "core_symbols": ["Pt", "Pt"],
-            "adsorbate_symbols": ["O", "H"],
-            "adsorbate_fragment_lengths": [2],
-        }
-    )
-    assert ads.core_symbols == ["Pt", "Pt"]
-    assert ads.adsorbate_symbols == ["O", "H"]
-    assert ads.adsorbate_fragment_lengths == [2]
-    assert ads.fragment_anchor_index is None
-    assert ads.fragment_bond_axis is None
 
 
 @pytest.mark.parametrize(
@@ -71,6 +51,7 @@ def test_from_dict_defaults_and_fields() -> None:
         ({"adsorbate_fragment_lengths": [-1, 3]}, "positive"),
         ({"fragment_anchor_index": 1.0}, "fragment_anchor_index"),
         ({"fragment_anchor_index": -1}, "non-negative"),
+        ({"fragment_anchor_index": 99}, "fragment_anchor_index"),
         ({"fragment_bond_axis": [0]}, "fragment_bond_axis"),
         ({"fragment_bond_axis": [0, 1, 2]}, "fragment_bond_axis"),
         ({"fragment_bond_axis": ["a", "b"]}, "fragment_bond_axis"),
@@ -78,45 +59,34 @@ def test_from_dict_defaults_and_fields() -> None:
         ({"fragment_bond_axis": [-1, 1]}, "non-negative"),
     ],
 )
-def test_from_dict_and_init_reject_bad_fields(data: dict[str, Any], match: str) -> None:
+def test_adsorbate_definition_init_rejects_bad_fields(
+    data: dict[str, Any], match: str
+) -> None:
     payload = {"core_symbols": ["Pt"], "adsorbate_symbols": ["O", "H"], **data}
     with pytest.raises(SCGOValidationError, match=match):
-        AdsorbateDefinition.from_dict(payload)
-    with pytest.raises(SCGOValidationError, match=match):
         AdsorbateDefinition(**payload)
-
-
-def test_as_adsorbate_definition_coercion() -> None:
-    assert as_adsorbate_definition(None) is None
-    ads = AdsorbateDefinition(
-        core_symbols=["Pt"],
-        adsorbate_symbols=["O", "H"],
-        fragment_bond_axis=(0, 1),
-    )
-    assert ads.fragment_bond_axis == [0, 1]
-    assert as_adsorbate_definition(ads) is ads
-    coerced = as_adsorbate_definition(
-        MappingProxyType({"core_symbols": ["Pt"], "adsorbate_symbols": ["O", "H"]})
-    )
-    assert isinstance(coerced, AdsorbateDefinition)
-    assert coerced.core_symbols == ["Pt"]
-    with pytest.raises(SCGOValidationError, match="dict or AdsorbateDefinition"):
-        as_adsorbate_definition(["Pt", "O", "H"])  # type: ignore[arg-type]
 
 
 def test_extract_adsorbate_definition_from_params() -> None:
     assert extract_adsorbate_definition_from_params(None) is None
     assert extract_adsorbate_definition_from_params({}) is None
-    ads = extract_adsorbate_definition_from_params(
-        {
-            "adsorbate_definition": {
-                "core_symbols": ["Pt"],
-                "adsorbate_symbols": ["O", "H"],
-            }
-        }
+    expected = AdsorbateDefinition(
+        core_symbols=["Pt"],
+        adsorbate_symbols=["O", "H"],
     )
-    assert ads is not None
-    assert ads.core_symbols == ["Pt"]
+    assert (
+        extract_adsorbate_definition_from_params({"adsorbate_definition": expected})
+        is expected
+    )
+    with pytest.raises(SCGOValidationError, match="AdsorbateDefinition"):
+        extract_adsorbate_definition_from_params(
+            {
+                "adsorbate_definition": {
+                    "core_symbols": ["Pt"],
+                    "adsorbate_symbols": ["O", "H"],
+                }
+            }
+        )
 
 
 def test_normalize_and_flatten_adsorbates() -> None:
@@ -279,16 +249,3 @@ def test_adsorbate_definition_isolation_and_np_int64() -> None:
 def test_adsorbate_definition_rejects_none_list_fields(kwargs: dict[str, Any]) -> None:
     with pytest.raises(SCGOValidationError, match="cannot be None"):
         AdsorbateDefinition(**kwargs)  # type: ignore[arg-type]
-
-
-def test_from_dict_normalizes_explicit_none_lists_to_empty() -> None:
-    ads = AdsorbateDefinition.from_dict(
-        {
-            "core_symbols": None,
-            "adsorbate_symbols": None,
-            "adsorbate_fragment_lengths": None,
-        }
-    )
-    assert ads.core_symbols == []
-    assert ads.adsorbate_symbols == []
-    assert ads.adsorbate_fragment_lengths == []

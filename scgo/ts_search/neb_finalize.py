@@ -49,7 +49,6 @@ from scgo.ts_search.neb_surface import (
     _requires_surface_pbc_alignment,
     classify_band,
     constrained_vibrational_spectrum,
-    extract_fixbondlengths_pairs,
     finite_difference_hessian,
 )
 from scgo.utils.combine_atoms import copy_atoms
@@ -60,6 +59,7 @@ from scgo.utils.logging import (
 from scgo.utils.ts_runner_kwargs import (
     NebRunConfig,
 )
+from scgo.utils.validation import extract_fixbondlengths_pairs
 
 if TYPE_CHECKING:
     from scgo.calculators.torchsim_neb import NebBandRelaxOutput
@@ -120,13 +120,18 @@ def _make_neb_hessian_evaluators(
         )
         if not callable(get_h):
             return None
-        try:
-            raw = get_h(ts_img)
-        except (AttributeError, TypeError):
-            return None
+        raw = get_h(ts_img)
         if raw is None:
             return None
         arr = np.asarray(raw, dtype=float)
+        if (
+            arr.ndim == 4
+            and arr.shape[1] == 3
+            and arr.shape[3] == 3
+            and arr.shape[0] == arr.shape[2]
+        ):
+            n_h = int(arr.shape[0])
+            arr = arr.reshape(3 * n_h, 3 * n_h)
         if not np.all(np.isfinite(arr)):
             logger.warning(
                 "Analytical TS Hessian contains non-finite entries; falling back to finite differences."

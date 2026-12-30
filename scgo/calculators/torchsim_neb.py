@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -12,16 +13,13 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 
-from scgo.calculators.ase_batch_relaxer import (
-    _finalize_torchsim_atoms,
-    _reattach_input_metadata,
-)
 from scgo.calculators.torch_device import is_cuda_device, torch
 from scgo.calculators.torchsim_autobatch import (
     OOM_SCALER_BACKOFF_STEPS,
-    build_autobatcher,
     evict_batcher_cached_states,
+    run_items_recovering_oom,
 )
+from scgo.calculators.torchsim_params import _finalize_torchsim_atoms
 from scgo.constants import DEFAULT_NEB_SPRING_CONSTANT
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.utils.combine_atoms import copy_atoms
@@ -30,7 +28,6 @@ from scgo.utils.geometry_math import (
     find_mic_fast,
 )
 from scgo.utils.logging import get_logger
-from scgo.utils.torchsim_policy import require_torchsim_neb
 from scgo.utils.validation import extract_fixatoms_indices
 
 logger = get_logger(__name__)
@@ -56,6 +53,14 @@ class NebBandRelaxOutput:
     error: str | None = None
 
 
+@functools.lru_cache(maxsize=1)
+def _get_neb_forces_fn() -> Any:
+    """Import and cache ``torch_sim.workflows.neb.neb_forces`` once."""
+    from torch_sim.workflows.neb import neb_forces  # type: ignore
+
+    return neb_forces
+
+
 def apply_constrained_neb_forces(
     state: Any,
     energy: Any,
@@ -65,8 +70,7 @@ def apply_constrained_neb_forces(
     climb: bool,
 ) -> Any:
     """Apply ``state.constraints`` before and after ``torch_sim.workflows.neb.neb_forces``."""
-    require_torchsim_neb()
-    from torch_sim.workflows.neb import neb_forces  # type: ignore
+    neb_forces = _get_neb_forces_fn()
 
     forces_in = raw_forces
     if state.constraints:
@@ -142,7 +146,15 @@ def _tracked_neb_model_cls() -> type[Any]:
                 if n_tot is not None
                 else None
             )
-            self._last_raw_forces: dict[int, np.ndarray] = {}
+            self._role_mask_cache: (
+                tuple[
+                    tuple[Any, ...],
+                    weakref.ReferenceType[Any],
+                    weakref.ReferenceType[Any],
+                    tuple[Any, Any, Any, Any],
+                ]
+                | None
+            ) = None
 
         def reset_step_tracking(self) -> None:
             self.band_steps.zero_()
@@ -152,7 +164,43 @@ def _tracked_neb_model_cls() -> type[Any]:
             if self._last_raw_forces_buf is not None:
                 self._last_raw_forces_buf.zero_()
                 self._has_raw_forces.zero_()
-            self._last_raw_forces.clear()
+            self._role_mask_cache = None
+
+        def _get_role_masks(
+            self, band_roles: Any, system_idx: Any
+        ) -> tuple[Any, Any, Any, Any]:
+            key = (
+                getattr(band_roles, "_version", None),
+                id(band_roles),
+                band_roles.shape,
+                getattr(system_idx, "_version", None),
+                id(system_idx),
+                system_idx.shape,
+            )
+            cached = self._role_mask_cache
+            if (
+                cached is not None
+                and cached[0] == key
+                and cached[1]() is band_roles
+                and cached[2]() is system_idx
+            ):
+                return cached[3]
+            interior_mask = band_roles == 0
+            interior_sys_idx = torch.nonzero(interior_mask, as_tuple=False).reshape(-1)
+            interior_atom_mask = interior_mask[system_idx]
+            r_mask = band_roles == -1
+            p_mask = band_roles == 1
+            val = (interior_sys_idx, interior_atom_mask, r_mask, p_mask)
+            try:
+                self._role_mask_cache = (
+                    key,
+                    weakref.ref(band_roles),
+                    weakref.ref(system_idx),
+                    val,
+                )
+            except TypeError:
+                self._role_mask_cache = None
+            return val
 
         def _record_raw_forces(
             self,
@@ -160,37 +208,26 @@ def _tracked_neb_model_cls() -> type[Any]:
             raw_forces: Any,
             *,
             atom_mask: Any | None = None,
-            sys_subset: Any | None = None,
         ) -> None:
             if raw_forces is None:
                 return
             atom_ids = state.atom_extras.get("scgo_atom_id")
-            if (
-                atom_ids is not None
-                and self._last_raw_forces_buf is not None
-                and self._has_raw_forces is not None
-            ):
-                target_ids = atom_ids[atom_mask] if atom_mask is not None else atom_ids
-                self._last_raw_forces_buf[target_ids] = raw_forces.detach().to(
-                    self._dtype
-                )
-                self._has_raw_forces[target_ids] = True
+            if atom_ids is None:
                 return
-            sys_ids_t = state.system_extras.get("scgo_sys_id")
-            if sys_ids_t is None:
-                return
-            counts = state.n_atoms_per_system.tolist()
-            sys_ids = sys_ids_t.detach().cpu().tolist()
-            indices = (
-                [int(i) for i in sys_subset.detach().cpu().tolist()]
-                if sys_subset is not None
-                else list(range(len(sys_ids)))
-            )
-            chunks = raw_forces.detach().cpu().split([counts[i] for i in indices])
-            for idx_local, f_chunk in zip(indices, chunks, strict=True):
-                self._last_raw_forces[int(sys_ids[idx_local])] = f_chunk.numpy().astype(
-                    np.float64, copy=True
+            target_ids = atom_ids[atom_mask] if atom_mask is not None else atom_ids
+            if self._last_raw_forces_buf is None or self._has_raw_forces is None:
+                n_tot = max(
+                    int(state.n_atoms),
+                    int(target_ids.max().item()) + 1 if target_ids.numel() > 0 else 0,
                 )
+                self._last_raw_forces_buf = torch.zeros(
+                    (n_tot, 3), dtype=self._dtype, device=self._device
+                )
+                self._has_raw_forces = torch.zeros(
+                    n_tot, dtype=torch.bool, device=self._device
+                )
+            self._last_raw_forces_buf[target_ids] = raw_forces.detach().to(self._dtype)
+            self._has_raw_forces[target_ids] = True
 
         def extract_raw_forces_by_sys(self, state_in: Any) -> dict[int, np.ndarray]:
             sys_ids_t = state_in.system_extras.get("scgo_sys_id")
@@ -202,7 +239,7 @@ def _tracked_neb_model_cls() -> type[Any]:
                 or atom_ids_t is None
                 or not bool(self._has_raw_forces.any().item())
             ):
-                return dict(self._last_raw_forces)
+                return {}
             buf_np = np.asarray(
                 self._last_raw_forces_buf.detach().cpu().numpy(), dtype=np.float64
             )
@@ -225,70 +262,66 @@ def _tracked_neb_model_cls() -> type[Any]:
             band_ids = state.system_extras.get("scgo_band_id")
             band_roles = state.system_extras.get("scgo_band_role")
             used_cached_endpoints = False
+            role_masks: tuple[Any, Any, Any, Any] | None = None
             if (
                 isinstance(state, OptimState)
                 and band_ids is not None
                 and band_roles is not None
             ):
-                interior_mask = band_roles == 0
-                can_reuse_endpoints = self._all_endpoints_cached or bool(
-                    (
-                        interior_mask.any()
-                        & self._has_reactant[band_ids].all()
-                        & self._has_product[band_ids].all()
-                    ).item()
+                role_masks = self._get_role_masks(band_roles, state.system_idx)
+                interior_sys_idx, interior_atom_mask, r_mask, p_mask = role_masks
+                can_reuse_endpoints = interior_sys_idx.numel() > 0 and (
+                    self._all_endpoints_cached
+                    or bool(
+                        (
+                            self._has_reactant[band_ids].all()
+                            & self._has_product[band_ids].all()
+                        ).item()
+                    )
                 )
                 if can_reuse_endpoints:
-                    interior_sys_idx = torch.nonzero(
-                        interior_mask, as_tuple=False
-                    ).reshape(-1)
-                    if interior_sys_idx.numel() > 0:
-                        bare_state = SimState(
-                            positions=state.positions,
-                            masses=state.masses,
-                            cell=state.cell,
-                            pbc=state.pbc,
-                            atomic_numbers=state.atomic_numbers,
-                            system_idx=state.system_idx,
-                            _constraints=[],
-                            _system_extras=dict(state.system_extras),
-                            _atom_extras=dict(state.atom_extras),
-                        )
-                        int_out = self.model(bare_state[interior_sys_idx], **kwargs)
-                        int_energy = int_out["energy"].reshape(-1)
-                        int_forces = int_out["forces"]
-                        energy = torch.empty(
-                            state.n_systems,
-                            dtype=int_energy.dtype,
-                            device=self._device,
-                        )
-                        r_mask = band_roles == -1
-                        p_mask = band_roles == 1
-                        energy[r_mask] = self._reactant_energy[band_ids[r_mask]].to(
-                            energy.dtype
-                        )
-                        energy[p_mask] = self._product_energy[band_ids[p_mask]].to(
-                            energy.dtype
-                        )
-                        energy[interior_sys_idx] = int_energy
-                        raw_forces = torch.zeros(
-                            (state.n_atoms, 3),
-                            dtype=int_forces.dtype,
-                            device=self._device,
-                        )
-                        interior_atom_mask = interior_mask[state.system_idx]
-                        raw_forces[interior_atom_mask] = int_forces
-                        output: dict[str, Any] = {
-                            "energy": energy,
-                            "forces": raw_forces,
-                        }
-                        self._record_raw_forces(
-                            state,
-                            int_forces,
-                            atom_mask=interior_atom_mask,
-                            sys_subset=interior_sys_idx,
-                        )
-                        used_cached_endpoints = True
+                    bare_state = SimState(
+                        positions=state.positions,
+                        masses=state.masses,
+                        cell=state.cell,
+                        pbc=state.pbc,
+                        atomic_numbers=state.atomic_numbers,
+                        system_idx=state.system_idx,
+                        _constraints=[],
+                        _system_extras=dict(state.system_extras),
+                        _atom_extras=dict(state.atom_extras),
+                    )
+                    int_out = self.model(bare_state[interior_sys_idx], **kwargs)
+                    int_energy = int_out["energy"].reshape(-1)
+                    int_forces = int_out["forces"]
+                    energy = torch.empty(
+                        state.n_systems,
+                        dtype=int_energy.dtype,
+                        device=self._device,
+                    )
+                    energy[r_mask] = self._reactant_energy[band_ids[r_mask]].to(
+                        energy.dtype
+                    )
+                    energy[p_mask] = self._product_energy[band_ids[p_mask]].to(
+                        energy.dtype
+                    )
+                    energy[interior_sys_idx] = int_energy
+                    raw_forces = torch.zeros(
+                        (state.n_atoms, 3),
+                        dtype=int_forces.dtype,
+                        device=self._device,
+                    )
+                    raw_forces[interior_atom_mask] = int_forces
+                    output: dict[str, Any] = {
+                        "energy": energy,
+                        "forces": raw_forces,
+                    }
+                    self._record_raw_forces(
+                        state,
+                        int_forces,
+                        atom_mask=interior_atom_mask,
+                    )
+                    used_cached_endpoints = True
 
             if not used_cached_endpoints:
                 output = self.model(state, **kwargs)
@@ -296,8 +329,11 @@ def _tracked_neb_model_cls() -> type[Any]:
                 self._record_raw_forces(state, raw_forces)
                 if band_ids is not None and band_roles is not None:
                     e_flat = output["energy"].reshape(-1)
-                    r_mask = band_roles == -1
-                    p_mask = band_roles == 1
+                    if role_masks is not None:
+                        r_mask, p_mask = role_masks[2], role_masks[3]
+                    else:
+                        r_mask = band_roles == -1
+                        p_mask = band_roles == 1
                     r_ids = band_ids[r_mask]
                     p_ids = band_ids[p_mask]
                     self._reactant_energy[r_ids] = (
@@ -501,8 +537,7 @@ def run_neb_stage(
             from_neb_cache = True
         elif relaxer.max_memory_scaler is not None and explicit_atom_cap is None:
             cached_scaler = float(relaxer.max_memory_scaler)
-        neb_batcher = build_autobatcher(
-            relaxer._ts.InFlightAutoBatcher,
+        neb_batcher = relaxer._ts.InFlightAutoBatcher(
             model=neb_model,
             memory_scales_with=cast(Any, relaxer.memory_scales_with),
             cutoff=relaxer.cutoff,
@@ -513,8 +548,7 @@ def run_neb_stage(
         if cached_scaler is not None:
             neb_vram.apply_to_batcher(neb_batcher, from_cache=from_neb_cache)
     elif explicit_atom_cap is not None:
-        neb_batcher = build_autobatcher(
-            relaxer._ts.InFlightAutoBatcher,
+        neb_batcher = relaxer._ts.InFlightAutoBatcher(
             model=neb_model,
             memory_scales_with="n_atoms",
             cutoff=relaxer.cutoff,
@@ -662,6 +696,9 @@ def unpack_neb_band_outputs(
             img_out = out_atoms[sys_i]
             energy = float(energies[sys_i])
             if reattach_metadata:
+                # Drop any NEB spring/CI forces before finalization so they are not
+                # projected or tagged as PES final_fmax.
+                img_out.arrays.pop("forces", None)
                 _finalize_torchsim_atoms(
                     img_out,
                     atoms_seq[sys_i],
@@ -855,27 +892,68 @@ def relax_neb_subset_once(
     uniform_caps = len(set(band_max_steps)) <= 1
 
     if max_steps_max <= 0:
-        if initial_state.constraints:
-            eval_atoms = initial_state.to_atoms()
-            for at_eval, at_ref in zip(eval_atoms, atoms_seq, strict=True):
-                _reattach_input_metadata(at_eval, at_ref)
-        else:
-            eval_atoms = atoms_seq
-        sp_results = relaxer._single_point_batch(eval_atoms)
-        sp_energies = [float(e) for e, _ in sp_results]
-        if any("forces" not in at.arrays for _, at in sp_results):
-            raise SCGORuntimeError(
-                "TorchSim static single-point evaluation did not return forces for NEB"
-            )
-        sp_forces_by_sys = {
-            idx: np.asarray(at.arrays["forces"], dtype=np.float64)
-            for idx, (_, at) in enumerate(sp_results)
-        }
-        raw_forces_np = np.vstack([sp_forces_by_sys[i] for i in range(len(sp_results))])
-        energy_t = torch.tensor(sp_energies, dtype=relaxer.dtype, device=relaxer.device)
-        raw_forces_t = torch.tensor(
-            raw_forces_np, dtype=relaxer.dtype, device=relaxer.device
+        static_arg = (
+            relaxer._static_batcher if relaxer._static_batcher is not None else False
         )
+
+        def _static_once(state_arg: Any = initial_state) -> Any:
+            relaxer._maybe_calibrate_batcher_vram(
+                static_arg,
+                state_arg,
+                relaxer.model,
+                probe_cap=relaxer._autobatcher_probe_cap(),
+                prebuilt_state=state_arg,
+            )
+            return relaxer._ts.static(  # type: ignore[call-arg]
+                system=state_arg,
+                model=relaxer.model,
+                autobatcher=static_arg,
+            )
+
+        try:
+            props = relaxer._run_with_max_metric_retry(
+                "single-point",
+                _static_once,
+                max_metric_warning=(
+                    "Cached/sticky max_memory_scaler too tight for this NEB "
+                    "single-point batch (%s); resetting batchers and re-probing "
+                    "GPU memory"
+                ),
+            )
+        finally:
+            evict_batcher_cached_states(
+                getattr(relaxer, "_optimize_batcher", None),
+                getattr(relaxer, "_static_batcher", None),
+                static_arg,
+            )
+
+        if len(props) != len(atoms_seq):
+            raise SCGORuntimeError(
+                "TorchSim static returned mismatched counts for NEB images and energies"
+            )
+        energy_parts: list[Any] = []
+        force_parts: list[Any] = []
+        for prop in props:
+            e_t = prop.get("potential_energy")
+            if e_t is None:
+                raise SCGORuntimeError(
+                    "TorchSim static single-point evaluation did not return "
+                    "potential_energy for NEB"
+                )
+            f_t = prop.get("forces")
+            if f_t is None:
+                raise SCGORuntimeError(
+                    "TorchSim static single-point evaluation did not return "
+                    "forces for NEB"
+                )
+            energy_parts.append(
+                e_t.detach().reshape(1).to(dtype=relaxer.dtype, device=relaxer.device)
+            )
+            force_parts.append(
+                f_t.detach().to(dtype=relaxer.dtype, device=relaxer.device)
+            )
+        energy_t = torch.cat(energy_parts, dim=0)
+        raw_forces_t = torch.cat(force_parts, dim=0)
         neb_f = apply_constrained_neb_forces(
             initial_state,
             energy_t,
@@ -893,9 +971,19 @@ def relax_neb_subset_once(
             reduce="amax",
             include_self=True,
         )
-        sys_fmax_list = [float(v) for v in sys_fmax_t.detach().cpu().tolist()]
+        sp_energies = _to_float_list(energy_t)
+        sys_fmax_list = _to_float_list(sys_fmax_t)
+        raw_forces_np = np.asarray(
+            raw_forces_t.detach().cpu().numpy(), dtype=np.float64
+        )
+        sp_forces_by_sys: dict[int, np.ndarray] = {}
+        atom_offset = 0
+        for idx, at_ref in enumerate(atoms_seq):
+            n_at = len(at_ref)
+            sp_forces_by_sys[idx] = raw_forces_np[atom_offset : atom_offset + n_at]
+            atom_offset += n_at
         return unpack_neb_band_outputs(
-            out_atoms=[at for _, at in sp_results],
+            out_atoms=initial_state.to_atoms(),
             atoms_seq=atoms_seq,
             energies=sp_energies,
             sys_fmax_list=sys_fmax_list,
@@ -903,7 +991,7 @@ def relax_neb_subset_once(
             steps_per_band=[0] * n_bands,
             calls_per_band=[1] * n_bands,
             fmax=fmax,
-            reattach_metadata=False,
+            reattach_metadata=True,
             raw_forces_by_sys=sp_forces_by_sys,
         )
 
@@ -1115,7 +1203,7 @@ def relax_neb_subset_recovering(
         ]
 
     scaler_kind = "static" if max(band_caps_list, default=0) <= 0 else "neb"
-    return relaxer._run_items_recovering_oom(
+    return run_items_recovering_oom(
         items,
         run_once_fn=lambda sub_items: relax_neb_subset_once(
             relaxer,
@@ -1129,10 +1217,13 @@ def relax_neb_subset_recovering(
             max_batch_atoms=max_batch_atoms,
             n_slab=n_slab,
         ),
+        evict_and_release_vram=relaxer._evict_and_release_vram,
+        backoff_scalers=lambda factor: relaxer._backoff_batcher_scalers(
+            factor, kind=scaler_kind
+        ),
         item_noun="NEB bands",
         same_batch_retry=same_batch_retry,
         scaler_backoff_steps=scaler_backoff_steps,
-        scaler_kind=scaler_kind,
         on_single_item_oom=_failed_single_band,
     )
 

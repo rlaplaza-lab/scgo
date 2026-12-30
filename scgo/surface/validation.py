@@ -13,7 +13,7 @@ from scipy.sparse.csgraph import connected_components
 
 from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
 from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
-from scgo.constants import DEFAULT_VDW_STACKING_SCALE
+from scgo.constants import CLOSE_CONTACT_RADIUS_SCALE, DEFAULT_VDW_STACKING_SCALE
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -55,8 +55,6 @@ from scgo.utils.geometry_math import (
 from scgo.utils.validation import format_symbols_preview
 
 _VDW_TEMPLATE_STRAIN_FACTOR: float = 1.15
-_STERIC_FUSION_FLOOR: float = 0.50
-_VDW_SHEET_MAX_SPAN_A: float = 0.5
 _VDW_DOPED_SHEET_MAX_SPAN_A: float = 1.0
 _VDW_DOPED_SHEET_MIN_FRAC: float = 0.75
 _VDW_TMD_MAX_SPAN_A: float = 4.5
@@ -159,18 +157,17 @@ def _require_stored_n_slab(atoms: Atoms, policy: SystemPolicy) -> int:
 
 
 def validate_stored_slab_adsorbate_metadata(atoms: Atoms) -> None:
-    """If GA slab metadata is present, verify the atom list still matches it.
-
-    Older databases may only have ``n_slab_atoms`` / ``system_type`` without
-    ``slab_chemical_symbols_json``; in that case only ``len(atoms) >= n_slab`` is checked.
-    """
+    """If GA slab metadata is present, verify the atom list still matches it."""
     policy = _policy_from_tag(atoms)
     if policy is None or not policy.uses_surface:
         return
     n_meta = _require_stored_n_slab(atoms, policy)
     js = get_tag(atoms, "slab_chemical_symbols_json", None)
     if js is None:
-        return
+        raise SCGOValidationError(
+            f"{policy.system_type} structures require slab_chemical_symbols_json "
+            "in metadata."
+        )
     expected = _symbols_tag_list(js)
     got = atoms.get_chemical_symbols()[:n_meta]
     if expected != got:
@@ -191,14 +188,13 @@ def validate_stored_mobile_partition_metadata(atoms: Atoms) -> None:
         return
     n_core = int(get_tag(atoms, "n_core_atoms", 0) or 0)
     n_ads = int(get_tag(atoms, "n_adsorbate_fragment_atoms", 0) or 0)
-    if n_core < 0 or n_ads < 0:
+    if n_core < 0 or n_ads <= 0:
         raise SCGOValidationError(
-            "Mobile partition metadata counts must be non-negative: "
-            f"n_core_atoms={n_core}, n_adsorbate_fragment_atoms={n_ads}"
+            f"{policy.system_type} structures require n_core_atoms >= 0 and "
+            "n_adsorbate_fragment_atoms > 0 in metadata "
+            f"(got n_core_atoms={n_core}, n_adsorbate_fragment_atoms={n_ads})"
         )
     n_slab = _require_stored_n_slab(atoms, policy)
-    if n_core == 0 and n_ads == 0:
-        return
     mobile = atoms.get_chemical_symbols()[n_slab:]
     if len(mobile) != n_core + n_ads:
         raise SCGOValidationError(
@@ -214,7 +210,7 @@ def validate_stored_mobile_partition_metadata(atoms: Atoms) -> None:
                 "Loaded structure disagrees with stored core_chemical_symbols_json for the "
                 f"mobile region (after slab). Expected core prefix (len {n_core}): "
                 f"{format_symbols_preview(core_exp)}; "
-                f"got: {mobile[: min(12, n_core)]!r}."
+                f"got: {format_symbols_preview(mobile[:n_core])}."
             )
     ads_js = get_tag(atoms, "adsorbate_fragment_chemical_symbols_json", None)
     if ads_js is not None:
@@ -477,15 +473,8 @@ def _detect_vdw_layered_slab(
     #    keeping metallic monolayers (Au/Pt/Cu/...) on the covalent path.
     if n_slab >= 3:
         sym_list = slab.get_chemical_symbols()
-        symbols = set(sym_list)
         span = float(np.max(coords) - np.min(coords))
-        if (
-            n_slab >= 4
-            and span <= _VDW_SHEET_MAX_SPAN_A
-            and symbols <= _VDW_2D_SHEET_ELEMENTS
-        ):
-            result = (True, None)
-        elif n_slab >= 4 and span <= _VDW_DOPED_SHEET_MAX_SPAN_A:
+        if n_slab >= 4 and span <= _VDW_DOPED_SHEET_MAX_SPAN_A:
             bcn_count = sum(1 for s in sym_list if s in _VDW_2D_SHEET_ELEMENTS)
             if bcn_count / n_slab >= _VDW_DOPED_SHEET_MIN_FRAC:
                 result = (True, None)
@@ -583,7 +572,7 @@ def not_connected_message(n_components: int) -> str:
     )
 
 
-def effective_deposit_validation_policy(
+def _effective_deposit_validation_policy(
     validation: StructureValidationPolicy | None,
     *,
     n_core_mobile: int | None,
@@ -647,6 +636,8 @@ def _validate_surface_connectivity_policy(
     precomputed_top_slab_idx: Sequence[int] | None = None,
     precomputed_cross_distances: np.ndarray | None = None,
     precomputed_mobile_distances: np.ndarray | None = None,
+    precomputed_symbols: Sequence[str] | None = None,
+    precomputed_radii: np.ndarray | None = None,
 ) -> tuple[bool, str]:
     """Surface connectivity gate: mobile connected subgroups, each touching the slab."""
     n = len(atoms)
@@ -656,9 +647,19 @@ def _validate_surface_connectivity_policy(
         return False, "No mobile atoms in combined structure"
 
     n_ads = n - n_slab
-    cf = normalize_connectivity_factor(connectivity_factor)
-    syms = atoms.get_chemical_symbols()
-    radii = covalent_radii_array(syms)
+    cf = (
+        connectivity_factor
+        if isinstance(connectivity_factor, NormalizedConnectivityFactor)
+        else normalize_connectivity_factor(connectivity_factor)
+    )
+    syms = (
+        atoms.get_chemical_symbols()
+        if precomputed_symbols is None
+        else precomputed_symbols
+    )
+    radii = (
+        covalent_radii_array(syms) if precomputed_radii is None else precomputed_radii
+    )
 
     d_top, pair_thresh_top = _top_layer_contact_matrices(
         atoms,
@@ -910,7 +911,7 @@ def validate_supported_cluster_deposit(
     if n_core_eff < 0 or n_core_eff > n_ads:
         return False, f"Invalid n_core_mobile={n_core_mobile} for mobile len={n_ads}"
 
-    flags = effective_deposit_validation_policy(
+    flags = _effective_deposit_validation_policy(
         validation,
         n_core_mobile=n_core_eff,
         adsorbate_fragment_lengths=adsorbate_fragment_lengths,
@@ -920,12 +921,14 @@ def validate_supported_cluster_deposit(
     allow_adsorbate_surface_detachment = flags.allow_adsorbate_surface_detachment
     enforce_adsorbate_subgraph_integrity = flags.enforce_adsorbate_subgraph_integrity
 
+    cf = normalize_connectivity_factor(connectivity_factor)
     positions = combined.get_positions()
     slab_pos = positions[:n_slab]
     ads_coords = positions[n_slab:]
     cell_arr = np.asarray(combined.cell, dtype=float)
     eff_pbc = in_plane_pbc_mask(cell_arr, combined.pbc, surface_normal_axis)
-    all_radii = covalent_radii_array(combined.get_chemical_symbols())
+    syms = combined.get_chemical_symbols()
+    all_radii = covalent_radii_array(syms)
     r_mob = all_radii[n_slab:]
     r_slb = all_radii[:n_slab]
     d_mob = (
@@ -993,7 +996,7 @@ def validate_supported_cluster_deposit(
         )
 
     clash_factor = min(
-        effective_clash_factor(min_distance_factor), _STERIC_FUSION_FLOOR
+        effective_clash_factor(min_distance_factor), CLOSE_CONTACT_RADIUS_SCALE
     )
     d_3d = pairwise_distances(
         ads_coords,
@@ -1019,7 +1022,7 @@ def validate_supported_cluster_deposit(
             n_slab=n_slab,
             n_core_mobile=n_core_eff,
             adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-            connectivity_factor=connectivity_factor,
+            connectivity_factor=cf,
             forbid_inter_fragment_bonds=True,
             use_mic=use_mic,
             pbc=eff_pbc,
@@ -1032,7 +1035,7 @@ def validate_supported_cluster_deposit(
         combined,
         n_slab=n_slab,
         n_core_mobile=n_core_eff,
-        connectivity_factor=connectivity_factor,
+        connectivity_factor=cf,
         use_mic=use_mic,
         allow_cluster_fragmentation=allow_cluster_fragmentation,
         allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
@@ -1042,6 +1045,8 @@ def validate_supported_cluster_deposit(
         precomputed_top_slab_idx=top_slab_idx,
         precomputed_cross_distances=d_3d,
         precomputed_mobile_distances=d_mob,
+        precomputed_symbols=syms,
+        precomputed_radii=all_radii,
     )
     if not ok:
         return False, f"Mobile-region validation failed: {msg}"

@@ -53,7 +53,7 @@ mace = [
     "torch-sim-atomistic[mace]==0.7.0",
 ]
 uma = [
-    "fairchem-core>=2.26.0",
+    "fairchem-core>=2.27.0",
     "torch-sim-atomistic[fairchem]==0.7.0",
 ]
 upet = [

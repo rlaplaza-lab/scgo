@@ -19,8 +19,9 @@ from scgo.param_presets import (
     get_default_params,
     get_diversity_params,
     get_high_energy_params,
-    get_minimal_ga_params,
+    get_low_effort_torchsim_ga_params,
     get_testing_params,
+    get_torchsim_ga_params,
 )
 from scgo.runner_go import _run_go_trials
 from scgo.runner_params import (
@@ -28,7 +29,6 @@ from scgo.runner_params import (
     _EXTRA_ACCEPTED_TOP_LEVEL_KEYS,
 )
 from scgo.utils.run_helpers import (
-    _get_calculators,
     _normalize_optimizer_class,
     _resolve_fitness_strategy,
     diff_param_overrides,
@@ -143,66 +143,46 @@ def test_direct_helper_auto_defaults_contract() -> None:
 
 
 @pytest.mark.parametrize(
-    "builder_name",
+    ("builder", "calculator", "extra_kwargs"),
     [
-        "get_torchsim_ga_params",
-        "get_low_effort_torchsim_ga_params",
-        "get_low_effort_upet_ga_params",
-        "get_low_effort_uma_ga_params",
+        (get_torchsim_ga_params, "MACE", {}),
+        (get_torchsim_ga_params, "UMA", {"effort": "benchmark"}),
+        (get_torchsim_ga_params, "UPET", {"effort": "benchmark"}),
+        (get_low_effort_torchsim_ga_params, "MACE", {}),
+        (
+            get_low_effort_torchsim_ga_params,
+            "UPET",
+            {"model_name": "pet-mad-s", "calculator_kwargs": {"version": "1.6.0"}},
+        ),
+        (
+            get_low_effort_torchsim_ga_params,
+            "UMA",
+            {"model_name": "uma-s-1p2p1", "calculator_kwargs": {"task_name": "oc25"}},
+        ),
     ],
 )
-def test_ga_builders_stamp_surface_config_top_level_only(builder_name: str) -> None:
+def test_ga_builders_stamp_surface_config_top_level_only(
+    builder: Callable[..., Any], calculator: str, extra_kwargs: dict[str, Any]
+) -> None:
     """Declarative GO builders put ``surface_config`` on the top-level dict, not in slots."""
     from ase.build import fcc111
 
-    import scgo.param_presets as presets
     from scgo.surface.config import SurfaceSystemConfig
 
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
 
-    builder = getattr(presets, builder_name)
-    kwargs: dict[str, Any] = {
-        "system_type": "surface_cluster",
-        "surface_config": cfg,
-        "seed": 1,
-    }
-    if builder_name == "get_low_effort_upet_ga_params":
-        kwargs["model_name"] = "pet-mad-s"
-        kwargs["version"] = "1.6.0"
-    elif builder_name == "get_low_effort_uma_ga_params":
-        kwargs["model_name"] = "uma-s-1p2p1"
-        kwargs["uma_task"] = "oc25"
-    params = builder(**kwargs)
+    params = builder(
+        calculator,
+        system_type="surface_cluster",
+        surface_config=cfg,
+        seed=1,
+        **extra_kwargs,
+    )
     assert params["surface_config"] is cfg
     for algo in ("simple", "bh", "ga"):
         assert "surface_config" not in params["optimizer_params"][algo]
         assert "system_type" not in params["optimizer_params"][algo]
-
-
-def test_get_minimal_ga_params_merged_with_defaults() -> None:
-    """initialize_params should deep-merge minimal GA params with defaults."""
-    base = get_default_params()
-    minimal = get_minimal_ga_params(seed=42, model_name="mace_mp_small")
-
-    merged = initialize_params(minimal)
-
-    assert merged["validate_with_hessian"] == base["validate_with_hessian"]
-    assert merged["calculator"] == "MACE"
-    assert merged["seed"] == 42
-    assert merged["calculator_kwargs"]["model_name"] == "mace_mp_small"
-
-    default_ga: dict[str, Any] = dict(base["optimizer_params"]["ga"])
-    minimal_ga: dict[str, Any] = dict(minimal["optimizer_params"]["ga"])
-    merged_ga = merged["optimizer_params"]["ga"]
-    for key, default_value in default_ga.items():
-        if key in minimal_ga:
-            assert merged_ga[key] == minimal_ga[key]
-        else:
-            assert merged_ga[key] == default_value
-
-    assert merged["n_jobs"] == 1
-    assert merged_ga["n_jobs_offspring"] is None
 
 
 def test_initialize_params_deep_merge_user_overrides() -> None:
@@ -719,60 +699,45 @@ def test_log_configuration_verbosity_and_relaxer_redaction(
     assert "VERY_LONG_MODEL_DUMP" not in caplog.text
 
 
-def test_get_calculator_class_valid_unknown_and_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_get_calculator_class_valid_and_unknown() -> None:
     from ase.calculators.emt import EMT
 
     assert get_calculator_class("EMT") is EMT
     with pytest.raises(SCGOValidationError, match="Unknown calculator"):
         get_calculator_class("UNKNOWN_CALC")
-    emt = _get_calculators()["EMT"]
-    monkeypatch.setattr(
-        "scgo.utils.run_helpers._get_calculators",
-        lambda: {"EMT": emt, "TEST": None},
-    )
-    with pytest.raises(SCGOValidationError, match="not available"):
-        get_calculator_class("TEST")
 
 
 @pytest.mark.parametrize(
-    ("factory_name", "call_kwargs", "calculator", "expected_kwargs"),
+    ("calculator", "call_kwargs", "expected_kwargs"),
     [
         pytest.param(
-            "get_low_effort_upet_ga_params",
-            {},
             "UPET",
+            {},
             {"model_name": "pet-mad-s", "version": "1.6.0"},
             id="upet",
         ),
         pytest.param(
-            "get_low_effort_upet_ga_params",
-            {"model_name": "pet-mad-xl", "version": "2.0.0"},
             "UPET",
+            {"model_name": "pet-mad-xl", "calculator_kwargs": {"version": "2.0.0"}},
             {"model_name": "pet-mad-xl", "version": "2.0.0"},
             id="upet_nondefault",
         ),
         pytest.param(
-            "get_low_effort_uma_ga_params",
-            {},
             "UMA",
+            {},
             {"model_name": "uma-s-1p2p1", "task_name": "oc25"},
             id="uma",
         ),
     ],
 )
 def test_get_low_effort_mlip_ga_params_structure(
-    factory_name: str,
-    call_kwargs: dict[str, Any],
     calculator: str,
+    call_kwargs: dict[str, Any],
     expected_kwargs: dict[str, Any],
 ) -> None:
     """UPET/UMA low-effort GO presets share reduced budget and declarative TorchSim config."""
-    import scgo.param_presets as presets
-
-    params = getattr(presets, factory_name)(
-        system_type="gas_cluster", seed=42, **call_kwargs
+    params = get_low_effort_torchsim_ga_params(
+        calculator, system_type="gas_cluster", seed=42, **call_kwargs
     )
     assert params["calculator"] == calculator
     assert params["n_jobs"] == 1
@@ -810,39 +775,49 @@ def test_low_effort_ts_search_params_upet_keeps_auto_neb_steps() -> None:
 
 
 @pytest.mark.parametrize(
-    ("factory_name", "call_kwargs", "expected_ts_params", "expected_auto_ga"),
+    ("factory", "call_kwargs", "expected_ts_params", "expected_auto_ga"),
     [
         pytest.param(
-            "get_torchsim_ga_params",
-            {"system_type": "gas_cluster", "seed": 11},
+            get_torchsim_ga_params,
+            {"calculator": "MACE", "system_type": "gas_cluster", "seed": 11},
             {"autobatcher": True},
             True,
             id="mace_torchsim",
         ),
         pytest.param(
-            "get_uma_ga_benchmark_params",
-            {"seed": 7},
+            get_torchsim_ga_params,
+            {
+                "calculator": "UMA",
+                "system_type": "gas_cluster",
+                "seed": 7,
+                "effort": "benchmark",
+            },
             {"autobatcher": True},
             False,
             id="uma_benchmark",
         ),
         pytest.param(
-            "get_default_uma_params",
-            {},
+            get_default_params,
+            {"calculator": "UMA"},
             None,
             False,
             id="uma_default",
         ),
         pytest.param(
-            "get_upet_ga_benchmark_params",
-            {"seed": 7},
+            get_torchsim_ga_params,
+            {
+                "calculator": "UPET",
+                "system_type": "gas_cluster",
+                "seed": 7,
+                "effort": "benchmark",
+            },
             {"autobatcher": True},
             False,
             id="upet_benchmark",
         ),
         pytest.param(
-            "get_default_upet_params",
-            {},
+            get_default_params,
+            {"calculator": "UPET"},
             None,
             False,
             id="upet_default",
@@ -850,15 +825,13 @@ def test_low_effort_ts_search_params_upet_keeps_auto_neb_steps() -> None:
     ],
 )
 def test_mlip_ga_presets_declarative_invariants(
-    factory_name: str,
+    factory: Callable[..., Any],
     call_kwargs: dict[str, Any],
     expected_ts_params: dict[str, Any] | None,
     expected_auto_ga: bool,
 ) -> None:
     """MLIP GA presets stay pure declarative dicts without eager GPU relaxer loads."""
-    import scgo.param_presets as presets
-
-    params = getattr(presets, factory_name)(**call_kwargs)
+    params = factory(**call_kwargs)
     ga = params["optimizer_params"]["ga"]
     assert ga["relaxer"] is None
     assert ga["torchsim_params"] == expected_ts_params

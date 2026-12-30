@@ -6,7 +6,7 @@ from typing import Any, Unpack
 
 import numpy as np
 from ase import Atoms
-from scipy.spatial.distance import pdist, squareform
+from scipy.spatial.distance import pdist
 
 from scgo.ase_ga_patches.mutations._context import (
     _MutationContext,
@@ -30,9 +30,10 @@ from scgo.ase_ga_patches.mutations._projection import (
     DEFAULT_RESCUE_MAX_STEPS,
     DEFAULT_SOFT_RELIEF_MAX_STEPS,
 )
-from scgo.initialization.steric_scoring import blmin_matrix
+from scgo.initialization.atomic_radii import blmin_matrix
+from scgo.initialization.geometry_helpers import feasible_isotropic_scale_bounds
 from scgo.system_types import SystemType
-from scgo.utils.geometry_math import dense_mst_from_weights, triu_indices_cached
+from scgo.utils.geometry_math import triu_indices_cached
 
 __all__ = ["BreathingMutation"]
 
@@ -68,58 +69,66 @@ class BreathingMutation(MutationOperator):
             return min(float(self.min_scale_delta), max_reach)
         return float(self.min_scale_delta)
 
-    def _minimum_feasible_scale(
+    def _feasible_scale_bounds(
         self,
         positions: np.ndarray,
         atomic_numbers: np.ndarray,
         *,
         distances: np.ndarray | None = None,
         req_matrix: np.ndarray | None = None,
-    ) -> float:
+        bond_thresh: np.ndarray | None = None,
+    ) -> tuple[float, float] | None:
+        """Compute ``(s_min, s_max)`` from condensed distances via shared MST bounds."""
         n_atoms = len(positions)
-        if n_atoms <= 1 or not self.blmin:
-            return float(self.scale_min)
+        if n_atoms <= 1:
+            return float(self.scale_min), float(self.scale_max)
 
         dists = pdist(positions) if distances is None else distances
         if np.any(dists <= _NORM_EPS):
-            return float(np.inf)
+            return None
 
-        req_blmin = (
-            blmin_matrix(atomic_numbers, self.blmin)
-            if req_matrix is None
-            else req_matrix
-        )
-        required_condensed = req_blmin[triu_indices_cached(n_atoms)]
-        lower_bound = float(np.max(required_condensed / dists))
-        return max(float(self.scale_min), lower_bound * (1.0 + 1e-6))
+        iu, ju = triu_indices_cached(n_atoms)
+        has_req = bool(self.blmin) or req_matrix is not None
+        if has_req:
+            req_blmin = (
+                blmin_matrix(atomic_numbers, self.blmin)
+                if req_matrix is None
+                else req_matrix
+            )
+            d_min_condensed = req_blmin[iu, ju]
+        else:
+            d_min_condensed = np.zeros_like(dists)
 
-    def _maximum_connected_scale(
-        self,
-        positions: np.ndarray,
-        atomic_numbers: np.ndarray,
-        *,
-        distances: np.ndarray | None = None,
-        bond_thresh: np.ndarray | None = None,
-    ) -> float:
-        """Analytical MST bond-preservation upper scale ``s_max_mst``."""
-        n_atoms = len(positions)
-        if n_atoms <= 1:
-            return float(self.scale_max)
-        b_mat = (
-            bond_threshold_for_zs(atomic_numbers, resolve_op_connectivity_factor(self))
-            if bond_thresh is None
-            else bond_thresh
+        if self.allow_disconnected_mobile:
+            inv_d_bond = np.zeros_like(dists)
+        else:
+            b_mat = (
+                bond_threshold_for_zs(
+                    atomic_numbers, resolve_op_connectivity_factor(self)
+                )
+                if bond_thresh is None
+                else bond_thresh
+            )
+            inv_d_bond = 1.0 / np.maximum(b_mat[iu, ju], 1e-8)
+
+        bounds = feasible_isotropic_scale_bounds(
+            dists, d_min_condensed, inv_d_bond, n_atoms
         )
-        d_mat = squareform(pdist(positions) if distances is None else distances)
-        ratios = d_mat / np.maximum(b_mat, 1e-8)
-        np.fill_diagonal(ratios, np.inf)
-        bottleneck, mst_edges = dense_mst_from_weights(ratios)
-        if len(mst_edges) < n_atoms - 1 or not np.isfinite(bottleneck):
-            return float(self.scale_max)
-        if bottleneck <= 1e-6 or bottleneck > 1.0:
-            # Parent subset is already disconnected; do not artificially shrink scale_max.
-            return float(self.scale_max)
-        return 0.998 / bottleneck
+        if bounds is None:
+            return None
+        raw_min, raw_max = bounds
+        lower = (
+            max(float(self.scale_min), raw_min * (1.0 + 1e-6))
+            if has_req
+            else float(self.scale_min)
+        )
+        if self.allow_disconnected_mobile or raw_max < 1.0:
+            # Parent subset is already disconnected (bottleneck > 1.0 => raw_max < 1.0)
+            # or disconnected mobile is allowed: do not artificially shrink scale_max.
+            upper = float(self.scale_max)
+        else:
+            upper = min(float(self.scale_max), max(lower, 0.998 * raw_max))
+        return lower, upper
 
     def _candidate_scales_and_intervals(
         self,
@@ -127,34 +136,25 @@ class BreathingMutation(MutationOperator):
         atomic_numbers: np.ndarray,
         slab: Atoms,
         *,
-        feasible_lower: float | None = None,
         distances: np.ndarray | None = None,
         req_matrix: np.ndarray | None = None,
         bond_thresh: np.ndarray | None = None,
     ) -> tuple[list[float], list[tuple[float, float]]]:
         if distances is None and len(positions) > 1:
             distances = pdist(positions)
-        if feasible_lower is None:
-            feasible_lower = self._minimum_feasible_scale(
-                positions, atomic_numbers, distances=distances, req_matrix=req_matrix
-            )
+        bounds = self._feasible_scale_bounds(
+            positions,
+            atomic_numbers,
+            distances=distances,
+            req_matrix=req_matrix,
+            bond_thresh=bond_thresh,
+        )
         tol = 1e-9
+        if bounds is None:
+            return [], []
+        feasible_lower, feasible_upper = bounds
         if not np.isfinite(feasible_lower) or feasible_lower > self.scale_max + tol:
             return [], []
-
-        feasible_lower = max(float(self.scale_min), float(feasible_lower))
-        if self.allow_disconnected_mobile:
-            feasible_upper = float(self.scale_max)
-        else:
-            mst_upper = self._maximum_connected_scale(
-                positions,
-                atomic_numbers,
-                distances=distances,
-                bond_thresh=bond_thresh,
-            )
-            feasible_upper = min(
-                float(self.scale_max), max(feasible_lower, float(mst_upper))
-            )
         eff_min_delta = self._effective_min_scale_delta()
         con_hi = min(feasible_upper, 1.0 - eff_min_delta)
         exp_lo = max(feasible_lower, 1.0 + eff_min_delta)
@@ -217,18 +217,14 @@ class BreathingMutation(MutationOperator):
 
         targeting_all = rigid_moiety_groups is None and bool(np.all(mask))
         ref_dists = pdist(scale_ref_pos) if len(scale_ref_pos) > 1 else None
+        if ref_dists is not None and bool(np.any(ref_dists <= _NORM_EPS)):
+            return None
         ref_req = ctx.req_matrix() if (targeting_all and self.blmin) else None
         ref_bond = ctx.bond_thresh_matrix() if targeting_all else None
-        feasible_lower = self._minimum_feasible_scale(
-            scale_ref_pos, scale_ref_num, distances=ref_dists, req_matrix=ref_req
-        )
-        if not np.isfinite(feasible_lower):
-            return None
         scales, intervals = self._candidate_scales_and_intervals(
             scale_ref_pos,
             scale_ref_num,
             slab,
-            feasible_lower=feasible_lower,
             distances=ref_dists,
             req_matrix=ref_req,
             bond_thresh=ref_bond,

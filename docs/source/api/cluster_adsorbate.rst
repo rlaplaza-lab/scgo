@@ -42,8 +42,8 @@ Operator clash checks use covalent-radius ``blmin`` tables
 :func:`~scgo.system_types.validate_structure_for_system_type`.
 ``height_min`` and ``height_max`` default to ``None``.
 
-.. autofunction:: scgo.initialization.atomic_radii.build_blmin
 .. autofunction:: scgo.initialization.atomic_radii.build_blmin_from_zs
+.. autofunction:: scgo.initialization.atomic_radii.blmin_matrix
 
 Submodule reference
 -------------------

@@ -32,24 +32,16 @@ DEFAULT_DEFECT_BIAS_PROBABILITY = 0.5
 _GRAPHITE_PRESET_MAX_PLACEMENT_ATTEMPTS = 1000
 _BERNAL_ALPHA_TOL_SQ_A2 = 0.01  # (0.1 Å)^2 lateral registry tolerance for alpha sites
 
-# HOPG 5×5 × 3-layer slab (150 C atoms; in-plane footprint matches HOPG_5-5_3-layers).
-HOPG_5X5_LAYERS = 3
-HOPG_5X5_REPEAT_XY = 5
+# Shared defaults for graphite / graphene surface presets (5×5 × 3-layer HOPG).
 # Total vacuum padding along the surface normal (split equally above/below the
 # slab stack). 30 Å gives ~15 Å clearance per side so Pt12-scale clusters with
 # adsorbates do not approach the bottom slab layer through the finite cell.
-HOPG_5X5_VACUUM = 30.0
-HOPG_5X5_CELL_HEIGHT_ANGSTROM = (
-    HOPG_5X5_LAYERS - 1
-) * GRAPHITE_INTERLAYER_DISTANCE + HOPG_5X5_VACUUM
-
-# Shared defaults for all graphite / graphene surface presets (same supercell).
-DEFAULT_GRAPHITE_SLAB_LAYERS = HOPG_5X5_LAYERS
-DEFAULT_GRAPHITE_SLAB_REPEAT_XY = HOPG_5X5_REPEAT_XY
-DEFAULT_GRAPHITE_SLAB_VACUUM = HOPG_5X5_VACUUM
-DEFAULT_GRAPHENE_NX = HOPG_5X5_REPEAT_XY
-DEFAULT_GRAPHENE_NY = HOPG_5X5_REPEAT_XY
-DEFAULT_GRAPHENE_CELL_HEIGHT = HOPG_5X5_CELL_HEIGHT_ANGSTROM
+DEFAULT_GRAPHITE_SLAB_LAYERS = 3
+DEFAULT_GRAPHITE_SLAB_REPEAT_XY = 5
+DEFAULT_GRAPHITE_SLAB_VACUUM = 30.0
+DEFAULT_GRAPHENE_CELL_HEIGHT = (
+    DEFAULT_GRAPHITE_SLAB_LAYERS - 1
+) * GRAPHITE_INTERLAYER_DISTANCE + DEFAULT_GRAPHITE_SLAB_VACUUM
 
 
 def build_graphite_slab(
@@ -141,8 +133,8 @@ def _central_atom_index(atoms: Atoms) -> int:
 
 def build_graphene_slab(
     *,
-    nx: int = DEFAULT_GRAPHENE_NX,
-    ny: int = DEFAULT_GRAPHENE_NY,
+    nx: int = DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
+    ny: int = DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
     a: float = GRAPHENE_LATTICE_A,
     cell_height: float = DEFAULT_GRAPHENE_CELL_HEIGHT,
 ) -> Atoms:
@@ -157,6 +149,7 @@ def build_graphene_slab(
     """
     validate_int_bounds("nx", nx, min_val=1)
     validate_int_bounds("ny", ny, min_val=1)
+    validate_positive("a", a, strict=True)
     validate_positive("cell_height", cell_height, strict=True)
 
     slab = graphene(a=a, size=(nx, ny, 1), vacuum=0.0)
@@ -175,8 +168,8 @@ def build_graphene_slab(
 
 def build_monovacancy_graphene_slab(
     *,
-    nx: int = DEFAULT_GRAPHENE_NX,
-    ny: int = DEFAULT_GRAPHENE_NY,
+    nx: int = DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
+    ny: int = DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
     a: float = GRAPHENE_LATTICE_A,
     cell_height: float = DEFAULT_GRAPHENE_CELL_HEIGHT,
     reconstruct: bool = False,
@@ -220,8 +213,8 @@ def build_monovacancy_graphene_slab(
 
 def make_graphene_surface_config(
     *,
-    nx: int = DEFAULT_GRAPHENE_NX,
-    ny: int = DEFAULT_GRAPHENE_NY,
+    nx: int = DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
+    ny: int = DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
     a: float = GRAPHENE_LATTICE_A,
     cell_height: float = DEFAULT_GRAPHENE_CELL_HEIGHT,
     monovacancy: bool = False,
@@ -471,15 +464,9 @@ __all__ = [
     "DEFAULT_GRAPHITE_SLAB_LAYERS",
     "DEFAULT_GRAPHITE_SLAB_REPEAT_XY",
     "DEFAULT_GRAPHITE_SLAB_VACUUM",
-    "DEFAULT_GRAPHENE_NX",
-    "DEFAULT_GRAPHENE_NY",
     "DEFAULT_GRAPHENE_CELL_HEIGHT",
     "GRAPHENE_LATTICE_A",
     "GRAPHITE_INTERLAYER_DISTANCE",
-    "HOPG_5X5_LAYERS",
-    "HOPG_5X5_REPEAT_XY",
-    "HOPG_5X5_CELL_HEIGHT_ANGSTROM",
-    "HOPG_5X5_VACUUM",
     "build_graphite_slab",
     "build_defected_graphite_slab",
     "build_n_doped_graphite_slab",

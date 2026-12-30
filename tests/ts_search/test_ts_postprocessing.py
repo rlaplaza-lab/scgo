@@ -832,6 +832,7 @@ def test_load_completed_neb_result_fails_closed_on_incomplete_or_corrupt_artifac
     base_result = make_ts_result_stub(
         atoms=pt2_atoms,
         fmax=0.05,
+        system_type="gas_cluster_adsorbate",
         reactant_structure=pt2_atoms.copy(),
         product_structure=pt2_atoms.copy(),
         minima_provenance=[{"energy": -1.0}, {"energy": -0.9}],

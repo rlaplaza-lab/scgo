@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
@@ -15,8 +16,10 @@ from scgo.system_types import (
     AdsorbateDefinition,
     get_system_policy,
     resolve_search_mobile_composition,
+    validate_structure_for_system_type,
     validate_system_type_settings,
 )
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 from tests.helpers import build_layered_slab
 
 
@@ -123,3 +126,36 @@ def test_resolve_search_mobile_composition_slab_plus_adsorbate() -> None:
         adsorbate_definition=ads,
     )
     assert mobile == list(part.mobile_slab_symbols) + ["O", "H"]
+
+
+def test_surface_adsorbate_unreordered_slab_passes_two_stage_validation() -> None:
+    """Bug 1.1: Unreordered surface_adsorbate structure passes two-stage validation via atoms_for_surface."""
+    slab = build_layered_slab()[[4, 5, 0, 1, 2, 3]]
+    cfg = SurfaceSystemConfig(
+        slab=slab,
+        fix_all_slab_atoms=False,
+        n_relax_top_slab_layers=1,
+    )
+    part = resolve_slab_search_partition(cfg)
+    assert part.fixed_indices != tuple(range(part.n_fixed))
+
+    top_pos = slab.get_positions()[0]
+    oh = Atoms(
+        "OH",
+        positions=[
+            [top_pos[0], top_pos[1], top_pos[2] + 1.4],
+            [top_pos[0], top_pos[1], top_pos[2] + 2.37],
+        ],
+    )
+    combined = concatenate_inherit_cell_pbc(slab, oh)
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    validate_structure_for_system_type(
+        combined,
+        system_type="surface_adsorbate",
+        surface_config=cfg,
+        adsorbate_definition=ads_def,
+    )

@@ -107,7 +107,7 @@ def test_add_candidate_on_empty_population_does_not_raise(rng: Generator) -> Non
     assert pop.pop == []
 
     candidate = _make_candidate(["Pt", "Pt"], raw_score=-4.0, confid="c1", relax_id=1)
-    pop.__add_candidate__(candidate)
+    pop._add_candidate(candidate)
 
     assert [a.info["confid"] for a in pop.pop] == ["c1"]
 
@@ -130,7 +130,7 @@ def test_duplicate_elite_replacement_and_tie_handling(
         comparator=SymbolsComparator(),
         rng=rng,
     )
-    pop.__add_candidate__(
+    pop._add_candidate(
         _make_candidate(["Au", "Pt"], raw_score=new_score, confid="c4", relax_id=4)
     )
     assert pop.pop[0].info["confid"] == expect_top
@@ -150,7 +150,7 @@ def test_add_candidate_evicts_worst_tie_by_relax_id(rng: Generator) -> None:
         ("better", 1, ["Au", "Au"]),
         ("new", 3, ["Pd", "Pd"]),
     ):
-        pop.__add_candidate__(
+        pop._add_candidate(
             _make_candidate(syms, raw_score=-5.0, confid=confid, relax_id=rid)
         )
     assert {a.info["confid"] for a in pop.pop} == {"better", "new"}
@@ -236,13 +236,13 @@ def test_update_with_new_cand_syncs_already_returned_prevents_db_refetch(
     assert 2 in da.already_returned
 
     added: list[int] = []
-    orig_add = pop.__add_candidate__
+    orig_add = pop._add_candidate
 
     def _spy_add(a: Atoms) -> None:
         added.append(int(a.info.get("confid", -1)))
         orig_add(a)
 
-    pop.__add_candidate__ = _spy_add  # type: ignore[method-assign]
+    pop._add_candidate = _spy_add  # type: ignore[method-assign]
     pop.update(new_cand=None)
     assert added == []
 
@@ -395,20 +395,20 @@ def test_looks_like_counter_rules_for_unique_reject_replace(rng: Generator) -> N
 
     # Rejected duplicate increments incumbent
     reject = _make_candidate(["Au", "Pt"], raw_score=-4.0, confid=2, relax_id=2)
-    pop.__add_candidate__(reject)
+    pop._add_candidate(reject)
     assert pop.pop[0].info["looks_like"] == 1
     assert pop.pop[0].info["confid"] == 1
 
     # Replacement keeps and increments discovery history (L+1)
     pop.pop[0].info["looks_like"] = 3
     replace = _make_candidate(["Au", "Pt"], raw_score=-1.0, confid=3, relax_id=3)
-    pop.__add_candidate__(replace)
+    pop._add_candidate(replace)
     assert pop.pop[0].info["confid"] == 3
     assert pop.pop[0].info["looks_like"] == 4
 
 
 def test_count_looks_like_stays_o_pop(rng: Generator) -> None:
-    """__add_candidate__ compares only against current pop members (no unbounded history list)."""
+    """_add_candidate compares only against current pop members (no unbounded history list)."""
     comp = CountingComparator()
     c1 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid=1, relax_id=1)
     c2 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=2, relax_id=2)
@@ -417,18 +417,18 @@ def test_count_looks_like_stays_o_pop(rng: Generator) -> None:
     pop_size = len(pop.pop)
 
     for i in range(3, 20):
-        pop.__add_candidate__(
+        pop._add_candidate(
             _make_candidate(["Au", "Pt"], raw_score=-10.0, confid=i, relax_id=i)
         )
 
     comp.call_count = 0
     new = _make_candidate(["Au", "Pt"], raw_score=-2.0, confid=99, relax_id=99)
-    pop.__add_candidate__(new)
+    pop._add_candidate(new)
     assert comp.call_count <= pop_size
 
 
 def test_init_pop_looks_like_counts_duplicates_in_remaining(rng: Generator) -> None:
-    """__initialize_pop__: duplicates beyond pop_size must still increment incumbent."""
+    """_initialize_pop: duplicates beyond pop_size must still increment incumbent."""
     comp = SymbolsComparator()
     # pop_size=1, two identical candidates beyond that
     c1 = _make_candidate(["Au", "Pt"], raw_score=-1.0, confid=1, relax_id=1)
@@ -533,9 +533,9 @@ def test_add_candidate_does_not_evict_better_tied_incumbent(rng: Generator) -> N
     worse_tie = _make_candidate(
         ["Pd", "Pd"], raw_score=-5.0, confid="worse", relax_id=9
     )
-    pop.__add_candidate__(first)
-    pop.__add_candidate__(second)
-    pop.__add_candidate__(worse_tie)
+    pop._add_candidate(first)
+    pop._add_candidate(second)
+    pop._add_candidate(worse_tie)
 
     assert [a.info["confid"] for a in pop.pop] == ["first", "second"]
 
@@ -605,13 +605,13 @@ def test_fitness_strategy_high_energy_eviction_and_duplicate_replacement(
 
     # Duplicate of e9 (confid=4) with LOWER energy (+5.0 => raw_score=-5.0) is rejected.
     worse_dup = _make_candidate(["Ag", "Ag"], raw_score=-5.0, confid=5, relax_id=5)
-    pop.__add_candidate__(worse_dup)
+    pop._add_candidate(worse_dup)
     assert [a.info["confid"] for a in pop.pop] == [4, 3]
     assert pop.pop[0].info["looks_like"] == 1
 
     # Duplicate of e7 (confid=3) with HIGHER energy (+12.0 => raw_score=-12.0) replaces -> #1.
     better_dup = _make_candidate(["Pd", "Pd"], raw_score=-12.0, confid=6, relax_id=6)
-    pop.__add_candidate__(better_dup)
+    pop._add_candidate(better_dup)
     assert [a.info["confid"] for a in pop.pop] == [6, 4]
     assert [a.info["fitness"] for a in pop.pop] == [12.0, 9.0]
     assert pop.pop[0].info["looks_like"] == 1
@@ -661,11 +661,11 @@ def test_fitness_strategy_diversity_eviction_duplicate_and_reference_refresh(
     # while less diverse (0.80 -> |d-2|=1.20) is rejected despite better raw_score.
     d3_better = _pt2(0.78, raw_score=-9.0, confid=5, relax_id=5)
     assert comparator.looks_like(d3_better, d3)
-    pop.__add_candidate__(d3_better)
+    pop._add_candidate(d3_better)
     assert [a.info["confid"] for a in pop.pop] == [4, 5]
     d3_worse = _pt2(0.80, raw_score=-0.5, confid=6, relax_id=6)
     assert comparator.looks_like(d3_worse, d3_better)
-    pop.__add_candidate__(d3_worse)
+    pop._add_candidate(d3_worse)
     assert [a.info["confid"] for a in pop.pop] == [4, 5]
 
     # Second update (gen 2 == interval 2): adds best=d4 (confid=4), NOT highest raw_score,
@@ -709,7 +709,7 @@ def test_population_outlier_invariance_and_unused_pair_mask() -> None:
     pop = Population(
         _StubDC(cands, used), population_size=4, rng=np.random.default_rng(9)
     )
-    fits = pop.__get_fitness__(list(range(4)), with_history=False)
+    fits = pop.get_fitness(list(range(4)), with_history=False)
     # Top 3 candidates stay clearly discriminated despite -5000 outlier
     assert fits[0] > fits[1] > fits[2] > fits[3]
     assert fits[0] - fits[2] > 0.25
@@ -781,7 +781,7 @@ def test_single_member_get_two_candidates_does_not_spam_population_log(
     assert log_path.read_text().splitlines() == lines_before
 
 
-def test_population_copy_false_eligibility_default_and_strip_parent_tags(
+def test_population_copy_false_eligibility_and_strip_parent_tags(
     tmp_path: Path,
 ) -> None:
     from ase import Atoms
@@ -792,22 +792,27 @@ def test_population_copy_false_eligibility_default_and_strip_parent_tags(
     from scgo.metadata.atoms import get_tag, set_tags
 
     tmpl = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[10, 10, 10])
+    with setup_database(
+        tmp_path, "pop_untagged.db", tmpl, initial_candidate=None
+    ) as da:
+        a = Atoms("Pt2", positions=[[0, 0, 0], [2.4, 0, 0]], cell=[10, 10, 10])
+        a.calc = SinglePointCalculator(a, energy=-2.0, forces=np.zeros((2, 3)))
+        set_tags(a, raw_score=2.0, run_id="run_1")
+        da.add_unrelaxed_candidate(a, description="test:seed")
+        da.add_relaxed_step(a)
+        assert len(Population(da, 5, rng=np.random.default_rng(0)).pop) == 0
+
     with setup_database(tmp_path, "pop.db", tmpl, initial_candidate=None) as da:
         for idx, d in enumerate((2.4, 2.6)):
             a = Atoms("Pt2", positions=[[0, 0, 0], [d, 0, 0]], cell=[10, 10, 10])
             a.calc = SinglePointCalculator(
                 a, energy=-2.0 - idx, forces=np.zeros((2, 3))
             )
-            set_tags(a, raw_score=2.0 + idx, run_id="run_1")
+            set_tags(a, raw_score=2.0 + idx, run_id="run_1", ga_eligible=True)
             da.add_unrelaxed_candidate(a, description="test:seed")
             da.add_relaxed_step(a)
 
-        pop_closed = Population(da, 5, rng=np.random.default_rng(0))
-        assert len(pop_closed.pop) == 0
-
-        pop_open = Population(
-            da, 5, rng=np.random.default_rng(0), ga_eligible_default=True
-        )
+        pop_open = Population(da, 5, rng=np.random.default_rng(0))
         assert len(pop_open.pop) == 2
         p1, p2 = pop_open.get_two_candidates(copy=False) or (None, None)
         assert p1 is not None and p2 is not None
@@ -843,11 +848,11 @@ def test_diversity_population_skips_non_finite_reference_and_ga_metrics_handles_
     scorer = _StubScorer()
     a_nan = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
     a_nan.info["fake_div_score"] = float("nan")
-    a_nan.info["key_value_pairs"] = {"raw_score": -10.0}
+    a_nan.info["key_value_pairs"] = {"raw_score": -10.0, "ga_eligible": True}
     a_nan.info["confid"] = 1
     a_ok = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
     a_ok.info["fake_div_score"] = 0.7
-    a_ok.info["key_value_pairs"] = {"raw_score": -9.0}
+    a_ok.info["key_value_pairs"] = {"raw_score": -9.0, "ga_eligible": True}
     a_ok.info["confid"] = 2
 
     class _FakeDC:
@@ -865,7 +870,6 @@ def test_diversity_population_skips_non_finite_reference_and_ga_metrics_handles_
         fitness_strategy=FitnessStrategy.DIVERSITY,
         diversity_scorer=scorer,  # type: ignore[arg-type]
         diversity_update_interval=1,
-        ga_eligible_default=True,
         rng=np.random.default_rng(0),
     )
     pop.update(new_cand=[])
@@ -905,7 +909,7 @@ def test_get_two_candidates_exclude_pairs_honors_exclusions_and_returns_none_on_
     for cid, e in ((10, -3.0), (20, -2.5), (30, -2.0)):
         at = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         at.info["confid"] = cid
-        at.info["key_value_pairs"] = {"raw_score": -e}
+        at.info["key_value_pairs"] = {"raw_score": -e, "ga_eligible": True}
         members.append(at)
 
     class _FakeDC:
@@ -921,7 +925,6 @@ def test_get_two_candidates_exclude_pairs_honors_exclusions_and_returns_none_on_
         data_connection=_FakeDC(),  # type: ignore[arg-type]
         population_size=3,
         comparator=SimpleNamespace(looks_like=lambda _a, _b: False),
-        ga_eligible_default=True,
         rng=np.random.default_rng(7),
     )
     pop.update(new_cand=[])

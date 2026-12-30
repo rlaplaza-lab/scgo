@@ -130,25 +130,10 @@ def test_symmetric_core_mutation_gates_get_new_individual(monkeypatch) -> None:
     assert child is None
 
 
-def test_decode_point_group_subgroups_accepts_legacy_list_and_tuple() -> None:
-    from scgo.symmetry.metadata import decode_point_group_subgroups
-
-    assert decode_point_group_subgroups(["C2v", " Cs ", "", "C2"]) == [
-        "C2v",
-        "Cs",
-        "C2",
-    ]
-    assert decode_point_group_subgroups(("D2h", "C2v")) == ["D2h", "C2v"]
-    assert decode_point_group_subgroups("C2v,Cs") == ["C2v", "Cs"]
-    assert decode_point_group_subgroups(None) == []
-
-
 def test_build_point_group_representation_fits_sym_pos_zero_drift() -> None:
     """World frame must be fitted to sym_pos so projecting sym_pos has zero drift."""
     import numpy as np
-    import pytest
 
-    pytest.importorskip("molsymm")
     from scgo.symmetry.constraints import build_point_group_representation
 
     # Perturbed C2v H2O-like geometry (within tol=5e-2, ~0.015 A off-plane).
@@ -215,3 +200,28 @@ def test_listed_subgroup_pairs_passes_raw_label_to_subgroup_assembly(
     )
     fm_mod.mutate_core_operators(atoms, rng=np.random.default_rng(0))
     assert seen_raw == ["c2_v"]
+
+
+def test_apply_point_group_validation_rejects_linear_pt3_for_c2v() -> None:
+    """apply_point_group_validation rejects linear 3-atom Pt3 for non-linear target C2v."""
+    import pytest
+
+    from scgo.exceptions import SCGOValidationError
+    from scgo.symmetry.validate import apply_point_group_validation
+    from scgo.system_types.structure_validation import StructureValidationPolicy
+
+    linear_pt3 = Atoms(
+        "Pt3",
+        positions=[[-2.6, 0.0, 0.0], [0.0, 0.0, 0.0], [2.6, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    policy = StructureValidationPolicy(target_point_group="C2v", symmetry_tol=1e-2)
+    for rewrite in (False, True):
+        with pytest.raises(SCGOValidationError, match="C2v"):
+            apply_point_group_validation(
+                linear_pt3.copy(),
+                system_type="gas_cluster",
+                validation=policy,
+                rewrite=rewrite,
+            )

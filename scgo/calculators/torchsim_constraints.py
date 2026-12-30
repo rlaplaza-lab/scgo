@@ -65,6 +65,9 @@ logger = get_logger(__name__)
 _UNSET = object()
 
 # Tolerance and iteration constants for cell completion, MIC, and SHAKE/RATTLE solvers.
+# Intentionally looser than geometry_math.ZERO_VECTOR_TOL (1e-12) because TorchSim
+# states may use float32 (eps ~ 1.19e-7), where near-zero lattice norms must still be
+# treated as degenerate/missing rather than inverted.
 _CELL_VECTOR_NORM_TOL: float = 1e-8
 _BOND_LENGTH_MIN_TOL: float = 1e-12
 _SOLVER_ZERO_TOL: float = 1e-30
@@ -836,7 +839,10 @@ class TorchSimFixBondLengths(SystemConstraint):
         direction = direction.to(dtype=forces.dtype, device=forces.device)
         valid = valid.to(device=forces.device)
         movable = (inv_mass[i, 0] + inv_mass[j, 0]) > 0.0
-        rel = forces[j] * inv_mass[j] - forces[i] * inv_mass[i]
+        # Mask fixed-atom forces before scaling so NaN * 0.0 on a fixed partner
+        # never poisons rhs and disables constraints on mobile endpoints.
+        safe_forces = torch.where(inv_mass > 0.0, forces, 0.0)
+        rel = safe_forces[j] * inv_mass[j] - safe_forces[i] * inv_mass[i]
         rhs = (rel * direction).sum(dim=1)
         active = valid & movable & torch.isfinite(rhs)
         active_dir = torch.where(
@@ -1393,16 +1399,16 @@ class TorchSimPointGroupProjection(SystemConstraint):
         return gpu_rep
 
     def get_removed_dof(self, state: Any) -> torch.Tensor:
-        removed = torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
+        removed = [0] * int(state.n_systems)
         if not self.atomic_numbers:
-            return removed
+            return torch.tensor(removed, dtype=torch.long, device=state.device)
         sys_starts = self._system_atom_starts(state) if self._offsets_stale else None
         ref_pos = getattr(state, "positions", None)
         for entry_idx, zs in enumerate(self.atomic_numbers):
             if not zs:
                 continue
             sys_id = self._sys_idx_host[entry_idx]
-            if sys_id < 0 or sys_id >= state.n_systems:
+            if sys_id < 0 or sys_id >= len(removed):
                 continue
             rep = self._reps[entry_idx]
             if rep is None and isinstance(ref_pos, torch.Tensor):
@@ -1416,7 +1422,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
                     )
             if rep is not None:
                 removed[sys_id] += int(rep.removed_dof)
-        return removed
+        return torch.tensor(removed, dtype=torch.long, device=state.device)
 
     def _collect_buckets(
         self,
@@ -1669,33 +1675,32 @@ class TorchSimPointGroupProjection(SystemConstraint):
         """
         mask = atom_mask.detach().to(dtype=torch.bool).cpu()
         sys_mask = system_mask.detach().to(dtype=torch.bool).cpu()
-        dropped_atoms_before = torch.cumsum(~mask, dim=0)
-        dropped_systems_before = torch.cumsum(~sys_mask, dim=0)
+        mask_list = mask.tolist()
+        sys_mask_list = sys_mask.tolist()
+        dropped_atoms_before = torch.cumsum(~mask, dim=0).tolist()
+        dropped_systems_before = torch.cumsum(~sys_mask, dim=0).tolist()
         kept_zs: list[list[int]] = []
         kept_offsets: list[int] = []
         kept_local_offsets: list[int] = []
         kept_sys_idx: list[int] = []
         kept_reps: list[_GpuGroupRepEntry | None] = []
-        n_sys = int(sys_mask.numel())
+        n_atoms = len(mask_list)
+        n_sys = len(sys_mask_list)
         for entry_idx, zs in enumerate(self.atomic_numbers):
             sys_id = self._sys_idx_host[entry_idx]
-            if sys_id < 0 or sys_id >= n_sys or not bool(sys_mask[sys_id]):
+            if sys_id < 0 or sys_id >= n_sys or not sys_mask_list[sys_id]:
                 continue
             if len(zs) == 0:
                 continue
             if not self._offsets_stale:
                 start = self.system_offsets[entry_idx]
                 end = start + len(zs)
-                if (
-                    start < 0
-                    or end > int(mask.numel())
-                    or not bool(mask[start:end].all())
-                ):
+                if start < 0 or end > n_atoms or not all(mask_list[start:end]):
                     continue
-                new_start = int(start - int(dropped_atoms_before[start].item()))
+                new_start = start - int(dropped_atoms_before[start])
             else:
                 new_start = self._local_offsets[entry_idx]
-            new_sys_id = int(sys_id - int(dropped_systems_before[sys_id].item()))
+            new_sys_id = sys_id - int(dropped_systems_before[sys_id])
             kept_zs.append(list(zs))
             kept_offsets.append(new_start)
             kept_local_offsets.append(self._local_offsets[entry_idx])

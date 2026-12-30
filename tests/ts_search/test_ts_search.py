@@ -16,7 +16,11 @@ from ase.calculators.emt import EMT
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms, FixBondLengths
 
-from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
+from scgo.cluster_adsorbate.constraints import (
+    attach_core_fixatoms,
+    compute_adsorbate_internal_bond_pairs,
+    independent_distance_pairs_for_fragment,
+)
 from scgo.constants import NEB_RIGID_FRAGMENT_TOLERANCE_A
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
@@ -45,7 +49,6 @@ from scgo.ts_search.neb_finalize import (
 )
 from scgo.ts_search.neb_interpolation import (
     _image_has_cached_forces,
-    _minimally_rigid_scaffold_edges,
     _select_fragment_anchor,
     evaluate_neb_image_energies,
     interpolate_path,
@@ -54,7 +57,6 @@ from scgo.ts_search.transition_state import find_transition_state
 from scgo.ts_search.transition_state_io import (
     resolve_ts_pair_select_cap,
     select_structure_pairs,
-    ts_pair_select_cap,
     write_final_unique_ts,
 )
 from scgo.utils.ts_runner_kwargs import NebRunConfig
@@ -753,6 +755,7 @@ def test_serial_resume_skips_completed_pair_and_enforces_saddle_gate(
         make_ts_result_stub(
             "0_1",
             atoms=atoms_a,
+            system_type="gas_cluster",
             n_images=5,
             use_torchsim=False,
             fmax=0.05,
@@ -816,18 +819,25 @@ def test_serial_resume_skips_completed_pair_and_enforces_saddle_gate(
 
 
 def test_ts_pair_select_cap_and_system_types() -> None:
-    assert ts_pair_select_cap(3) == 30
-    assert ts_pair_select_cap(10) == 50
-    assert ts_pair_select_cap(50) == 100
-    assert ts_pair_select_cap(60) == 120
+    assert resolve_ts_pair_select_cap(3, max_endpoint_mismatch=1.0) == 30
+    assert resolve_ts_pair_select_cap(10, max_endpoint_mismatch=1.0) == 50
+    assert resolve_ts_pair_select_cap(50, max_endpoint_mismatch=1.0) == 100
+    assert resolve_ts_pair_select_cap(60, max_endpoint_mismatch=1.0) == 120
     # Oversampling margin stays positive and monotonic for all positive max_pairs.
-    caps = [ts_pair_select_cap(k) for k in range(1, 100)]
-    assert all(c > k for k, c in enumerate(caps, start=1))
-    assert caps == sorted(caps)
+    caps = [
+        resolve_ts_pair_select_cap(k, max_endpoint_mismatch=1.0) for k in range(1, 100)
+    ]
+    assert all(c is not None and c > k for k, c in enumerate(caps, start=1))
+    assert caps == sorted(c for c in caps if c is not None)
     for system_type in sorted(SYSTEM_TYPE_POLICIES):
         mismatch = get_ts_defaults(system_type)["max_endpoint_mismatch"]
         cap = resolve_ts_pair_select_cap(6, max_endpoint_mismatch=mismatch)
-        assert cap == (ts_pair_select_cap(6) if mismatch is not None else 6)
+        expected = (
+            resolve_ts_pair_select_cap(6, max_endpoint_mismatch=1.0)
+            if mismatch is not None
+            else 6
+        )
+        assert cap == expected
 
 
 def test_select_structure_pairs_caps_energy_gap_and_unsorted() -> None:
@@ -1652,8 +1662,8 @@ def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
 
 
 def test_neb_run_config_carries_promoted_thresholds(pt_slab_small: Atoms) -> None:
+    from scgo.constants import HESSIAN_MAX_MOBILE
     from scgo.param_presets import (
-        HESSIAN_MAX_MOBILE,
         TS_DEFAULTS_BY_SYSTEM_TYPE,
         get_ts_search_params,
     )
@@ -2456,6 +2466,8 @@ def test_align_and_polish_frozen_core_pair_ase_calculator_fallback() -> None:
         SimpleNamespace(
             freeze_core_geometry=True,
             n_core_mobile=2,
+            n_adsorbate_mobile=2,
+            adsorbate_fragment_lengths=[2],
             n_slab=n_s,
             neb_surface_max_lattice_shift=1,
             neb_fmax=0.5,
@@ -2484,6 +2496,10 @@ def test_ts_resume_preserves_constraints(tmp_path: Path) -> None:
         make_ts_result_stub(
             "0_1",
             atoms=atoms,
+            system_type="gas_cluster_adsorbate",
+            use_torchsim=False,
+            n_images=3,
+            spring_constant=0.1,
             reactant_structure=atoms.copy(),
             product_structure=atoms.copy(),
             minima_provenance=[{"energy": -11.0}, {"energy": -11.0}],
@@ -2493,6 +2509,7 @@ def test_ts_resume_preserves_constraints(tmp_path: Path) -> None:
     )
     loaded = load_completed_neb_result(str(tmp_path), "0_1")
     assert loaded is not None
+    assert loaded["neb_backend"] == "ase"
     assert extract_fixatoms_indices(loaded["transition_state"]) == {0, 1}
     assert any(
         isinstance(c, FixBondLengths) for c in loaded["transition_state"].constraints
@@ -2508,6 +2525,57 @@ def test_ts_resume_preserves_constraints(tmp_path: Path) -> None:
     assert resumed is not None
     assert extract_fixatoms_indices(resumed["transition_state"]) == {0, 1}
     assert extract_fixatoms_indices(resumed["product_structure"]) == {0, 1}
+
+
+def test_checkpoint_fails_closed_on_corrupt_n_images_missing_backend_or_system_type(
+    tmp_path: Path,
+) -> None:
+    """TS B6: load_completed_neb_result rejects n_images=0 / missing neb_backend; resume rejects missing system_type."""
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    save_neb_result(
+        make_ts_result_stub(
+            "0_1",
+            atoms=atoms,
+            system_type="gas_cluster",
+            use_torchsim=False,
+            n_images=3,
+            spring_constant=0.1,
+            reactant_structure=atoms.copy(),
+            product_structure=atoms.copy(),
+            minima_provenance=[{"energy": -1.0}, {"energy": -0.9}],
+        ),
+        str(tmp_path),
+        "0_1",
+    )
+    meta_path = tmp_path / "neb_0_1_metadata.json"
+    valid_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert load_completed_neb_result(tmp_path, "0_1") is not None
+
+    # Corrupt n_images=0 fails closed.
+    bad_n = dict(valid_meta, n_images=0)
+    meta_path.write_text(json.dumps(bad_n), encoding="utf-8")
+    assert load_completed_neb_result(tmp_path, "0_1") is None
+
+    # Missing neb_backend fails closed.
+    no_backend = {k: v for k, v in valid_meta.items() if k != "neb_backend"}
+    meta_path.write_text(json.dumps(no_backend), encoding="utf-8")
+    assert load_completed_neb_result(tmp_path, "0_1") is None
+
+    # Missing system_type fails closed on resume_completed_pair.
+    no_sys = {k: v for k, v in valid_meta.items() if k != "system_type"}
+    meta_path.write_text(json.dumps(no_sys), encoding="utf-8")
+    assert load_completed_neb_result(tmp_path, "0_1") is not None
+    assert (
+        resume_completed_pair(
+            tmp_path,
+            "0_1",
+            [(-1.0, atoms.copy()), (-0.9, atoms.copy())],
+            0,
+            1,
+            system_type="gas_cluster",
+        )
+        is None
+    )
 
 
 def test_serial_two_stage_climb(
@@ -2690,7 +2758,7 @@ def test_interpolate_path_merges_overlapping_rigid_mob_tags_and_caps_scaffold_ed
         ],
         dtype=float,
     )
-    assert len(interp_mod._minimally_rigid_scaffold_edges(list(range(6)), pts6)) == 12
+    assert len(independent_distance_pairs_for_fragment(pts6, 0)) == 12
 
     captured_tags: list[np.ndarray] = []
 
@@ -2778,26 +2846,16 @@ def test_find_transition_state_torchsim_routes_through_build_torchsim_relaxer(
     assert built_calls[0][1]["max_steps"] == 5
 
 
-def test_minimally_rigid_scaffold_edges_collinear_and_planar_3_4_atom_adsorbates() -> (
-    None
-):
-    """Collinear 3-atom (CO2) and planar/collinear 4-atom (H2CO, C2H2) converge under FixBondLengths."""
+def test_independent_distance_pairs_collinear_and_planar_rigidity_in_idpp() -> None:
+    """Collinear (CO2, C2H2) and planar (H2CO=5, C6=9) adsorbates stay rigid without SHAKE singularity."""
+    from scgo.system_types import AdsorbateDefinition
+
     rng = np.random.default_rng(7)
     cases = [
         (
             "CO2",
             Atoms(
                 "CO2", positions=[[0.0, 0.0, 0.0], [1.16, 0.0, 0.0], [-1.16, 0.0, 0.0]]
-            ),
-            2,
-        ),
-        (
-            "CO2_pbc",
-            Atoms(
-                "CO2",
-                positions=[[0.2, 5.0, 5.0], [1.36, 5.0, 5.0], [9.04, 5.0, 5.0]],
-                cell=[10.0, 10.0, 15.0],
-                pbc=[True, True, False],
             ),
             2,
         ),
@@ -2820,7 +2878,7 @@ def test_minimally_rigid_scaffold_edges_collinear_and_planar_3_4_atom_adsorbates
                     [-0.58, -0.94, 0.0],
                 ],
             ),
-            3,
+            5,
         ),
         (
             "C2H2",
@@ -2850,9 +2908,7 @@ def test_minimally_rigid_scaffold_edges_collinear_and_planar_3_4_atom_adsorbates
         ),
     ]
     for _label, mol, expected_edges in cases:
-        edges = _minimally_rigid_scaffold_edges(
-            list(range(len(mol))), mol.get_positions(), atoms=mol
-        )
+        edges = independent_distance_pairs_for_fragment(mol.get_positions(), 0)
         assert len(edges) == expected_edges
         constrained = mol.copy()
         constrained.set_constraint(FixBondLengths(edges))
@@ -2862,22 +2918,116 @@ def test_minimally_rigid_scaffold_edges_collinear_and_planar_3_4_atom_adsorbates
         # Must converge cleanly without raising RuntimeError("Did not converge").
         constrained.set_positions(perturbed)
 
-    # Planar C6 ring keeps full-rank covalent cycle (6 edges) with atoms, MST (5 edges) without.
+    # Periodic wrapped CO2 unwraps cleanly via compute_adsorbate_internal_bond_pairs.
+    co2_pbc = Atoms(
+        "CO2",
+        positions=[[0.2, 5.0, 5.0], [1.36, 5.0, 5.0], [9.04, 5.0, 5.0]],
+        cell=[10.0, 10.0, 15.0],
+        pbc=[True, True, False],
+    )
+    co2_pairs = compute_adsorbate_internal_bond_pairs(
+        co2_pbc,
+        n_slab=0,
+        adsorbate_definition=AdsorbateDefinition(
+            core_symbols=[],
+            adsorbate_symbols=["C", "O", "O"],
+            adsorbate_fragment_lengths=[3],
+        ),
+    )
+    assert len(co2_pairs) == 2
+
+    # Planar C6 ring has 2*6 - 3 = 9 independent distance pairs with full Jacobian rank.
     angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
     ring_pos = np.column_stack(
         [1.4 * np.cos(angles), 1.4 * np.sin(angles), np.zeros(6)]
     )
-    ring_edges = _minimally_rigid_scaffold_edges(
-        range(6), ring_pos, atoms=Atoms("C6", positions=ring_pos)
-    )
-    assert len(ring_edges) == 6
+    ring_edges = independent_distance_pairs_for_fragment(ring_pos, 0)
+    assert len(ring_edges) == 9
     jac = np.zeros((len(ring_edges), 18), dtype=float)
     for row_i, (u, v) in enumerate(ring_edges):
         d = ring_pos[v] - ring_pos[u]
         jac[row_i, 3 * u : 3 * u + 3] = -d
         jac[row_i, 3 * v : 3 * v + 3] = d
-    assert np.linalg.matrix_rank(jac) == len(ring_edges)
-    assert len(_minimally_rigid_scaffold_edges(range(6), ring_pos)) == 5
+    assert np.linalg.matrix_rank(jac) == 9
+
+    # IDPP interpolation of planar H2CO on Pt2 preserves all 5 independent pairs.
+    h2co_pos = np.array(
+        [
+            [0.0, 0.0, 2.2],
+            [1.21, 0.0, 2.2],
+            [-0.58, 0.94, 2.2],
+            [-0.58, -0.94, 2.2],
+        ],
+        dtype=float,
+    )
+    r_h2co = Atoms(
+        "Pt2COH2",
+        positions=np.vstack([[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]], h2co_pos]),
+        cell=[15.0, 15.0, 15.0],
+    )
+    p_h2co = Atoms(
+        "Pt2COH2",
+        positions=np.vstack(
+            [
+                [[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]],
+                h2co_pos + np.array([2.6, 0.0, 0.0]),
+            ]
+        ),
+        cell=[15.0, 15.0, 15.0],
+    )
+    h2co_pairs = independent_distance_pairs_for_fragment(h2co_pos, 2)
+    assert len(h2co_pairs) == 5
+    band = interpolate_path(
+        r_h2co,
+        p_h2co,
+        n_images=3,
+        method="idpp",
+        align_endpoints=False,
+        n_core_mobile=2,
+        n_adsorbate_mobile=4,
+        adsorbate_fragment_lengths=[4],
+    )
+    for img in band[1:-1]:
+        for u, v in h2co_pairs:
+            assert img.get_distance(u, v) == pytest.approx(
+                r_h2co.get_distance(u, v), abs=1e-3
+            )
+
+
+def test_interpolate_path_pin_core_fixes_small_core_drift() -> None:
+    """TS B2: pin_core keeps core atoms fixed when core drift is 5e-5 A (1e-8 < diff <= 1e-4)."""
+    r = Atoms(
+        "Pt2OH",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 0.0, 1.9], [0.0, 0.0, 2.87]],
+        cell=[15.0, 15.0, 15.0],
+    )
+    p = Atoms(
+        "Pt2OH",
+        positions=[
+            [5e-5, 0.0, 0.0],
+            [2.5 + 5e-5, 0.0, 0.0],
+            [2.5, 0.0, 1.9],
+            [2.5, 0.0, 2.87],
+        ],
+        cell=[15.0, 15.0, 15.0],
+    )
+    p.info["key_value_pairs"] = {"potential_energy": -10.0}
+    band = interpolate_path(
+        r,
+        p,
+        n_images=3,
+        method="idpp",
+        align_endpoints=False,
+        n_core_mobile=2,
+        n_adsorbate_mobile=2,
+        adsorbate_fragment_lengths=[2],
+        freeze_core_geometry=True,
+    )
+    ref_core = r.get_positions()[:2]
+    for img in band:
+        np.testing.assert_allclose(img.get_positions()[:2], ref_core, atol=1e-12)
+    # Drift <= FROZEN_CORE_SNAP_TOL_A (1e-4 A) preserves cached product energy tag.
+    assert band[-1].info["key_value_pairs"]["potential_energy"] == pytest.approx(-10.0)
 
 
 def test_interpolate_path_perturb_sigma_preserves_fixbondlengths() -> None:
@@ -2958,13 +3108,18 @@ def test_find_transition_state_system_type_none_preserves_mechanism_classificati
         neb_max_spurious_barrier=None,
     )
     assert seen_system_types == [None]
-    assert res["ts_mechanism"] is not None
+    assert res["ts_mechanism"] in {
+        "adsorbate_repositioning",
+        "core_rearrangement",
+        "coupled",
+    }
 
 
 def test_find_transition_state_direct_freeze_core_polishes_and_handles_force_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Direct find_transition_state polishes frozen-core product, detaches calcs, handles RuntimeError."""
+    from scgo.ts_search import neb_interpolation as interp_mod
     from scgo.ts_search import transition_state as ts_mod
     from scgo.ts_search.neb_checkpoint import UnexpectedPairErrorTracker
 
@@ -2982,7 +3137,7 @@ def test_find_transition_state_direct_freeze_core_polishes_and_handles_force_err
     p.calc = EMT()
 
     polish_calls: list[bool] = []
-    real_polish = ts_mod.align_and_polish_frozen_core_pair
+    real_polish = interp_mod.align_and_polish_frozen_core_pair
 
     def _spy_polish(
         react_ep: Atoms, prod_ep: Atoms, cfg: Any, **kw: Any
@@ -2990,7 +3145,7 @@ def test_find_transition_state_direct_freeze_core_polishes_and_handles_force_err
         polish_calls.append(True)
         return real_polish(react_ep, prod_ep, cfg, **kw)
 
-    monkeypatch.setattr(ts_mod, "align_and_polish_frozen_core_pair", _spy_polish)
+    monkeypatch.setattr(interp_mod, "align_and_polish_frozen_core_pair", _spy_polish)
 
     res = find_transition_state(
         r,
@@ -3012,7 +3167,8 @@ def test_find_transition_state_direct_freeze_core_polishes_and_handles_force_err
         neb_max_spurious_barrier=None,
     )
     assert polish_calls == [True]
-    assert res["product_energy"] is not None
+    assert isinstance(res["product_energy"], float)
+    assert np.isfinite(res["product_energy"])
 
     # RuntimeError during final neb.get_forces() preserves steps_taken and timings_s.
     from ase.optimize import FIRE

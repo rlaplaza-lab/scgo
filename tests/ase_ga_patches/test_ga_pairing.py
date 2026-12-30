@@ -16,7 +16,6 @@ from scgo.ase_ga_patches.cutandsplicepairing import (
     _max_feasible_both_parent_atoms,
 )
 from scgo.ase_ga_patches.mutations._operator_base import (
-    _finalize_mutant,
     assert_offspring_integrity,
 )
 from scgo.exceptions import SCGOValidationError
@@ -420,29 +419,20 @@ def test_two_oh_fragments_can_mix_across_parents() -> None:
     assert mixed
 
 
-class _StubCreator:
-    descriptor = "StubMutation"
-
-
 @pytest.mark.parametrize(
-    ("via_finalize", "child_formula", "match"),
+    ("child_formula", "match"),
     [
-        (False, "Au3", "produced 3 atoms"),
-        (False, "Au3Pt", "stoichiometry"),
-        (True, "Au3", "atom count"),
-        (True, "Au3Pt", "stoichiometry"),
+        ("Au3", "produced 3 atoms"),
+        ("Au3Pt", "stoichiometry"),
     ],
 )
-def test_offspring_integrity_and_finalize_reject_invalid_child(
-    via_finalize: bool, child_formula: str, match: str
+def test_assert_offspring_integrity_rejects_invalid_child(
+    child_formula: str, match: str
 ) -> None:
     parent = Atoms("Au4", positions=np.zeros((4, 3)))
     child = Atoms(child_formula, positions=np.zeros((len(Atoms(child_formula)), 3)))
     with pytest.raises(SCGOValidationError, match=match):
-        if via_finalize:
-            _finalize_mutant(_StubCreator(), parent, child, "mut")
-        else:
-            assert_offspring_integrity(child, parent)
+        assert_offspring_integrity(child, parent)
 
 
 def _pt4_parent(seed: int) -> Atoms:
@@ -1364,3 +1354,57 @@ def test_evaluate_cut_positions_prevents_backfill_cross_index_and_h_first_duplic
     )
     assert newpos_swap is not None
     assert float(np.linalg.norm(newpos_swap[3] - newpos_swap[5])) > 2.0
+
+
+def test_groups_spatially_overlap_uses_atom_pairs_not_centroid_for_multi_atom_ligand() -> (
+    None
+):
+    """CO next to Pt with centroid distance < blmin(Pt, Pt) is accepted if all atom pairs clear blmin."""
+    blmin = {
+        (78, 78): 2.2,
+        (78, 6): 1.5,
+        (78, 8): 1.5,
+        (6, 6): 1.0,
+        (6, 8): 0.9,
+        (8, 8): 1.0,
+    }
+    # Pt at origin; CO centroid at (1.6, 0, 0) => centroid dist = 1.6 < blmin(Pt, Pt) = 2.2,
+    # while dist(Pt, C) = dist(Pt, O) = hypot(1.6, 0.6) ≈ 1.71 > blmin(Pt, C/O) = 1.5.
+    p1 = Atoms(
+        "Pt2CO",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [-3.0, 0.0, 0.0],
+            [1.6, 0.6, 0.0],
+            [1.6, -0.6, 0.0],
+        ],
+        cell=[14.0, 14.0, 14.0],
+        pbc=False,
+    )
+    p1.set_tags([0, 0, 1, 1])
+    p2 = p1.copy()
+    p2.positions[2:4, 0] = 1.2  # hypot(1.2, 0.6) ≈ 1.34 < blmin(Pt, C) = 1.5
+
+    op = CutAndSplicePairing(
+        Atoms(cell=p1.cell, pbc=False),
+        n_top=len(p1),
+        blmin=blmin,
+        use_tags=True,
+        split_core_tag=True,
+        system_type="gas_cluster_adsorbate",
+        rng=np.random.default_rng(0),
+    )
+    prep = op._build_cut_parent_cache(p1, p2)
+    assert prep is not None
+    g_pt = next(
+        i for i, (_k, idxs, _t) in enumerate(prep.target_groups) if list(idxs) == [0]
+    )
+    g_co = next(
+        i for i, (_k, idxs, _t) in enumerate(prep.target_groups) if list(idxs) == [2, 3]
+    )
+    assert (
+        float(np.linalg.norm(prep.centers1[g_pt] - prep.centers1[g_co]))
+        < blmin[(78, 78)]
+    )
+    assert op._groups_spatially_overlap(prep, 0, g_pt, 0, g_co) is False
+    assert op._groups_spatially_overlap(prep, 0, g_pt, 1, g_co) is True

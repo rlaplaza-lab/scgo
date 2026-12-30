@@ -55,7 +55,7 @@ class PermutationMutation(MutationOperator):
         prepared = _prepare_swap_groups(self, atoms, unwrap_pbc=False)
         if prepared is None:
             return None
-        slab, mobile_work, orig_tags, group_tags, unique_tags, group_indices, sym = (
+        slab, mobile_work, orig_tags, _group_tags, unique_tags, group_indices, sym = (
             prepared
         )
 
@@ -84,9 +84,8 @@ class PermutationMutation(MutationOperator):
             self.last_attempt_count += 1
             i, j = valid_pairs[int(pi_idx)]
             pos_before = pos.copy()
-            ind1, ind2, shift1, _shift2 = swap_tag_group_centroids(
-                pos, group_tags, unique_tags, i, j
-            )
+            ind1, ind2 = group_indices[i], group_indices[j]
+            shift1, _shift2 = swap_tag_group_centroids(pos, ind1, ind2)
             if float(np.linalg.norm(shift1)) <= IDENTITY_ATOL:
                 pos = pos_before
                 continue

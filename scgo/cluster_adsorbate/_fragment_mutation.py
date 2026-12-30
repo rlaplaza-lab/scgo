@@ -26,15 +26,14 @@ from scgo.cluster_adsorbate.helpers import (
     resolve_fragment_anchor_and_bond_axis,
     resolve_fragment_local_anchor_and_bond_axis,
 )
-from scgo.initialization.steric_scoring import blmin_matrix
+from scgo.initialization.atomic_radii import blmin_matrix
 from scgo.surface.validation import (
-    effective_deposit_validation_policy,
     resolve_slab_stacking_cutoff,
     validate_supported_cluster_deposit,
 )
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
@@ -85,7 +84,7 @@ class _FragmentMutation(MutationOperator):
         n_top: int,
         system_type: SystemType,
         adsorbate_definition: AdsorbateDefinition,
-        fragment_templates: AdsorbateFragmentInput | None = None,
+        fragment_templates: AdsorbatesInput | None = None,
         cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
         *,
         rng: Generator | None = None,
@@ -326,11 +325,6 @@ class _FragmentMutation(MutationOperator):
             ),
             enforce_adsorbate_subgraph_integrity=self.enforce_adsorbate_subgraph_integrity,
         )
-        eff_policy = effective_deposit_validation_policy(
-            base_policy,
-            n_core_mobile=n_core_mobile,
-            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-        )
         min_dist_factor = resolve_cluster_adsorbate_config(
             self.cluster_adsorbate_config
         ).effective_min_distance_factor
@@ -343,7 +337,7 @@ class _FragmentMutation(MutationOperator):
             connectivity_factor=connectivity_factor,
             n_core_mobile=n_core_mobile,
             adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-            validation=eff_policy,
+            validation=base_policy,
             slab_stacking_cutoff_a=slab_stacking_cutoff_a,
             layer_cluster_threshold_ang=self.layer_cluster_threshold_ang,
         )

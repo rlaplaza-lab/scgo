@@ -7,11 +7,9 @@ growth strategies based on available candidates.
 
 from __future__ import annotations
 
-import contextvars
 import itertools
 import math
-import threading
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -37,11 +35,10 @@ from scgo.utils.helpers import (
     get_cluster_formula,
     get_composition_counts,
 )
-from scgo.utils.logging import TRACE, get_logger, log_info_v
+from scgo.utils.logging import TRACE, get_logger
 from scgo.utils.phase_logging import (
     _ACTIVE_INIT_DIAGNOSTICS,
     InitDiagnosticsCollector,
-    format_count_summary,
 )
 from scgo.utils.validation import validate_composition
 
@@ -60,34 +57,40 @@ from .geometry_helpers import (
     _clean_seed_atoms,
     _get_positions_hash,
     _set_cubic_cell_and_center,
-    _validate_cluster_defaults,
     is_validation_complete_for,
     mark_validation_complete,
     reorder_cluster_to_composition,
     rotate_atoms_randomly,
+    should_check_connectivity,
     validate_cluster,
+    validate_cluster_structure,
 )
 from .initialization_config import (
     _MAX_VALID_SEED_COMBINATIONS,
     BLMIN_RATIO_DEFAULT,
     BOLTZMANN_TEMPERATURE_MAX,
     BOLTZMANN_TEMPERATURE_MIN,
+    BOND_LENGTH_SCALE,
     CONNECTIVITY_FACTOR,
     ENERGY_SPREAD_DIVISOR,
     ENERGY_SPREAD_TOLERANCE,
     MAX_REASONABLE_CELL_SIDE,
-    MULTI_ELEMENT_TEMPLATE_PENALTY,
     PACKING_EFFICIENCY_FCC_HCP,
-    PLACEMENT_RADIUS_SCALING_DEFAULT,
     SEED_COMBINATION_STRATEGY_COUNT,
     SYMMETRY_TEMPLATE_BASE_WEIGHT,
     TEMPLATE_BASE_WEIGHTS,
-    TEMPLATE_DIVERSITY_BOOST_FACTOR,
     VACUUM_DEFAULT,
 )
 from .random_spherical import random_spherical
 from .seed_combiners import combine_and_grow
-from .strategy_allocation import _allocate_initialization_strategies
+from .strategy_allocation import (
+    _allocate_initialization_strategies,
+    _get_template_type,
+    _template_selection_probabilities,
+)
+from .strategy_allocation import (
+    _calculate_template_weight as _calculate_template_weight,
+)
 from .templates import generate_template_matches
 
 logger = get_logger(__name__)
@@ -107,80 +110,7 @@ _VALID_MODES: frozenset[str] = frozenset(
 _VALID_STRATEGIES: frozenset[str] = frozenset(
     {"template", "seed+growth", "exact", "random_spherical"}
 )
-
-
-class _SeedSamplingLogCollector:
-    """Thread-safe accumulator for seed-sampling failures, scoped per batch."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._records: list[tuple[str, str]] = []
-
-    def clear_instance(self) -> None:
-        with self._lock:
-            self._records.clear()
-
-    def record_instance(self, formula: str, reason: str) -> None:
-        with self._lock:
-            self._records.append((formula, reason))
-
-    def emit_instance(self, *, verbosity: int = 1) -> None:
-        with self._lock:
-            if not self._records:
-                return
-            records = list(self._records)
-            self._records.clear()
-
-        formula_reasons: dict[str, Counter[str]] = defaultdict(Counter)
-        for formula, reason in records:
-            formula_reasons[formula][reason] += 1
-
-        parts: list[str] = []
-        for formula in sorted(
-            formula_reasons,
-            key=lambda f: (-sum(formula_reasons[f].values()), f),
-        ):
-            counter = formula_reasons[formula]
-            total = sum(counter.values())
-            if len(counter) == 1:
-                (reason,) = counter
-                parts.append(f"{formula}: {total} ({reason})")
-            else:
-                parts.append(f"{formula}: {total} ({format_count_summary(counter)})")
-
-        log_info_v(
-            logger,
-            "Seed+growth: no suitable seed (%d failures): %s",
-            len(records),
-            ", ".join(parts),
-            verbosity=verbosity,
-        )
-
-    @classmethod
-    def _current(cls) -> _SeedSamplingLogCollector:
-        active = _ACTIVE_SEED_COLLECTOR.get()
-        return active if active is not None else _DEFAULT_SEED_COLLECTOR
-
-    @classmethod
-    def reset(cls) -> None:
-        cls._current().clear_instance()
-
-    @classmethod
-    def record(cls, formula: str, reason: str) -> None:
-        cls._current().record_instance(formula, reason)
-
-    @classmethod
-    def emit_summary_if_any(cls, *, verbosity: int = 1) -> None:
-        cls._current().emit_instance(verbosity=verbosity)
-
-
-_DEFAULT_SEED_COLLECTOR = _SeedSamplingLogCollector()
-_ACTIVE_SEED_COLLECTOR: contextvars.ContextVar[_SeedSamplingLogCollector | None] = (
-    contextvars.ContextVar("_active_seed_collector", default=None)
-)
-_BATCH_DIAGNOSTICS_OPEN: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "_batch_diagnostics_open", default=False
-)
+_MAX_EXACT_REUSE_PROBES = 8
 
 
 def compute_cell_side(composition: list[str], vacuum: float = VACUUM_DEFAULT) -> float:
@@ -288,63 +218,6 @@ def _boltzmann_sample_index(
     probabilities = weights / weight_sum
     selected_pos = int(rng.choice(len(finite_indices), p=probabilities))
     return finite_indices[selected_pos]
-
-
-def _calculate_template_weight(
-    template_type: str,
-    n_unique_elements: int,
-    template_type_counts: dict[str, int],
-    total_candidates: int,
-) -> float:
-    """Calculate weight for a template type based on quality and diversity.
-
-    Weights favor:
-    - High-quality template types (from TEMPLATE_BASE_WEIGHTS)
-    - Less common template types (diversity boost)
-    - Templates suitable for the composition (multiplicative penalty for multi-element)
-
-    Args:
-        template_type: Type of template (e.g., "icosahedron")
-        n_unique_elements: Number of unique elements in composition
-        template_type_counts: Dictionary counting occurrences of each template type
-        total_candidates: Total number of template candidates
-
-    Returns:
-        Weight for this template type; always non-negative so the weights can be
-        normalized into a probability vector for ``rng.choice``.
-    """
-    if template_type.startswith("symmetry:"):
-        base_weight = SYMMETRY_TEMPLATE_BASE_WEIGHT
-    else:
-        base_weight = TEMPLATE_BASE_WEIGHTS.get(template_type, 1.0)
-
-    # Boost less common template types for diversity
-    type_count = template_type_counts.get(template_type, 0)
-    diversity_boost = (
-        TEMPLATE_DIVERSITY_BOOST_FACTOR * (1.0 - type_count / total_candidates)
-        if total_candidates > 0
-        else 0.0
-    )
-
-    weight = base_weight + diversity_boost
-    if n_unique_elements > 1:
-        # Multiplicative penalty keeps low-base templates (cube/tetrahedron/symmetry:*)
-        # strictly positive while discounting high-symmetry motifs for alloys.
-        weight *= MULTI_ELEMENT_TEMPLATE_PENALTY
-
-    return max(0.0, weight)
-
-
-def _get_template_type(atoms: Atoms) -> str:
-    """Extract template type from atoms info, defaulting to "unknown" if not present.
-
-    Args:
-        atoms: The Atoms object to extract template type from
-
-    Returns:
-        Template type string, or "unknown" if not available
-    """
-    return atoms.info.get("template_type", "unknown")
 
 
 def _template_type_priority(template_type: str) -> tuple[int, float, str]:
@@ -487,8 +360,11 @@ def _apply_template_rotation_and_validate(
     _set_cubic_cell_and_center(selected, cell_side)
 
     if not already_validated:
-        is_valid, error_message = _validate_cluster_defaults(
-            selected, steric_floor, connectivity_factor
+        is_valid, error_message = validate_cluster_structure(
+            selected,
+            steric_floor,
+            connectivity_factor,
+            check_connectivity=should_check_connectivity(selected),
         )
         if not is_valid:
             logger.warning(
@@ -611,43 +487,30 @@ def _try_template_generation(
     # Enhanced diversity: create weighted pool of ALL candidates across all types
     n_unique_elements = len(set(composition))
     template_types = [_get_template_type(c) for c in template_candidates]
-    template_type_counts = Counter(template_types)
-    template_type_weights = {
-        t: _calculate_template_weight(
-            t, n_unique_elements, template_type_counts, len(template_candidates)
-        )
-        for t in template_type_counts
-    }
-    weighted_candidates = [
-        (template_type_weights[t], c, t)
-        for c, t in zip(template_candidates, template_types, strict=True)
-    ]
+    probs = _template_selection_probabilities(
+        template_candidates, n_unique_elements=n_unique_elements
+    )
 
     # Select from weighted pool
     if template_index is not None:
         # Use specific template index if provided
-        if template_index < 0 or template_index >= len(weighted_candidates):
+        if template_index < 0 or template_index >= len(template_candidates):
             logger.warning(
                 "Invalid template_index %d, must be in range [0, %d); using random selection",
                 template_index,
-                len(weighted_candidates),
+                len(template_candidates),
             )
-            selected_idx = int(rng.integers(0, len(weighted_candidates)))
+            selected_idx = int(rng.integers(0, len(template_candidates)))
         else:
             selected_idx = template_index
+    elif probs is not None:
+        selected_idx = int(rng.choice(len(template_candidates), p=probs))
     else:
-        # Use weighted random selection
-        weights = [w for w, _, _ in weighted_candidates]
-        total_weight = sum(weights)
-        if total_weight > 0:
-            probabilities = [w / total_weight for w in weights]
-            selected_idx = int(rng.choice(len(weighted_candidates), p=probabilities))
-        else:
-            selected_idx = int(rng.integers(0, len(weighted_candidates)))
+        selected_idx = int(rng.integers(0, len(template_candidates)))
 
-    selected = weighted_candidates[selected_idx][1]
-    selected_type = weighted_candidates[selected_idx][2]
-    n_unique_template_types = len({t for _, _, t in weighted_candidates})
+    selected = template_candidates[selected_idx]
+    selected_type = template_types[selected_idx]
+    n_unique_template_types = len(set(template_types))
 
     result = _apply_template_rotation_and_validate(
         selected,
@@ -954,7 +817,7 @@ def _try_seed_growth(
 
             if seed is None:
                 reason = failure_reason or "unknown"
-                _SeedSamplingLogCollector.record(formula, reason)
+                InitDiagnosticsCollector.record_seed_failure(formula, reason)
                 logger.log(
                     TRACE,
                     "Seed+growth: no suitable seed for %s (%s)",
@@ -1263,7 +1126,7 @@ def _try_strategies_in_order(
 def create_initial_cluster(
     composition: list[str],
     rng: np.random.Generator,
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
+    placement_radius_scaling: float = BOND_LENGTH_SCALE,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     vacuum: float = VACUUM_DEFAULT,
     previous_search_glob: str = DEFAULT_DB_GLOB,
@@ -1387,10 +1250,13 @@ def _try_exact_match(
     pg = resolve_active_point_group(target_point_group)
     restrict_pg = pg is not None
 
-    # Diverse selection across calls: try up to 8 permuted candidates so a single
-    # invalid or incompatible entry does not immediately fall back to random.
+    # Diverse selection across calls: try up to _MAX_EXACT_REUSE_PROBES permuted
+    # candidates so a single invalid or incompatible entry does not immediately
+    # fall back to random.
     order = (
-        rng.permutation(len(candidates))[:8] if len(candidates) > 1 else np.array([0])
+        rng.permutation(len(candidates))[:_MAX_EXACT_REUSE_PROBES]
+        if len(candidates) > 1
+        else np.array([0])
     )
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     for idx in order:
@@ -1464,7 +1330,7 @@ def _generate_single_structure_internal(
     strategy: str,
     structure_rng: np.random.Generator,
     vacuum: float = VACUUM_DEFAULT,
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
+    placement_radius_scaling: float = BOND_LENGTH_SCALE,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
@@ -1621,7 +1487,8 @@ def emit_init_diagnostics(
 ) -> None:
     """Emit and clear the aggregated initialization summaries for the active context."""
     try:
-        _SeedSamplingLogCollector.emit_summary_if_any(verbosity=verbosity)
+        if verbosity >= 1:
+            InitDiagnosticsCollector.emit_seed_failures(logger)
         InitDiagnosticsCollector.emit_summary(
             logger,
             verbosity=verbosity,
@@ -1629,12 +1496,9 @@ def emit_init_diagnostics(
             extra=extra,
         )
     finally:
-        # Clear any remaining state in the active collectors without clobbering
-        # ContextVars to None (which would break enclosing batch_init_diagnostics_scope
-        # tokens and route subsequent logs to module-level singletons).
-        active_seed = _ACTIVE_SEED_COLLECTOR.get()
-        if active_seed is not None:
-            active_seed.clear_instance()
+        # Clear any remaining state in the active collector without clobbering
+        # ContextVar to None (which would break enclosing batch_init_diagnostics_scope
+        # tokens and route subsequent logs to the module-level singleton).
         active_diag = _ACTIVE_INIT_DIAGNOSTICS.get()
         if active_diag is not None:
             active_diag.clear_instance()
@@ -1665,16 +1529,12 @@ def _validate_blmin_ratio(
 
 @contextmanager
 def batch_init_diagnostics_scope() -> Iterator[None]:
-    """Bind fresh per-batch init diagnostic collectors and always restore ContextVars on exit."""
-    open_tok = _BATCH_DIAGNOSTICS_OPEN.set(True)
-    seed_tok = _ACTIVE_SEED_COLLECTOR.set(_SeedSamplingLogCollector())
+    """Bind a fresh per-batch init diagnostic collector and always restore ContextVar on exit."""
     diag_tok = _ACTIVE_INIT_DIAGNOSTICS.set(InitDiagnosticsCollector())
     try:
         yield
     finally:
         _ACTIVE_INIT_DIAGNOSTICS.reset(diag_tok)
-        _ACTIVE_SEED_COLLECTOR.reset(seed_tok)
-        _BATCH_DIAGNOSTICS_OPEN.reset(open_tok)
 
 
 @dataclass
@@ -1723,7 +1583,7 @@ def plan_batch_initialization(
     vacuum: float = VACUUM_DEFAULT,
     previous_search_glob: str = DEFAULT_DB_GLOB,
     mode: str = "smart",
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
+    placement_radius_scaling: float = BOND_LENGTH_SCALE,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
@@ -1858,6 +1718,7 @@ def plan_batch_initialization(
             n_atoms=n_atoms,
             n_exact=n_exact,
             verbosity=verbosity,
+            n_unique_elements=len(set(composition)),
         )
         discovery_templates = discovery["templates"]
     elif mode == "template":
@@ -1893,7 +1754,7 @@ def create_initial_cluster_batch(
     composition: list[str],
     n_structures: int,
     rng: np.random.Generator,
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
+    placement_radius_scaling: float = BOND_LENGTH_SCALE,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     vacuum: float = VACUUM_DEFAULT,
     previous_search_glob: str = DEFAULT_DB_GLOB,
@@ -2047,22 +1908,13 @@ def create_initial_cluster_batch(
         )
     ]
 
-    # Isolate per-batch collectors in ContextVars via batch_init_diagnostics_scope
+    # Isolate per-batch collector in ContextVar via batch_init_diagnostics_scope
     # so concurrent/standalone runs never cross-contaminate global state;
     # run_indexed_tasks copies the active context into every worker thread.
     with ExitStack() as stack:
         if emit_diagnostics:
             stack.enter_context(batch_init_diagnostics_scope())
-            seed_collector = _SeedSamplingLogCollector._current()
-            diag_collector = InitDiagnosticsCollector._current()
-        else:
-            diag_collector = InitDiagnosticsCollector._current()
-            if _BATCH_DIAGNOSTICS_OPEN.get():
-                seed_collector = _SeedSamplingLogCollector._current()
-            else:
-                seed_collector = _SeedSamplingLogCollector()
-                seed_tok = _ACTIVE_SEED_COLLECTOR.set(seed_collector)
-                stack.callback(_ACTIVE_SEED_COLLECTOR.reset, seed_tok)
+        diag_collector = InitDiagnosticsCollector._current()
 
         def _worker_wrapper(
             _slot: int, assignment: tuple[int, str, int | None, np.random.Generator]
@@ -2100,7 +1952,8 @@ def create_initial_cluster_batch(
                 diag_collector.record_fallback_instance(used_strat, fallback)
 
         if emit_diagnostics:
-            seed_collector.emit_instance(verbosity=verbosity)
+            if verbosity >= 1:
+                diag_collector.emit_seed_failures_instance(logger)
 
             if n_structures > 1:
                 diag_collector.emit_instance(

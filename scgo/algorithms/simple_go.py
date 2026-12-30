@@ -25,7 +25,6 @@ from scgo.algorithms.search_context import (
     open_search_db,
     resolve_auto_relax_budget,
     resolve_exact_point_group,
-    resolve_validation_n_slab_deposit,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
@@ -39,7 +38,6 @@ from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.metadata.atoms import set_tags
-from scgo.surface.config import SurfaceSystemConfig
 from scgo.symmetry.constraints import (
     attach_point_group_constraint,
     strip_point_group_constraints,
@@ -50,7 +48,6 @@ from scgo.system_types import (
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
     SystemType,
-    uses_surface,
     validate_minimum_structure,
 )
 from scgo.utils.geometry_math import random_unit_vector
@@ -104,15 +101,12 @@ def simple_go(
     run_id: str | None = None,
     clean: bool = False,
     system_type: SystemType = "gas_cluster",
-    surface_config: SurfaceSystemConfig | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    n_slab: int | None = None,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
     | None = None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
     allow_cluster_fragmentation: bool = False,
-    allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
@@ -129,7 +123,6 @@ def simple_go(
         composition=atoms.get_chemical_symbols(),
         system_type=system_type,
         fmax=float(fmax),
-        surface_config=surface_config,
         adsorbate_definition=adsorbate_definition,
     )
     rng = ensure_rng_or_create(rng)
@@ -184,7 +177,7 @@ def simple_go(
                     a_optimized,
                     point_group=exact_pg,
                     tol=symmetry_tol,
-                    n_slab=n_slab if n_slab is not None else 0,
+                    n_slab=0,
                     adsorbate_definition=adsorbate_definition,
                 )
             except SCGOValidationError as exc:
@@ -194,12 +187,7 @@ def simple_go(
                     "projection (%s)",
                     exc,
                 )
-                return collect_run_minima(
-                    da,
-                    run_id=run_id,
-                    ga_eligible_default=True,
-                )
-        surface_mode = uses_surface(system_type)
+                return collect_run_minima(da, run_id=run_id)
         try:
             energy = perform_local_relaxation(
                 a_optimized,
@@ -207,9 +195,9 @@ def simple_go(
                 optimizer,
                 fmax,
                 niter_local_relaxation,
-                center_after_relax=not surface_mode,
-                surface_mode=surface_mode,
-                n_slab=n_slab or 0,
+                center_after_relax=True,
+                surface_mode=False,
+                n_slab=0,
                 assign_penalty_on_non_finite=False,
                 **relaxation_kwargs,
             )
@@ -232,23 +220,16 @@ def simple_go(
             )
         else:
             try:
-                n_slab_deposit = resolve_validation_n_slab_deposit(
-                    system_type, surface_config=surface_config
-                )
                 validate_minimum_structure(
                     a_optimized,
                     system_type=system_type,
-                    surface_config=surface_config,
-                    n_slab=n_slab,
                     adsorbate_definition=adsorbate_definition,
                     rewrite_point_group=False,
                     validation=StructureValidationPolicy(
                         connectivity_factor=connectivity_factor,
                         cluster_adsorbate_config=cluster_adsorbate_config,
                         allow_cluster_fragmentation=allow_cluster_fragmentation,
-                        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
                         enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-                        n_slab_deposit=n_slab_deposit,
                         target_point_group=target_point_group,
                         symmetry_tol=symmetry_tol,
                         symmetry_rmsd_max=symmetry_rmsd_max,
@@ -269,8 +250,4 @@ def simple_go(
         else:
             kill_candidate_if_present(da, a_optimized)
 
-        return collect_run_minima(
-            da,
-            run_id=run_id,
-            ga_eligible_default=True,
-        )
+        return collect_run_minima(da, run_id=run_id)

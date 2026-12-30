@@ -22,9 +22,6 @@ CONNECTIVITY_FACTOR = 1.2
 BOND_LENGTH_SCALE = 1.0  # placement and template nearest-neighbor length
 BLMIN_RATIO_DEFAULT = 0.7  # steric floor for growth, GA, deposition, stored minima
 CLASH_HARD_CAP_FACTOR = 0.4  # prefilter and NEB prescreen; never go below
-MIN_DISTANCE_FACTOR_DEFAULT = CLASH_HARD_CAP_FACTOR
-PLACEMENT_RADIUS_SCALING_DEFAULT = BOND_LENGTH_SCALE
-SEED_CLASH_FACTOR = BLMIN_RATIO_DEFAULT
 SURFACE_LAYER_THICKNESS_SCALE = 2.0  # top layer, in radii of the largest slab species
 BOND_REPAIR_INSET = 0.95  # pull a repaired contact inside the bond cutoff
 # Fraction of placements that use mass-biased ordering; remainder uses exploratory strategies.

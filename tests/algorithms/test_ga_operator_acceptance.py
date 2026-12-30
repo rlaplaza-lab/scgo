@@ -298,7 +298,9 @@ def _run_mutation_acceptance(
         )
         assert nm == ref_nm
         op = ops[nm[op_name]]
-        cand, _desc = op.get_new_individual([parent])
+        from scgo.algorithms.ga_operators import _post_process_ga_mutant
+
+        cand = _post_process_ga_mutant(op, parent, op.mutate(parent))
         attempt_counts.append(int(getattr(op, "last_attempt_count", 0)))
         if cand is None:
             failures.append(f"run {run}: operator returned None")
@@ -804,7 +806,7 @@ def test_multimetallic_alloy_adsorbate_and_ternary_mutation_acceptance() -> None
             n_runs=5,
             require_all=True,
         )
-        mut, _ = ops_ads[nm_ads[op_name]].get_new_individual([parent_ads])
+        mut = ops_ads[nm_ads[op_name]].mutate(parent_ads)
         assert mut is not None
         assert mut.get_chemical_symbols()[6:] == ["O", "H"]
         assert mut.get_distance(6, 7) == pytest.approx(0.96, abs=1e-4)

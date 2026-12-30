@@ -7,6 +7,8 @@ different initialization strategies (templates, seeds, random placement).
 from __future__ import annotations
 
 import math
+from collections import Counter
+from collections.abc import Sequence
 
 import numpy as np
 from ase import Atoms
@@ -17,14 +19,96 @@ from ._batch_runner import apportion_largest_remainder
 from .initialization_config import (
     EXACT_BASE_PCT,
     EXACT_PREFACTOR,
+    MULTI_ELEMENT_TEMPLATE_PENALTY,
     NON_TEMPLATE_MIN_FRACTION,
     SEED_BASE_PCT,
     SEED_PREFACTOR,
+    SYMMETRY_TEMPLATE_BASE_WEIGHT,
     TEMPLATE_BASE_PCT,
+    TEMPLATE_BASE_WEIGHTS,
+    TEMPLATE_DIVERSITY_BOOST_FACTOR,
     TEMPLATE_PREFACTOR,
 )
 
 logger = get_logger(__name__)
+
+
+def _get_template_type(atoms: Atoms) -> str:
+    """Extract template type from atoms info, defaulting to ``"unknown"``."""
+    return atoms.info.get("template_type", "unknown")
+
+
+def _calculate_template_weight(
+    template_type: str,
+    n_unique_elements: int,
+    template_type_counts: dict[str, int],
+    total_candidates: int,
+) -> float:
+    """Calculate weight for a template type based on quality and diversity.
+
+    Weights favor:
+    - High-quality template types (from TEMPLATE_BASE_WEIGHTS)
+    - Less common template types (diversity boost)
+    - Templates suitable for the composition (multiplicative penalty for multi-element)
+
+    Args:
+        template_type: Type of template (e.g., "icosahedron")
+        n_unique_elements: Number of unique elements in composition
+        template_type_counts: Dictionary counting occurrences of each template type
+        total_candidates: Total number of template candidates
+
+    Returns:
+        Weight for this template type; always non-negative so the weights can be
+        normalized into a probability vector for ``rng.choice``.
+    """
+    if template_type.startswith("symmetry:"):
+        base_weight = SYMMETRY_TEMPLATE_BASE_WEIGHT
+    else:
+        base_weight = TEMPLATE_BASE_WEIGHTS.get(template_type, 1.0)
+
+    # Boost less common template types for diversity
+    type_count = template_type_counts.get(template_type, 0)
+    diversity_boost = (
+        TEMPLATE_DIVERSITY_BOOST_FACTOR * (1.0 - type_count / total_candidates)
+        if total_candidates > 0
+        else 0.0
+    )
+
+    weight = base_weight + diversity_boost
+    if n_unique_elements > 1:
+        # Multiplicative penalty keeps low-base templates (cube/tetrahedron/symmetry:*)
+        # strictly positive while discounting high-symmetry motifs for alloys.
+        weight *= MULTI_ELEMENT_TEMPLATE_PENALTY
+
+    return max(0.0, weight)
+
+
+def _template_selection_probabilities(
+    templates: Sequence[Atoms],
+    *,
+    n_unique_elements: int | None = None,
+) -> np.ndarray | None:
+    """Return normalized quality/diversity probabilities for ``templates``, or ``None``."""
+    total = len(templates)
+    if total == 0:
+        return None
+    if n_unique_elements is None:
+        first = templates[0]
+        n_unique = len(set(first.get_chemical_symbols())) if len(first) > 0 else 1
+    else:
+        n_unique = int(n_unique_elements)
+
+    template_types = [_get_template_type(c) for c in templates]
+    type_counts = Counter(template_types)
+    type_weights = {
+        t: _calculate_template_weight(t, n_unique, type_counts, total)
+        for t in type_counts
+    }
+    weights = np.array([type_weights[t] for t in template_types], dtype=float)
+    weight_sum = float(np.sum(weights))
+    if not np.isfinite(weight_sum) or weight_sum <= 0.0:
+        return None
+    return weights / weight_sum
 
 
 def _non_template_reserve(n_structures: int) -> int:
@@ -163,6 +247,8 @@ def _allocate_single_structure(
     n_seed_combinations: int,
     n_exact: int,
     rng: np.random.Generator,
+    *,
+    n_unique_elements: int | None = None,
 ) -> list[tuple[str, int | None]]:
     """Probabilistically select one strategy for a single-structure smart call.
 
@@ -199,7 +285,15 @@ def _allocate_single_structure(
     probs = [w / total_weight for _, w in weighted]
     chosen_strategy = weighted[int(rng.choice(len(weighted), p=probs))][0]
     if chosen_strategy == "template":
-        return [("template", int(rng.integers(0, n_templates)))]
+        tmpl_probs = _template_selection_probabilities(
+            templates, n_unique_elements=n_unique_elements
+        )
+        chosen_idx = (
+            int(rng.choice(n_templates, p=tmpl_probs))
+            if tmpl_probs is not None
+            else int(rng.integers(0, n_templates))
+        )
+        return [("template", chosen_idx)]
     return [(chosen_strategy, None)]
 
 
@@ -208,6 +302,8 @@ def _generate_allocations_list(
     n_structures: int,
     templates: list[Atoms],
     rng: np.random.Generator,
+    *,
+    n_unique_elements: int | None = None,
 ) -> list[tuple[str, int | None]]:
     """Generate the list of allocation tuples from target counts."""
     allocations: list[tuple[str, int | None]] = []
@@ -215,7 +311,20 @@ def _generate_allocations_list(
 
     n_template_slots = min(targets["template"], n_templates, n_structures)
     if n_template_slots > 0:
-        chosen = rng.choice(n_templates, size=n_template_slots, replace=False)
+        tmpl_probs = _template_selection_probabilities(
+            templates, n_unique_elements=n_unique_elements
+        )
+        use_probs = (
+            tmpl_probs
+            if (
+                tmpl_probs is not None
+                and int(np.count_nonzero(tmpl_probs > 0.0)) >= n_template_slots
+            )
+            else None
+        )
+        chosen = rng.choice(
+            n_templates, size=n_template_slots, replace=False, p=use_probs
+        )
         for idx in np.atleast_1d(chosen):
             allocations.append(("template", int(idx)))
 
@@ -242,6 +351,8 @@ def _allocate_initialization_strategies(
     n_atoms: int = 0,
     n_exact: int = 0,
     verbosity: int = 1,
+    *,
+    n_unique_elements: int | None = None,
 ) -> list[tuple[str, int | None]]:
     """Allocate structures across strategies using logarithmic scaling with caps."""
     n_templates = len(templates)
@@ -250,7 +361,11 @@ def _allocate_initialization_strategies(
         allocations: list[tuple[str, int | None]] = []
     elif n_structures == 1:
         allocations = _allocate_single_structure(
-            templates, n_seed_combinations, n_exact, rng
+            templates,
+            n_seed_combinations,
+            n_exact,
+            rng,
+            n_unique_elements=n_unique_elements,
         )
     else:
         targets = _calculate_target_allocations(
@@ -259,7 +374,13 @@ def _allocate_initialization_strategies(
         targets = _apply_guarantees(
             targets, n_templates, n_seed_combinations, n_structures, n_exact
         )
-        allocations = _generate_allocations_list(targets, n_structures, templates, rng)
+        allocations = _generate_allocations_list(
+            targets,
+            n_structures,
+            templates,
+            rng,
+            n_unique_elements=n_unique_elements,
+        )
 
     template_count = sum(1 for s, _ in allocations if s == "template")
     seed_count = sum(1 for s, _ in allocations if s == "seed+growth")

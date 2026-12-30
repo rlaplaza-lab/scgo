@@ -25,11 +25,9 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.utils.logging import get_logger
-from scgo.utils.mlip_extras import is_module_available, package_version_at_least
+from scgo.utils.mlip_extras import is_module_available
 
 logger = get_logger(__name__)
-
-MIN_TORCHSIM_NEB_VERSION: str = "0.7.0"
 
 _TORCH_OR_MLIP_MODULE_PREFIXES: tuple[str, ...] = (
     "torch",
@@ -136,71 +134,6 @@ def require_torchsim() -> None:
             "'scgo[mace]', or 'scgo[upet]')."
         ),
     )
-
-
-def _require_torchsim_min_version(feature: str, detail: str) -> None:
-    require_torchsim()
-    version_ok = package_version_at_least(
-        "torch-sim-atomistic", MIN_TORCHSIM_NEB_VERSION
-    )
-    if version_ok is False:
-        raise SCGOConfigurationError(
-            f"{feature} requires torch-sim-atomistic>={MIN_TORCHSIM_NEB_VERSION} "
-            f"({detail}). Upgrade with: "
-            f"pip install 'torch-sim-atomistic>={MIN_TORCHSIM_NEB_VERSION}'."
-        )
-    if version_ok is None:
-        logger.warning(
-            "Could not verify torch-sim-atomistic version metadata for %s; "
-            "falling through to module availability checks.",
-            feature,
-        )
-
-
-def require_torchsim_neb() -> None:
-    """Fail fast when TorchSim NEB is requested on ``torch-sim-atomistic < 0.7.0``."""
-    _require_torchsim_min_version("TorchSim NEB", "for torch_sim.workflows.neb")
-    _require_module(
-        "torch_sim.workflows.neb",
-        feature="TorchSim NEB",
-        package=f"torch-sim-atomistic>={MIN_TORCHSIM_NEB_VERSION}",
-        install_hint=(
-            f"Upgrade with: pip install 'torch-sim-atomistic>={MIN_TORCHSIM_NEB_VERSION}'."
-        ),
-    )
-
-
-def require_torchsim_autobatch() -> Any:
-    """Fail fast when TorchSim autobatching helpers require ``torch-sim-atomistic >= 0.7.0``."""
-    _require_torchsim_min_version(
-        "TorchSim VRAM autobatching", "for torch_sim.autobatching group helpers"
-    )
-    import importlib
-
-    try:
-        mod = importlib.import_module("torch_sim.autobatching")
-    except ImportError as exc:
-        raise SCGOConfigurationError(
-            "TorchSim VRAM autobatching requires torch_sim.autobatching "
-            f"(torch-sim-atomistic>={MIN_TORCHSIM_NEB_VERSION})."
-        ) from exc
-    missing = [
-        name
-        for name in (
-            "_group_memory_scalers",
-            "_group_system_offsets",
-            "_systems_of_groups",
-        )
-        if not hasattr(mod, name)
-    ]
-    if missing:
-        raise SCGOConfigurationError(
-            "TorchSim VRAM autobatching requires "
-            f"torch-sim-atomistic>={MIN_TORCHSIM_NEB_VERSION} "
-            f"(missing {', '.join(missing)} in torch_sim.autobatching). "
-            f"Upgrade with: pip install 'torch-sim-atomistic>={MIN_TORCHSIM_NEB_VERSION}'."
-        )
-    return mod
 
 
 def _require_torchsim_mace() -> None:

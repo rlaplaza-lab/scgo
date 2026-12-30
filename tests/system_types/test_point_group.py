@@ -27,7 +27,7 @@ from scgo.symmetry.policy import (
     normalize_point_group,
 )
 from scgo.symmetry.representatives import (
-    mutate_core_representatives,
+    displace_core_representatives_along_free_axes,
     symmetrize_cluster_core,
 )
 from scgo.symmetry.validate import apply_point_group_validation
@@ -94,20 +94,20 @@ def test_enforce_exact_only_for_gas_cluster() -> None:
 
 def test_reconstruct_round_trip() -> None:
     atoms = water_c2v_atoms()
-
-    def _jitter(reps: Atoms) -> Atoms:
-        out = reps.copy()
-        pos = out.get_positions()
-        pos[0, 2] += 0.01
-        out.set_positions(pos)
-        return out
-
-    rebuilt = mutate_core_representatives(atoms, _jitter, tol=1e-2)
+    rng = np.random.default_rng(7)
+    rebuilt = displace_core_representatives_along_free_axes(
+        atoms, rng, strength=0.05, tol=1e-2
+    )
     assert rebuilt is not None
+    assert not np.allclose(rebuilt.get_positions(), atoms.get_positions())
     assert analyze_cluster_symmetry(rebuilt, tol=1e-2).point_group == "C2v"
 
-    with pytest.raises(SCGOValidationError, match="Cannot select point group"):
-        mutate_core_representatives(atoms, _jitter, tol=1e-2, point_group="Td")
+    assert (
+        displace_core_representatives_along_free_axes(
+            atoms, np.random.default_rng(7), strength=0.05, tol=1e-2, point_group="Td"
+        )
+        is None
+    )
 
 
 def test_gas_validation_keeps_valid_and_rejects_break() -> None:
@@ -215,11 +215,11 @@ def test_symmetrize_cluster_core_rms() -> None:
 
 
 def test_dinfh_contains_c2v_without_rewrite() -> None:
-    """A linear Dinfh molecule already contains C2v; validation must not move atoms."""
-    atoms = Atoms("CO2", positions=[[0, 0, 0], [0, 0, -1.16], [0, 0, 1.16]])
-    before = atoms.get_positions().copy()
-    out = apply_point_group_validation(
-        atoms,
+    """Diatomic Dinfh satisfies C2v without rewrite; 3-atom linear CO2 satisfies Cinfv but rejects bent C2v."""
+    diatomic = Atoms("Pt2", positions=[[0, 0, -1.25], [0, 0, 1.25]])
+    before_pt = diatomic.get_positions().copy()
+    out_pt = apply_point_group_validation(
+        diatomic,
         system_type="gas_cluster",
         validation=StructureValidationPolicy(
             target_point_group="C2v",
@@ -227,8 +227,33 @@ def test_dinfh_contains_c2v_without_rewrite() -> None:
             symmetry_rmsd_max=1.0,
         ),
     )
-    assert (out.get_positions() == before).all()
-    assert get_tag(out, TAG_POINT_GROUP) == "Dinfh"
+    assert (out_pt.get_positions() == before_pt).all()
+    assert get_tag(out_pt, TAG_POINT_GROUP) == "Dinfh"
+
+    co2 = Atoms("CO2", positions=[[0, 0, 0], [0, 0, -1.16], [0, 0, 1.16]])
+    before_co2 = co2.get_positions().copy()
+    out_co2 = apply_point_group_validation(
+        co2,
+        system_type="gas_cluster",
+        validation=StructureValidationPolicy(
+            target_point_group="Cinfv",
+            symmetry_tol=1e-2,
+            symmetry_rmsd_max=1.0,
+        ),
+    )
+    assert (out_co2.get_positions() == before_co2).all()
+    assert get_tag(out_co2, TAG_POINT_GROUP) == "Dinfh"
+
+    with pytest.raises(SCGOValidationError, match="does not contain required 'C2v'"):
+        apply_point_group_validation(
+            co2.copy(),
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(
+                target_point_group="C2v",
+                symmetry_tol=1e-2,
+                symmetry_rmsd_max=1.0,
+            ),
+        )
 
 
 def test_apply_symmetry_tags_clears_target() -> None:

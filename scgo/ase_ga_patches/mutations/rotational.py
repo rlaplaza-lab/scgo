@@ -19,6 +19,7 @@ from scgo.ase_ga_patches.mutations._geometry import (
     _pca_sorted_eigenvectors,
     _reanchor_positions_to_slab,
     center_positions_in_cell,
+    drag_attached_adsorbate_fragments,
     moved_past_identity,
     split_slab_and_mobile,
 )
@@ -180,6 +181,8 @@ class RotationalMutation(MutationOperator):
         cap: np.ndarray,
         pivot: np.ndarray,
         angle: float,
+        *,
+        stationary_indices: np.ndarray | None = None,
     ) -> np.ndarray:
         """Rotate the cap by ``angle`` and lift it clear of blmin along ``normal``."""
         angle = float(angle)
@@ -191,7 +194,11 @@ class RotationalMutation(MutationOperator):
         )
         newpos = positions.copy()
         newpos[cap] = rotated
-        stationary = np.setdiff1d(np.arange(len(positions)), cap, assume_unique=False)
+        stationary = (
+            np.setdiff1d(np.arange(len(positions)), cap, assume_unique=False)
+            if stationary_indices is None
+            else np.asarray(stationary_indices, dtype=int)
+        )
         if stationary.size == 0 or not self.blmin:
             return newpos
         shift = _analytical_axis_clearance_shift(
@@ -313,14 +320,20 @@ class RotationalMutation(MutationOperator):
         )
         ctx = _MutationContext.from_operator(self, slab, work)
         best_slab: tuple[float, np.ndarray] | None = None
-        all_indices = np.arange(len(positions), dtype=int)
+        drag_adsorbates = not bool(np.all(eligible_mask)) and bool(
+            np.all(orig_tags[eligible_mask] == 0)
+        )
+        use_mic_twist = bool(ctx.use_mic) and bool(np.any(work.pbc))
+        lift_mask = (
+            eligible_mask | (orig_tags > 0) if drag_adsorbates else eligible_mask
+        )
         for normal in normals:
             signed = np.dot(unit_centers - center, normal)
             if float(np.ptp(signed)) <= 1e-6:
                 continue
             order = np.argsort(signed)
             cap = np.concatenate([units[int(u)] for u in order[-n_cap_units:]])
-            core = np.setdiff1d(all_indices, cap, assume_unique=False)
+            core = np.setdiff1d(eligible_indices, cap, assume_unique=False)
             if core.size == 0 or (len(slab) == 0 and core.size <= 1):
                 continue
             core_index, _ = _closest_atom_pair(
@@ -343,7 +356,27 @@ class RotationalMutation(MutationOperator):
                 continue
             for angle in angles:
                 newpos = self._twist_cap(
-                    positions, numbers, normal, cap, pivot, angle=angle
+                    positions,
+                    numbers,
+                    normal,
+                    cap,
+                    pivot,
+                    angle=angle,
+                    stationary_indices=core if drag_adsorbates else None,
+                )
+                dragged_mask = (
+                    drag_attached_adsorbate_fragments(
+                        positions,
+                        newpos,
+                        orig_tags,
+                        eligible_mask,
+                        cell=work.cell,
+                        pbc=work.pbc,
+                        use_mic=use_mic_twist,
+                        require_all_positive=True,
+                    )
+                    if drag_adsorbates
+                    else np.zeros(len(newpos), dtype=bool)
                 )
                 self.last_attempt_count += 1
                 if not moved_past_identity(
@@ -351,7 +384,11 @@ class RotationalMutation(MutationOperator):
                 ):
                     continue
                 trial_pos = self._place_trial(
-                    positions, newpos, slab, work.cell, movable_mask=eligible_mask
+                    positions,
+                    newpos,
+                    slab,
+                    work.cell,
+                    movable_mask=eligible_mask | dragged_mask,
                 )
                 if self._policy.uses_surface and not moved_past_identity(
                     positions, trial_pos, cell=work.cell, pbc=work.pbc
@@ -361,7 +398,7 @@ class RotationalMutation(MutationOperator):
                 if offspring is not None:
                     return offspring
 
-        return self._finish_or_lift_slab(ctx, best_slab, eligible_mask)
+        return self._finish_or_lift_slab(ctx, best_slab, lift_mask)
 
     def mutate_twist(self, atoms: Atoms) -> Atoms | None:
         """Twist the mobile cluster even when multi-atom tags are present."""

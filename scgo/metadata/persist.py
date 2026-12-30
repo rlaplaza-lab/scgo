@@ -50,14 +50,23 @@ def _fetch_rows_by_final_ids(
             f"SELECT id, "
             f"json_extract({kvp}, '$.final_id'), "
             f"json_extract({kvp}, '$.run_id'), "
-            f"json_extract({kvp}, '$.relaxed') "
+            f"json_extract({kvp}, '$.relaxed'), "
+            f"json_extract({kvp}, '$.final_unique_minimum'), "
+            f"json_extract({kvp}, '$.final_rank'), "
+            f"json_extract({kvp}, '$.final_written') "
             f"FROM systems "
             f"WHERE CAST(json_extract({kvp}, '$.final_id') AS TEXT) IN ({placeholders}) "
             "ORDER BY rowid ASC"
         )
-        for row_id, raw_fid, raw_run_id, raw_relaxed in conn.execute(
-            query, chunk
-        ).fetchall():
+        for (
+            row_id,
+            raw_fid,
+            raw_run_id,
+            raw_relaxed,
+            raw_final_unique,
+            raw_final_rank,
+            raw_final_written,
+        ) in conn.execute(query, chunk).fetchall():
             fid = _decode_tag_value(raw_fid)
             if fid is not None:
                 kv_dict = {
@@ -66,36 +75,40 @@ def _fetch_rows_by_final_ids(
                     if raw_run_id is not None
                     else None,
                     "relaxed": bool(raw_relaxed),
+                    "final_unique_minimum": bool(raw_final_unique),
+                    "final_rank": int(raw_final_rank)
+                    if raw_final_rank is not None
+                    else None,
+                    "final_written": _decode_tag_value(raw_final_written)
+                    if raw_final_written is not None
+                    else None,
                 }
                 by_final_id.setdefault(str(fid), []).append((int(row_id), kv_dict))
     return by_final_id
 
 
-def _select_matching_row(
+def _select_matching_row_entry(
     rows: list[tuple[int, dict[str, Any]]],
     run_id: str | None,
-) -> int | None:
-    """Pick the matching row id for an update (prefer relaxed and exact run_id)."""
+) -> tuple[int, dict[str, Any]] | None:
+    """Pick the matching ``(row_id, kv_dict)`` for an update (prefer relaxed & exact run_id)."""
     if not rows:
         return None
     if run_id is not None:
         # Never tag a row belonging to a different run_id on final_id collision;
-        # allow rows with matching run_id or an unset run_id (e.g. legacy DBs),
-        # preferring exact run_id matches over legacy run_id=None rows.
+        # allow rows with matching run_id or an unset run_id, preferring exact matches.
         exact_rows = [r for r in rows if r[1].get("run_id") == run_id]
-        legacy_rows = [r for r in rows if r[1].get("run_id") is None]
-        rows = exact_rows + legacy_rows
+        unset_rows = [r for r in rows if r[1].get("run_id") is None]
+        rows = exact_rows + unset_rows
         if not rows:
             return None
     else:
-        # Prefer legacy run_id=None rows so a run_id=None update does not
-        # accidentally overwrite a foreign named run on a final_id collision.
-        legacy_rows = [r for r in rows if r[1].get("run_id") is None]
-        if legacy_rows:
-            rows = legacy_rows
-    for row_id, kv_dict in rows:
-        if kv_dict.get("relaxed"):
-            return row_id
+        unset_rows = [r for r in rows if r[1].get("run_id") is None]
+        if unset_rows:
+            rows = unset_rows
+    for entry in rows:
+        if entry[1].get("relaxed"):
+            return entry
     first_id, first_kv = rows[0]
     logger.warning(
         "No relaxed row matched final_id=%r (run_id=%r; only unrelaxed row id=%d "
@@ -105,6 +118,24 @@ def _select_matching_row(
         first_id,
     )
     return None
+
+
+def _row_matches_desired_final_tags(
+    kv_dict: dict[str, Any],
+    *,
+    run_id: str | None,
+    rank: int | None,
+    fw_val: str | None,
+) -> bool:
+    """True when ``kv_dict`` already carries the exact target final-minimum tags."""
+    if not kv_dict.get("final_unique_minimum"):
+        return False
+    if run_id is not None and kv_dict.get("run_id") != run_id:
+        return False
+    desired_rank = int(rank) if rank is not None else None
+    if kv_dict.get("final_rank") != desired_rank:
+        return False
+    return kv_dict.get("final_written") == fw_val
 
 
 def _needs_mark_transaction(
@@ -125,44 +156,51 @@ def _needs_mark_transaction(
 
     def _check() -> bool:
         with db.c.managed_connection() as conn:
-            if scoped_run_ids is None:
-                has_marked = (
-                    conn.execute(
-                        f"SELECT 1 FROM systems "
-                        f"WHERE json_extract({SYSTEMS_JSON_COLUMN}, '$.final_unique_minimum') = 1 "
-                        "LIMIT 1"
-                    ).fetchone()
-                    is not None
+            kept_row_ids: set[int] = set()
+            if final_ids:
+                rows_by_fid = _fetch_rows_by_final_ids(
+                    conn, kvp=SYSTEMS_JSON_COLUMN, final_ids=final_ids
                 )
-            else:
-                marked_rows = conn.execute(
-                    f"SELECT json_extract({SYSTEMS_JSON_COLUMN}, '$.run_id') "
-                    "FROM systems "
-                    f"WHERE json_extract({SYSTEMS_JSON_COLUMN}, '$.final_unique_minimum') = 1"
-                ).fetchall()
-                has_marked = any(
-                    (str(_decode_tag_value(raw_rid)) if raw_rid is not None else None)
-                    in scoped_run_ids
-                    for (raw_rid,) in marked_rows
-                )
-            if has_marked:
-                return True
-            if not final_ids:
-                return False
-            rows_by_fid = _fetch_rows_by_final_ids(
-                conn, kvp=SYSTEMS_JSON_COLUMN, final_ids=final_ids
-            )
-            return any(
-                any(
-                    row_kv.get("relaxed")
-                    and (
-                        u["run_id"] is None
-                        or row_kv.get("run_id") in (None, u["run_id"])
+                for u in db_updates:
+                    entry = _select_matching_row_entry(
+                        rows_by_fid.get(u["final_id"], []),
+                        u["run_id"],
                     )
-                    for _, row_kv in rows_by_fid.get(u["final_id"], [])
+                    if entry is None:
+                        continue
+                    row_id, row_kv = entry
+                    if row_id in kept_row_ids:
+                        continue
+                    kept_row_ids.add(row_id)
+                    fw_val = (
+                        os.path.basename(str(u["final_written"]))
+                        if u["final_written"] is not None
+                        else None
+                    )
+                    if not _row_matches_desired_final_tags(
+                        row_kv,
+                        run_id=u["run_id"],
+                        rank=u["rank"],
+                        fw_val=fw_val,
+                    ):
+                        return True
+
+            marked_rows = conn.execute(
+                f"SELECT id, json_extract({SYSTEMS_JSON_COLUMN}, '$.run_id') "
+                "FROM systems "
+                f"WHERE json_extract({SYSTEMS_JSON_COLUMN}, '$.final_unique_minimum') = 1"
+            ).fetchall()
+            for raw_id, raw_rid in marked_rows:
+                if int(raw_id) in kept_row_ids:
+                    continue
+                if scoped_run_ids is None:
+                    return True
+                norm_rid = (
+                    str(_decode_tag_value(raw_rid)) if raw_rid is not None else None
                 )
-                for u in db_updates
-            )
+                if norm_rid in scoped_run_ids:
+                    return True
+            return False
 
     return bool(
         database_retry(
@@ -385,11 +423,11 @@ def mark_final_minima_in_db(
                     kept_row_ids: set[int] = set()
                     rows_updated_this_db = 0
                     for update in updates:
-                        row_id = _select_matching_row(
+                        entry = _select_matching_row_entry(
                             rows_by_fid.get(update["final_id"], []),
                             update["run_id"],
                         )
-                        if row_id is None:
+                        if entry is None:
                             logger.warning(
                                 "No matching relaxed DB row for final_id=%r (run_id=%r) in %s",
                                 update["final_id"],
@@ -397,6 +435,7 @@ def mark_final_minima_in_db(
                                 target_db,
                             )
                             continue
+                        row_id, row_kv = entry
                         if row_id in kept_row_ids:
                             continue
 
@@ -412,6 +451,13 @@ def mark_final_minima_in_db(
                             if final_written is not None
                             else None
                         )
+                        if _row_matches_desired_final_tags(
+                            row_kv,
+                            run_id=run_id,
+                            rank=rank,
+                            fw_val=fw_val,
+                        ):
+                            continue
                         tag_updates: dict[str, Any] = {
                             "final_unique_minimum": True,
                             "final_id": _encode_tag_value("final_id", fid),

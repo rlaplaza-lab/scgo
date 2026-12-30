@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from copy import deepcopy
+from dataclasses import replace
 from time import perf_counter
 from typing import Any
 
@@ -32,7 +33,6 @@ from scgo.system_types import (
     SystemType,
     normalize_cluster_adsorbate_target_mode,
 )
-from scgo.ts_search.neb_alignment import align_and_polish_frozen_core_pair
 from scgo.ts_search.neb_checkpoint import (
     _UNEXPECTED_PAIR_ERRORS,
     _UNSET,
@@ -55,6 +55,7 @@ from scgo.ts_search.neb_finalize import (
 )
 from scgo.ts_search.neb_interpolation import (
     _ConstrainedNEB,
+    _image_potential_energy,
     build_ts_torchsim_relaxer,
     build_validated_neb_band_from_cfg,
     interpolate_path,
@@ -63,7 +64,6 @@ from scgo.ts_search.neb_interpolation import (
     resolve_neb_band_params_for_cfg,
     validate_initial_neb_path,
 )
-from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import get_logger, log_debug_v, log_warning_v
@@ -90,6 +90,27 @@ _FINAL_FORCE_ERRORS: tuple[type[Exception], ...] = (
     AttributeError,
     *_UNEXPECTED_PAIR_ERRORS,
 )
+
+
+def _infer_default_system_type(
+    atoms: Any,
+    *,
+    n_slab: int,
+    n_core_mobile: int | None,
+    n_adsorbate_mobile: int | None,
+) -> SystemType:
+    """Infer a consistent ``SystemType`` when direct callers omit ``neb_cfg`` and ``system_type``."""
+    has_surf = int(n_slab) > 0 or (
+        isinstance(atoms, Atoms)
+        and int(np.count_nonzero(np.asarray(atoms.pbc, dtype=bool))) == 2
+    )
+    has_ads = n_adsorbate_mobile is not None and int(n_adsorbate_mobile) > 0
+    has_core = n_core_mobile is not None and int(n_core_mobile) > 0
+    if has_surf:
+        if has_ads:
+            return "surface_cluster_adsorbate" if has_core else "surface_adsorbate"
+        return "surface_cluster"
+    return "gas_cluster_adsorbate" if has_ads else "gas_cluster"
 
 
 def find_transition_state(
@@ -149,20 +170,28 @@ def find_transition_state(
     eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
         neb_cfg, require_first_order_saddle, hessian_max_mobile
     )
-    eff_system_type: SystemType | None = (
-        system_type
-        if system_type is not None
-        else (neb_cfg.system_type if neb_cfg is not None else None)
-    )
-    eff_torchsim_params = (
-        torchsim_params
-        if torchsim_params is not None
-        else (neb_cfg.torchsim_params if neb_cfg is not None else None)
-    )
-    eff_cfg = (
-        neb_cfg
-        if neb_cfg is not None
-        else NebRunConfig(
+    if neb_cfg is not None:
+        cfg_updates: dict[str, Any] = {
+            "require_first_order_saddle": eff_require_first_order_saddle,
+            "hessian_max_mobile": eff_hessian_max_mobile,
+        }
+        if system_type is not None:
+            cfg_updates["system_type"] = system_type
+        if torchsim_params is not None:
+            cfg_updates["torchsim_params"] = torchsim_params
+        eff_cfg = replace(neb_cfg, **cfg_updates)
+    else:
+        eff_system_type: SystemType = (
+            system_type
+            if system_type is not None
+            else _infer_default_system_type(
+                atoms1,
+                n_slab=n_slab,
+                n_core_mobile=n_core_mobile,
+                n_adsorbate_mobile=n_adsorbate_mobile,
+            )
+        )
+        eff_cfg = NebRunConfig(
             neb_n_images=n_images,
             neb_spring_constant=spring_constant,
             neb_fmax=fmax,
@@ -185,8 +214,8 @@ def find_transition_state(
             neb_max_spurious_barrier=neb_max_spurious_barrier,
             neb_interpolation_bond_tolerance_a=neb_interpolation_bond_tolerance_a,
             connectivity_factor=connectivity_factor,  # type: ignore[arg-type]
-            system_type=eff_system_type or "gas_cluster",
-            torchsim_params=eff_torchsim_params,
+            system_type=eff_system_type,
+            torchsim_params=torchsim_params,
             ts_target_mode=normalize_cluster_adsorbate_target_mode(
                 ts_target_mode, param_name="ts_target_mode"
             ),
@@ -198,7 +227,6 @@ def find_transition_state(
             require_first_order_saddle=eff_require_first_order_saddle,
             hessian_max_mobile=eff_hessian_max_mobile,
         )
-    )
 
     pair_id = _validate_safe_id(pair_id, "pair_id")
     validate_atoms(atoms1)
@@ -288,7 +316,7 @@ def find_transition_state(
         def _make_ts_relaxer(n_band_atoms: int, max_steps_val: int) -> Any:
             if relaxer is not None:
                 return relaxer
-            if eff_torchsim_params is None and calculator is not None:
+            if eff_cfg.torchsim_params is None and calculator is not None:
                 expected_atoms = (
                     int(hessian_budget)
                     if hessian_budget is not None and int(hessian_budget) > 0
@@ -301,35 +329,19 @@ def find_transition_state(
                     expected_max_atoms=expected_atoms,
                 )
             return build_ts_torchsim_relaxer(
-                torchsim_params=eff_torchsim_params,
+                torchsim_params=eff_cfg.torchsim_params,
                 neb_steps=max_steps_val,
                 parallel_neb_max_batch_atoms=hessian_budget,
             )
 
-        band_atoms1, band_atoms2 = atoms1, atoms2
         ts_relaxer: Any | None = None
-        if prebuilt_images is None and eff_cfg.freeze_core_geometry:
-            if use_torchsim:
-                est_n_imgs, _est_k, est_steps = resolve_neb_band_params_for_cfg(
-                    eff_cfg,
-                    reactant=atoms1,
-                    product=atoms2,
-                    system_type=eff_system_type,
-                )
-                ts_relaxer = _make_ts_relaxer((est_n_imgs + 2) * len(atoms1), est_steps)
-            band_atoms1 = copy_atoms(atoms1)
-            band_atoms2 = copy_atoms(atoms2)
-            band_atoms1, band_atoms2 = align_and_polish_frozen_core_pair(
-                band_atoms1,
-                band_atoms2,
+        if prebuilt_images is None and eff_cfg.freeze_core_geometry and use_torchsim:
+            est_n_imgs, _est_k, est_steps = resolve_neb_band_params_for_cfg(
                 eff_cfg,
-                relaxer=ts_relaxer if use_torchsim else None,
-                calculator=None if use_torchsim else calculator,
+                reactant=atoms1,
+                product=atoms2,
             )
-            polished_prod_e = band_atoms2.info.get("scgo_frozen_core_product_energy")
-            if polished_prod_e is not None:
-                product_energy = float(polished_prod_e)
-                result["product_energy"] = product_energy
+            ts_relaxer = _make_ts_relaxer((est_n_imgs + 2) * len(atoms1), est_steps)
 
         log_debug_v(
             logger,
@@ -338,17 +350,24 @@ def find_transition_state(
             verbosity=verbosity,
         )
         images = build_validated_neb_band_from_cfg(
-            band_atoms1,
-            band_atoms2,
+            atoms1,
+            atoms2,
             eff_cfg,
             rng=rng,
             verbosity=verbosity,
+            relaxer=ts_relaxer if use_torchsim else None,
+            calculator=None if use_torchsim else calculator,
             prebuilt_band=prebuilt_images,
             prepare_endpoints=False,
-            system_type_override=eff_system_type,
             interpolate_fn=interpolate_path,
             validate_path_fn=validate_initial_neb_path,
         )
+        polished_prod_e = (
+            images[-1].info.get("scgo_frozen_core_product_energy") if images else None
+        )
+        if polished_prod_e is not None:
+            product_energy = float(polished_prod_e)
+            result["product_energy"] = product_energy
         energy_already_verified = bool(
             images and images[-1].info.get("scgo_band_energy_verified")
         )
@@ -357,7 +376,6 @@ def find_transition_state(
             reactant=images[0],
             product=images[-1],
             neb_n_images=len(images) - 2,
-            system_type=eff_system_type,
         )
         result["n_images"] = resolved_n_imgs
         result["spring_constant"] = resolved_k
@@ -408,11 +426,10 @@ def find_transition_state(
                 result,
                 neb_out,
                 neb_cfg=eff_cfg,
-                system_type=eff_system_type,
                 force_fn=_force_fn,
                 hessian_fn=_hessian_fn,
-                require_first_order_saddle=eff_require_first_order_saddle,
-                hessian_max_mobile=eff_hessian_max_mobile,
+                require_first_order_saddle=eff_cfg.require_first_order_saddle,
+                hessian_max_mobile=eff_cfg.hessian_max_mobile,
                 error_tracker=error_tracker,
                 log=logger,
                 verbosity=verbosity,
@@ -470,17 +487,37 @@ def find_transition_state(
                 dyn.run(fmax=stage1_fmax, steps=stage1_cap)
                 steps_taken = int(dyn.nsteps)
             if use_two_stage:
-                neb.climb = True
-                stage2_steps = neb_stage2_step_budget(resolved_steps, steps_taken)
-                stage2_kwargs: dict[str, Any] = {
-                    "trajectory": trajectory,
-                    "logfile": opt_logfile,
-                }
-                if trajectory is not None:
-                    stage2_kwargs["append_trajectory"] = True
-                with optimizer(neb, **stage2_kwargs) as dyn2:  # type: ignore[arg-type]
-                    dyn2.run(fmax=eff_cfg.neb_fmax, steps=stage2_steps)
-                    steps_taken += int(dyn2.nsteps)
+                stage1_finite = True
+                try:
+                    stage1_fmax_val = neb_max_atom_force(neb.get_forces())
+                    stage1_energies = [
+                        float(_image_potential_energy(img)) for img in neb.images
+                    ]
+                    stage1_finite = bool(
+                        np.isfinite(stage1_fmax_val)
+                        and all(np.isfinite(stage1_energies))
+                    )
+                except _FINAL_FORCE_ERRORS:
+                    stage1_finite = False
+                if not stage1_finite:
+                    log_warning_v(
+                        logger,
+                        "Aborting ASE NEB Stage 2 for pair %s: Stage 1 diverged to non-finite forces/energies",
+                        pair_id,
+                        verbosity=verbosity,
+                    )
+                else:
+                    neb.climb = True
+                    stage2_steps = neb_stage2_step_budget(resolved_steps, steps_taken)
+                    stage2_kwargs: dict[str, Any] = {
+                        "trajectory": trajectory,
+                        "logfile": opt_logfile,
+                    }
+                    if trajectory is not None:
+                        stage2_kwargs["append_trajectory"] = True
+                    with optimizer(neb, **stage2_kwargs) as dyn2:  # type: ignore[arg-type]
+                        dyn2.run(fmax=eff_cfg.neb_fmax, steps=stage2_steps)
+                        steps_taken += int(dyn2.nsteps)
             neb_opt = perf_counter() - t_neb0
             final_images = list(neb.images)
             band_runtime_failure = False
@@ -512,11 +549,10 @@ def find_transition_state(
                 unusable_reason=unusable_reason,
                 band_runtime_failure=band_runtime_failure,
                 neb_cfg=eff_cfg,
-                system_type=eff_system_type,
                 force_fn=_force_fn,
                 hessian_fn=_hessian_fn,
-                require_first_order_saddle=eff_require_first_order_saddle,
-                hessian_max_mobile=eff_hessian_max_mobile,
+                require_first_order_saddle=eff_cfg.require_first_order_saddle,
+                hessian_max_mobile=eff_cfg.hessian_max_mobile,
                 error_tracker=error_tracker,
                 verbosity=verbosity,
                 log=logger,

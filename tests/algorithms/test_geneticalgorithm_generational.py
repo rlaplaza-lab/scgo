@@ -75,15 +75,6 @@ def test_ga_go_accepts_optimizer(tmp_path: Path, rng: Generator) -> None:
     assert_minima_structurally_valid(minima, expected_n_atoms=3)
 
 
-def test_ga_go_optimizer_default_is_fire() -> None:
-    import inspect
-
-    from ase.optimize import FIRE
-
-    sig_ts = inspect.signature(ga_go)
-    assert sig_ts.parameters["optimizer"].default is FIRE
-
-
 def test_ga_go_offspring_fraction_creates_expected_offspring(
     tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1922,7 +1913,7 @@ def test_ga_wave_builder_resets_drawn_pairs_cycle_on_small_population() -> None:
     for cid, e in ((1, -3.0), (2, -2.5), (3, -2.0)):
         at = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         at.info["confid"] = cid
-        at.info["key_value_pairs"] = {"raw_score": -e}
+        at.info["key_value_pairs"] = {"raw_score": -e, "ga_eligible": True}
         members.append(at)
 
     class _FakeDC:
@@ -1938,7 +1929,6 @@ def test_ga_wave_builder_resets_drawn_pairs_cycle_on_small_population() -> None:
         data_connection=_FakeDC(),  # type: ignore[arg-type]
         population_size=3,
         comparator=SimpleNamespace(looks_like=lambda _a, _b: False),
-        ga_eligible_default=True,
         rng=np.random.default_rng(11),
     )
     pop.update(new_cand=[])

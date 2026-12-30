@@ -84,6 +84,7 @@ from scgo.symmetry.assembly import (
 from scgo.symmetry.metadata import TAG_POINT_GROUP, apply_symmetry_tags
 from scgo.symmetry.policy import (
     INFINITE_POINT_GROUPS,
+    allow_linear_supergroup,
     cached_wyckoff_positions,
     contains_required_point_group,
     normalize_point_group,
@@ -121,7 +122,6 @@ _INVARIANCE_TOL_FLOOR = 1e-2
 __all__ = [
     "ScreenedSeedCandidate",
     "SymmetricSeedRole",
-    "align_operations_to_target",
     "assemble_symmetric_seeds",
     "combine_seeds_symmetric",
     "filter_template_for_point_group",
@@ -440,7 +440,7 @@ def _analyze_seed_for_group(
             det_pg,
             target_pg,
             detected_subgroups=det_subs,
-            use_known_higher_groups=False,
+            use_known_higher_groups=allow_linear_supergroup(len(zs), target_pg),
         ):
             try:
                 work, _rms, _ = symmetrize_cluster_core(
@@ -525,7 +525,7 @@ def _snap_and_validate_seed(
         sym2.point_group,
         target_pg,
         detected_subgroups=sym2.subgroups,
-        use_known_higher_groups=False,
+        use_known_higher_groups=allow_linear_supergroup(len(snapped), target_pg),
     ):
         logger.debug(
             "Snapped seed point group %s does not contain target %s",
@@ -558,8 +558,9 @@ def _finalize_validated_symmetric_seed(
     tol: float,
     steric_floor: float,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-    use_known_higher_groups: bool = False,
+    use_known_higher_groups: bool | None = None,
     verified_sym: ClusterSymmetry | None = None,
+    skip_geometry_check: bool = False,
 ) -> Atoms | None:
     """Reorder, validate clashes/connectivity, center, verify PG at ``tol``, and stamp tags."""
     symbols = list(composition)
@@ -597,6 +598,7 @@ def _finalize_validated_symmetric_seed(
             connectivity_factor=connectivity_factor,
             use_known_higher_groups=use_known_higher_groups,
             verified_sym=sym_in,
+            skip_geometry_check=skip_geometry_check,
         )
     except SCGOValidationError as exc:
         logger.debug("Exact-seed finalize rejected %s: %s", point_group, exc)
@@ -633,7 +635,7 @@ def rescue_exact_seed_for_point_group(
     if len(clean) != len(composition):
         return None
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
-    use_higher = pg == "C1" or pg in INFINITE_POINT_GROUPS
+    use_higher = pg == "C1" or allow_linear_supergroup(len(clean), pg)
     verified_sym: ClusterSymmetry | None = None
 
     if pg != "C1":
@@ -677,7 +679,7 @@ def rescue_exact_seed_for_point_group(
                 sym2.point_group,
                 pg,
                 detected_subgroups=sym2.subgroups,
-                use_known_higher_groups=False,
+                use_known_higher_groups=allow_linear_supergroup(len(clean), pg),
             ):
                 verified_sym = sym2
             else:
@@ -824,7 +826,7 @@ def _classify_seed_roles_finite(
             det_pg,
             pg,
             detected_subgroups=det_subs,
-            use_known_higher_groups=False,
+            use_known_higher_groups=allow_linear_supergroup(len(clean), pg),
         )
         centered_atoms = (
             (clean if _is_clean_valid() else None)
@@ -1462,6 +1464,7 @@ def _pack_and_finalize_blocks(
         tol=tol,
         steric_floor=steric_floor,
         connectivity_factor=connectivity_factor,
+        skip_geometry_check=True,
     )
     if validated is None:
         return None
@@ -1885,7 +1888,7 @@ def filter_template_for_point_group(
         sym.point_group,
         pg,
         detected_subgroups=sym.subgroups,
-        use_known_higher_groups=pg in INFINITE_POINT_GROUPS,
+        use_known_higher_groups=allow_linear_supergroup(len(atoms), pg),
     ):
         return None
     out = copy_atoms(atoms)

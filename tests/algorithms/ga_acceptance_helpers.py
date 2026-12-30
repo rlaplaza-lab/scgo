@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 from ase import Atoms
+from ase.data import atomic_numbers
 
 from scgo.algorithms.partition_metadata import apply_mobile_core_ads_tags
 from scgo.cluster_adsorbate.hierarchical import build_hierarchical_core_fragment_cluster
-from scgo.initialization.atomic_radii import build_blmin, build_blmin_from_zs
+from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.deposition import create_deposited_cluster
 from scgo.system_types import AdsorbateDefinition, StructureValidationPolicy
 from tests.helpers import blmin_for_atoms, make_pt111_surface_config
@@ -132,7 +133,9 @@ def _surface_pt3_oh_parent(
     ads = _oh_adsorbate_definition(n_oh)
     comp = list(ads.core_symbols) + list(ads.adsorbate_symbols)
     templates = [_oh_template() for _ in range(n_oh)]
-    blmin = build_blmin(list(slab.get_chemical_symbols()) + comp, ratio=0.7)
+    blmin = build_blmin_from_zs(
+        list(slab.numbers) + [atomic_numbers[s] for s in comp], ratio=0.7
+    )
     deposited = create_deposited_cluster(
         comp,
         slab,

@@ -20,7 +20,6 @@ from scipy.spatial.distance import pdist
 from scgo.database.discovery import discover_db_files
 from scgo.database.helpers import extract_minima_from_database_file
 from scgo.exceptions import SCGODatabaseError
-from scgo.metadata.atoms import get_tag as _get_db_tag
 from scgo.metadata.run_dir import resolve_run_id_from_db_path
 from scgo.utils.cache import get_global_cache
 from scgo.utils.combine_atoms import copy_atoms
@@ -384,10 +383,10 @@ def _postprocess_candidate_bucket(
 ) -> dict[str, list[tuple[float, Atoms]]]:
     """Sort, deduplicate and cap a formula->candidates bucket.
 
-    Mirrors the ordering used by the historical ``_find_smaller_candidates``:
-    candidates are grouped by formula, filtered to finite energies, sorted by
-    energy, deduplicated by geometry signature (energy-binned), re-sorted by
-    energy, and truncated to ``_MAX_CANDIDATES_PER_FORMULA`` entries per formula.
+    Candidates are grouped by formula, filtered to finite energies, sorted by
+    energy, deduplicated by geometry signature (energy-binned, preserving
+    ascending energy order), and truncated to ``_MAX_CANDIDATES_PER_FORMULA``
+    entries per formula.
     """
     processed: dict[str, list[tuple[float, Atoms]]] = {}
     for formula, entries in candidates_by_formula.items():
@@ -396,11 +395,6 @@ def _postprocess_candidate_bucket(
             continue
         sorted_entries = sorted(finite_entries, key=lambda e: e[0])
         deduped_entries = deduplicate_seed_candidates(sorted_entries)
-
-        # Deduplication groups by energy bin and geometry signature, so the
-        # surviving entries come back in an arbitrary (dict/bucket) order.
-        # Re-sort by energy so truncation keeps the lowest-energy candidates.
-        deduped_entries = sorted(deduped_entries, key=lambda e: e[0])
 
         if len(deduped_entries) > _MAX_CANDIDATES_PER_FORMULA:
             deduped_entries = deduped_entries[:_MAX_CANDIDATES_PER_FORMULA]
@@ -508,25 +502,29 @@ def _discover_all_candidates(
             _copy_candidate_bucket(exact_cached) if include_exact else {},
         )
 
+    symbol_info_cache: dict[tuple[str, ...], tuple[Counter[str], str]] = {}
     for db_file in filtered_matches:
         _mtime, entries = _load_db_candidates(db_file, clone=False)
 
         for symbols, energy, atoms in entries:
-            if not _get_db_tag(atoms, "final_unique_minimum", False):
-                continue
-
             n_symbols = len(symbols)
-            row_counts = get_composition_counts(list(symbols))
+            if n_symbols > n_target_atoms:
+                continue
+            cached_info = symbol_info_cache.get(symbols)
+            if cached_info is None:
+                sym_list = list(symbols)
+                cached_info = (
+                    get_composition_counts(sym_list),
+                    get_cluster_formula(sym_list),
+                )
+                symbol_info_cache[symbols] = cached_info
+            row_counts, formula = cached_info
 
             if n_symbols < n_target_atoms and is_composition_subset(
                 row_counts, target_counts
             ):
-                formula = get_cluster_formula(list(symbols))
                 sub_by_formula.setdefault(formula, []).append((energy, atoms))
-            elif n_symbols == n_target_atoms and dict(row_counts) == dict(
-                target_counts
-            ):
-                formula = get_cluster_formula(list(symbols))
+            elif n_symbols == n_target_atoms and row_counts == target_counts:
                 exact_by_formula.setdefault(formula, []).append((energy, atoms))
             # Larger-than-target candidates are excluded (unchanged behaviour).
 

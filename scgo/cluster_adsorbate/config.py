@@ -80,10 +80,13 @@ class ClusterAdsorbateConfig:
         return max(float(self.structure_min_distance_factor), BLMIN_RATIO_DEFAULT)
 
 
+_DEFAULT_CLUSTER_ADSORBATE_CONFIG = ClusterAdsorbateConfig()
+
+
 def resolve_cluster_adsorbate_config(
     config: ClusterAdsorbateConfig | None,
 ) -> ClusterAdsorbateConfig:
-    """Return *config* unchanged, or a default config when it is ``None``."""
+    """Return *config* unchanged, or the shared default config when it is ``None``."""
     if config is None:
-        return ClusterAdsorbateConfig()
+        return _DEFAULT_CLUSTER_ADSORBATE_CONFIG
     return config

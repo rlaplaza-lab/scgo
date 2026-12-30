@@ -65,7 +65,7 @@ def _exception_text_is_cuda_oom(exc: BaseException) -> bool:
 _CUDA_HELPER_ERRORS = (AttributeError, RuntimeError, ValueError, OSError)
 
 
-def _parse_cuda_device(device: object | None) -> tuple[bool, int | None]:
+def parse_cuda_device(device: object | None) -> tuple[bool, int | None]:
     """Validate ``device`` against a strict CUDA allowlist -> ``(is_cuda, idx)``."""
     if device is None:
         return True, None
@@ -82,10 +82,9 @@ def _parse_cuda_device(device: object | None) -> tuple[bool, int | None]:
             if suffix.isascii() and suffix.isdigit():
                 return True, int(suffix)
         return False, None
-    torch = sys.modules.get("torch")
-    torch_device_cls = getattr(torch, "device", None) if torch is not None else None
-    if isinstance(torch_device_cls, type) and isinstance(device, torch_device_cls):
-        if getattr(device, "type", None) != "cuda":
+    dev_type = getattr(device, "type", None)
+    if dev_type is not None:
+        if dev_type != "cuda":
             return False, None
         idx = getattr(device, "index", None)
         if idx is None:
@@ -111,7 +110,7 @@ def _cuda_memory_snapshot(device: object | None = None) -> str:
 
 
 def _torch_memory_line(device: object | None = None) -> str | None:
-    is_cuda, dev_idx = _parse_cuda_device(device)
+    is_cuda, dev_idx = parse_cuda_device(device)
     if not is_cuda:
         return None
     torch = sys.modules.get("torch")
@@ -134,7 +133,7 @@ def _torch_memory_line(device: object | None = None) -> str | None:
 
 
 def _warp_memory_line(device: object | None = None) -> str | None:
-    is_cuda, dev_idx = _parse_cuda_device(device)
+    is_cuda, dev_idx = parse_cuda_device(device)
     if not is_cuda:
         return None
     warp = sys.modules.get("warp")
@@ -165,7 +164,7 @@ def _release_warp_mempool(device: object | None = None) -> None:
     idle. Synchronizing with a zero release threshold gives that gap back.
     The caller's threshold is restored, including when ``synchronize`` raises.
     """
-    is_cuda, dev_idx = _parse_cuda_device(device)
+    is_cuda, dev_idx = parse_cuda_device(device)
     if not is_cuda:
         return
     warp = sys.modules.get("warp")
@@ -196,12 +195,12 @@ def _release_warp_mempool(device: object | None = None) -> None:
                 warp.set_mempool_release_threshold(wp_dev, previous)
 
 
-_CUDA_FRAGMENTATION_WARN_BYTES = 100_000_000
+_CUDA_FRAGMENTATION_WARN_BYTES = 100 << 20  # 100 MiB
 
 
 def _release_torch_cache(logger: Any | None, device: object | None = None) -> None:
     """Drop PyTorch's caching allocator."""
-    is_cuda, dev_idx = _parse_cuda_device(device)
+    is_cuda, dev_idx = parse_cuda_device(device)
     if not is_cuda:
         return
     torch = sys.modules.get("torch")
@@ -256,11 +255,6 @@ def release_gpu_memory(
     """
     dev_kw: dict[str, object] = {} if device is None else {"device": device}
     before = _cuda_memory_snapshot(**dev_kw) if include_snapshot else ""
-    disp_mod = sys.modules.get("scgo.calculators.dispersion")
-    if disp_mod is not None:
-        clear_d3 = getattr(disp_mod, "clear_d3_parameter_cache", None)
-        if callable(clear_d3):
-            clear_d3()
     gc.collect()
     _release_warp_mempool(**dev_kw)
     _release_torch_cache(logger, **dev_kw)

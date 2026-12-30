@@ -209,7 +209,8 @@ def stamp_db(db_path: str | Path, *, schema_version: int | None = None) -> None:
     ``_upsert_scgo_metadata_keys`` inside its setup transaction).
     Invalidates the cached :func:`is_scgo_db` entry for ``db_path``.
     """
-    from scgo.database.connection import run_sqlite
+    from scgo.database.connection import _force_close_ase_connection
+    from scgo.database.constants import DEFAULT_SQLITE_TIMEOUT_S
     from scgo.database.sync import PRESET_HPC, database_retry
     from scgo.exceptions import SCGOFileError
 
@@ -218,14 +219,19 @@ def stamp_db(db_path: str | Path, *, schema_version: int | None = None) -> None:
         raise SCGOFileError(f"Cannot stamp missing database file: {db_path}")
 
     ver = schema_version if schema_version is not None else CURRENT_DB_SCHEMA_VERSION
-    path = str(path_obj)
+    uri = f"{path_obj.resolve().as_uri()}?mode=rw"
 
-    def _stamp(conn: sqlite3.Connection) -> None:
-        _upsert_scgo_metadata_keys(conn, schema_version=ver)
+    def _stamp() -> None:
+        conn = sqlite3.connect(uri, uri=True, timeout=DEFAULT_SQLITE_TIMEOUT_S)
+        try:
+            _upsert_scgo_metadata_keys(conn, schema_version=ver)
+            conn.commit()
+        finally:
+            _force_close_ase_connection(conn)
 
     database_retry(
-        lambda: run_sqlite(path, _stamp, create=False),
+        _stamp,
         config=PRESET_HPC,
-        operation_name=f"stamp database {path}",
+        operation_name=f"stamp database {path_obj}",
     )
     invalidate_db_stamp_cache(db_path)

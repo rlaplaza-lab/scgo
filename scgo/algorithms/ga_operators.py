@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 import typing
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
 from ase import Atoms
-from ase_ga.offspring_creator import OperationSelector
+from ase.data import atomic_numbers
 from numpy.random import Generator
 
 from scgo.algorithms.partition_metadata import core_adsorbate_partition_details
@@ -39,7 +40,10 @@ from scgo.constants import (
     is_auto_sentinel,
 )
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin_from_zs
+from scgo.initialization.atomic_radii import (
+    build_blmin_from_zs,
+    mean_covalent_bond_length,
+)
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
@@ -58,7 +62,7 @@ from scgo.symmetry.operators import (
 )
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     SystemType,
@@ -69,6 +73,7 @@ from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.mutation_weights import (
     core_composition_for_operators,
+    normalize_weight_vector,
     scale_weights_by_operator_credit,
 )
 from scgo.utils.rng_helpers import create_child_rng, get_child_rng_or_none
@@ -86,12 +91,10 @@ _MIN_PARENT_FRAC_CEIL: float = 0.5
 _EXPLORATORY_MINFRAC_FLOOR: float = 0.1
 _EXPLORATORY_MINFRAC_DELTA: float = 0.15
 _SLIDE_MAX_DISP_RADIUS_MULT: float = 3.0
-_SLIDE_MAX_DISP_FLOOR_A: float = 10.0
+_SLIDE_MAX_DISP_FLOOR_BOND_MULT: float = 3.5
 _DEFAULT_RATTLE_PROP: float = 0.4
 _DEFAULT_ANISO_RATTLE_PROP: float = 0.5
 _DEFAULT_PERMUTATION_PROB: float = 0.4
-_MUTATION_DRAW_WEIGHT_BLEND: float = 0.8
-_MUTATION_DRAW_UNIFORM_BLEND: float = 0.2
 
 
 def create_ga_pairing(
@@ -455,18 +458,40 @@ def _register_cluster_shape_ops(
 def _register_surface_ops(
     reg: _MutationRegistrar,
     *,
+    composition: Sequence[str],
     in_plane_slide_max_inner_attempts: int,
     in_plane_slide_max_displacement: float | None,
+    cell: typing.Any = None,
 ) -> None:
-    avg_blmin = float(np.mean(list(reg.blmin.values()))) if reg.blmin else 1.0
-    default_max_disp = _SLIDE_MAX_DISP_RADIUS_MULT * (
-        reg.n_top ** (1.0 / 3.0) * avg_blmin
-    )
-    slide_max = (
-        max(_SLIDE_MAX_DISP_FLOOR_A, default_max_disp)
-        if in_plane_slide_max_displacement is None
-        else float(in_plane_slide_max_displacement)
-    )
+    if in_plane_slide_max_displacement is None:
+        mobile_zs = {int(atomic_numbers[s]) for s in composition}
+        mob_blmin = [
+            float(v)
+            for (z1, z2), v in reg.blmin.items()
+            if int(z1) in mobile_zs and int(z2) in mobile_zs
+        ]
+        avg_blmin = (
+            float(np.mean(mob_blmin))
+            if mob_blmin
+            else (float(np.mean(list(reg.blmin.values()))) if reg.blmin else 1.0)
+        )
+        default_max_disp = _SLIDE_MAX_DISP_RADIUS_MULT * (
+            reg.n_top ** (1.0 / 3.0) * avg_blmin
+        )
+        slide_floor = _SLIDE_MAX_DISP_FLOOR_BOND_MULT * mean_covalent_bond_length(
+            composition
+        )
+        slide_max = max(slide_floor, default_max_disp)
+        if cell is not None:
+            cell_arr = np.asarray(cell, dtype=float)
+            if cell_arr.shape == (3, 3):
+                in_plane = [i for i in range(3) if i != reg.surface_normal_axis]
+                spans = [float(np.linalg.norm(cell_arr[i])) for i in in_plane]
+                pos_spans = [s for s in spans if s > 1e-6]
+                if pos_spans:
+                    slide_max = min(slide_max, 0.5 * min(pos_spans))
+    else:
+        slide_max = float(in_plane_slide_max_displacement)
     slide_kw = {
         "max_inner_attempts": in_plane_slide_max_inner_attempts,
         "max_displacement": slide_max,
@@ -493,7 +518,7 @@ def _register_fragment_and_symmetry_ops(
     *,
     n_slab: int,
     adsorbate_definition: AdsorbateDefinition | None,
-    adsorbate_fragment_template: AdsorbateFragmentInput | None,
+    adsorbate_fragment_template: AdsorbatesInput | None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None,
     allow_cluster_fragmentation: bool,
     allow_adsorbate_surface_detachment: bool,
@@ -564,7 +589,7 @@ def create_mutation_operators(
     adsorbate_definition: AdsorbateDefinition | None = None,
     freeze_adsorbate_internal_geometry: bool = False,
     freeze_core_geometry: bool = False,
-    adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
+    adsorbate_fragment_template: AdsorbatesInput | None = None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
@@ -577,6 +602,7 @@ def create_mutation_operators(
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
+    cell: typing.Any = None,
 ) -> tuple[list, dict[str, int]]:
     """Create mutation operators once at start of GA."""
     from scgo.utils.rng_helpers import ensure_rng_or_create
@@ -608,9 +634,7 @@ def create_mutation_operators(
     )
     use_partition_tags = part is not None
     ads_tags = list(range(1, len(part[1]) + 1)) if part is not None else []
-    ads_move_scale = (
-        policy.adsorbate_move_scale if policy.constrain_adsorbate_moves else 1.0
-    )
+    ads_move_scale = policy.adsorbate_move_scale if policy.has_adsorbate else 1.0
     shared_move_scale = 1.0 if use_partition_tags else ads_move_scale
     resolved_cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
         CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
@@ -713,8 +737,10 @@ def create_mutation_operators(
     if uses_surface(system_type) and n_slab > 0:
         _register_surface_ops(
             reg,
+            composition=composition,
             in_plane_slide_max_inner_attempts=in_plane_slide_max_inner_attempts,
             in_plane_slide_max_displacement=in_plane_slide_max_displacement,
+            cell=cell,
         )
     _register_fragment_and_symmetry_ops(
         reg,
@@ -833,21 +859,6 @@ def compute_mutation_weights(
     return weights
 
 
-def _mutation_draw_probabilities(weights: np.ndarray) -> np.ndarray:
-    """``0.8 * weight + 0.2 / n_active`` on positive-weight ops; zero-weight ops stay 0."""
-    values = np.asarray(weights, dtype=float)
-    probs = np.zeros_like(values, dtype=float)
-    active = values > 0.0
-    n_active = int(np.sum(active))
-    if n_active > 0:
-        active_vals = values[active]
-        probs[active] = (
-            _MUTATION_DRAW_WEIGHT_BLEND * (active_vals / float(np.sum(active_vals)))
-            + _MUTATION_DRAW_UNIFORM_BLEND / n_active
-        )
-    return probs
-
-
 def _post_process_ga_mutant(
     operator: typing.Any,
     parent: Atoms,
@@ -867,7 +878,9 @@ def _post_process_ga_mutant(
 
 
 def draw_successful_mutation(
-    selector: OperationSelector,
+    operators: Sequence[typing.Any],
+    weights: Sequence[float] | np.ndarray,
+    rng: Generator,
     atoms: Atoms,
     index_to_name: dict[int, str],
     *,
@@ -875,12 +888,10 @@ def draw_successful_mutation(
 ) -> tuple[Atoms | None, list[str]]:
     """Try up to ``max_tries`` operators, sampled without replacement."""
     tried_names: list[str] = []
-    n_ops = len(selector.oplist)
-    rho = np.asarray(selector.rho, dtype=float)
-    weights = np.diff(rho, prepend=0.0) if len(rho) else rho
-    if n_ops == 0 or len(weights) == 0 or float(np.sum(weights)) <= 0.0:
+    n_ops = len(operators)
+    probabilities = normalize_weight_vector(weights)
+    if n_ops == 0 or len(probabilities) != n_ops or float(np.sum(probabilities)) <= 0.0:
         return None, tried_names
-    probabilities = _mutation_draw_probabilities(weights)
     skip_unconstrained_sym = not parent_allows_detected_symmetry(atoms)
     remaining = [
         i
@@ -889,9 +900,9 @@ def draw_successful_mutation(
         and not (
             skip_unconstrained_sym
             and isinstance(
-                selector.oplist[i], (SymmetryFragmentMutation, SymmetryOperatorMutation)
+                operators[i], (SymmetryFragmentMutation, SymmetryOperatorMutation)
             )
-            and getattr(selector.oplist[i], "target_point_group", None) is None
+            and getattr(operators[i], "target_point_group", None) is None
         )
     ]
     while remaining and len(tried_names) < max_tries:
@@ -899,10 +910,10 @@ def draw_successful_mutation(
         total_rem = float(np.sum(draw_weights))
         if total_rem <= 0.0:
             break
-        picked = int(selector.rng.choice(len(remaining), p=draw_weights / total_rem))
+        picked = int(rng.choice(len(remaining), p=draw_weights / total_rem))
         chosen = remaining.pop(picked)
         name = index_to_name[chosen]
-        operator = selector.oplist[chosen]
+        operator = operators[chosen]
         tried_names.append(name)
         mutant = _post_process_ga_mutant(operator, atoms, operator.mutate(atoms))
         if mutant is not None:

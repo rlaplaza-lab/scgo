@@ -108,21 +108,14 @@ __all__ = [
     "default_energy_gap_threshold",
     "default_params_top_level_keys",
     "get_default_params",
-    "get_default_uma_params",
-    "get_default_upet_params",
     "get_diversity_params",
     "get_high_energy_params",
     "get_low_effort_torchsim_ga_params",
     "get_low_effort_ts_search_params",
-    "get_low_effort_uma_ga_params",
-    "get_low_effort_upet_ga_params",
-    "get_minimal_ga_params",
     "get_testing_params",
     "get_torchsim_ga_params",
     "get_ts_defaults",
     "get_ts_search_params",
-    "get_uma_ga_benchmark_params",
-    "get_upet_ga_benchmark_params",
 ]
 
 
@@ -396,35 +389,41 @@ def normalize_mace_dispersion_kwargs(
     )
 
 
-def get_default_params() -> GLOptimizerParams:
+def get_default_params(
+    calculator: str = "MACE",
+    calculator_kwargs: dict[str, Any] | None = None,
+    *,
+    seed: int | None = None,
+) -> GLOptimizerParams:
     """Return the default SCGO parameter dictionary for global optimization.
 
-    Top-level ``n_jobs`` defaults to ``DEFAULT_N_JOBS`` and is inherited by GA
-    stages and post-GO validation (set ``-2`` or ``-1`` to parallelize).
+    Pass ``calculator="UMA"`` / ``"UPET"`` / ``"EMT"`` (and optional
+    ``calculator_kwargs`` / ``seed``) to configure non-default calculators
+    without separate per-calculator wrapper functions. Top-level ``n_jobs``
+    defaults to ``DEFAULT_N_JOBS`` and is inherited by GA stages and post-GO
+    validation (set ``-2`` or ``-1`` to parallelize).
     """
-    return copy.deepcopy(_get_default_params_template())
+    params = copy.deepcopy(_get_default_params_template())
+    if calculator != "MACE" or calculator_kwargs is not None:
+        params["calculator"] = calculator
+        merged_calc_kwargs = default_calculator_kwargs(calculator)
+        if calculator_kwargs is not None:
+            merged_calc_kwargs.update(calculator_kwargs)
+        normalize_mace_dispersion_kwargs(
+            merged_calc_kwargs,
+            calculator=calculator,
+            user_calculator_kwargs=calculator_kwargs,
+        )
+        params["calculator_kwargs"] = cast(CalculatorKwargs, merged_calc_kwargs)
+    if seed is not None:
+        params["seed"] = as_int_like("seed", seed)
+    return params
 
 
 @cache
 def default_params_top_level_keys() -> frozenset[str]:
     """Top-level keys of :func:`get_default_params` without a full deepcopy."""
     return frozenset(_get_default_params_template().keys())
-
-
-def get_minimal_ga_params(
-    seed: int | None = None,
-    model_name: str | None = None,
-) -> GLOptimizerParams:
-    """Return compact GA-focused parameters derived from defaults."""
-    params = get_default_params()
-    if model_name is not None:
-        params["calculator_kwargs"]["model_name"] = model_name
-        normalize_mace_dispersion_kwargs(
-            cast(dict[str, Any], params["calculator_kwargs"])
-        )
-    if seed is not None:
-        params["seed"] = as_int_like("seed", seed)
-    return params
 
 
 def get_testing_params() -> GLOptimizerParams:
@@ -447,52 +446,31 @@ def get_testing_params() -> GLOptimizerParams:
     return params
 
 
-def _get_base_ga_benchmark_params(seed: int | None = None) -> GLOptimizerParams:
-    """Return GA benchmark parameters derived from defaults."""
-    params = get_default_params()
-    if seed is not None:
-        params["seed"] = as_int_like("seed", seed)
-    params["n_jobs"] = -2
-    params["optimizer_params"]["ga"].update(
-        {
-            "fmax": DEFAULT_FMAX_THRESHOLD,
-            "niter_local_relaxation": _BENCHMARK_GA_NITER_LOCAL_RELAXATION,
-            "niter": _BENCHMARK_GA_NITER,
-            "population_size": _BENCHMARK_GA_POPULATION_SIZE,
-        },
-    )
-    return params
-
-
-def _build_ga_calculator_params(
+def _build_system_mlip_ga_params(
     calculator: str,
     *,
-    effort: str,
-    seed: int | None = None,
-    model_name: str | None = None,
-    calculator_kwargs: dict[str, Any] | None = None,
+    system_type: SystemType,
+    surface_config: SurfaceSystemConfig | None,
+    seed: int | None,
+    model_name: str | None,
+    calculator_kwargs: dict[str, Any] | None,
+    effort: str = "auto",
 ) -> GLOptimizerParams:
-    """Build declarative GA GO params for a TorchSim-backed calculator (``benchmark`` or ``default``).
-
-    Leaves ``ga['relaxer'] = None`` so ``ga_go`` lazily builds a single
-    weight-sharing ``TorchSimBatchRelaxer`` from the loaded calculator instead
-    of eagerly allocating duplicate GPU weights at preset-creation time.
-    """
+    """Validate system settings, build declarative TorchSim GA params, and apply effort tier."""
     relaxer_kind = canonical_model_kind(calculator)
     if relaxer_kind is None:
         raise SCGOValidationError(f"Unsupported TorchSim calculator={calculator!r}")
-    if effort == "benchmark":
-        params = _get_base_ga_benchmark_params(seed)
-    elif effort == "default":
-        params = get_default_params()
-        if seed is not None:
-            params["seed"] = as_int_like("seed", seed)
-    else:
-        raise SCGOValidationError(f"Unknown effort={effort!r}")
+    if effort not in ("auto", "benchmark", "low"):
+        raise SCGOValidationError(
+            f"Unsupported GA preset effort={effort!r}; expected 'auto', 'benchmark', or 'low'."
+        )
+    validate_system_type_settings(
+        system_type=system_type,
+        surface_config=surface_config,
+    )
 
-    params["calculator"] = calculator
     merged_calc_kwargs = default_calculator_kwargs(calculator)
-    if effort == "benchmark" and relaxer_kind == "mace":
+    if relaxer_kind == "mace":
         merged_calc_kwargs["default_dtype"] = "float32"
     if calculator_kwargs is not None:
         merged_calc_kwargs.update(calculator_kwargs)
@@ -503,81 +481,31 @@ def _build_ga_calculator_params(
         calculator=calculator,
         user_calculator_kwargs=calculator_kwargs,
     )
-    params["calculator_kwargs"] = cast(CalculatorKwargs, merged_calc_kwargs)
+
+    params = get_default_params(
+        calculator=calculator,
+        calculator_kwargs=merged_calc_kwargs,
+        seed=seed,
+    )
+    params["n_jobs"] = -2
     params["optimizer_params"]["ga"]["relaxer"] = None
-    if effort == "benchmark":
-        params["optimizer_params"]["ga"]["torchsim_params"] = {"autobatcher": True}
-    return params
-
-
-def get_uma_ga_benchmark_params(
-    seed: int,
-    *,
-    model_name: str = DEFAULT_UMA_MODEL,
-    uma_task: str = DEFAULT_UMA_TASK,
-) -> GLOptimizerParams:
-    """GA benchmark parameters (fixed budgets, autobatching) with UMA."""
-    return _build_ga_calculator_params(
-        "UMA",
-        effort="benchmark",
-        seed=seed,
-        model_name=model_name,
-        calculator_kwargs={"task_name": uma_task},
-    )
-
-
-def get_default_uma_params() -> GLOptimizerParams:
-    """Default SCGO parameters using the UMA calculator (``fairchem-core``)."""
-    return _build_ga_calculator_params("UMA", effort="default")
-
-
-def get_upet_ga_benchmark_params(
-    seed: int,
-    *,
-    model_name: str = DEFAULT_UPET_MODEL,
-    version: str = DEFAULT_UPET_VERSION,
-) -> GLOptimizerParams:
-    """GA benchmark parameters (fixed budgets, autobatching) with UPET."""
-    return _build_ga_calculator_params(
-        "UPET",
-        effort="benchmark",
-        seed=seed,
-        model_name=model_name,
-        calculator_kwargs={"version": version},
-    )
-
-
-def get_default_upet_params() -> GLOptimizerParams:
-    """Default SCGO parameters using the UPET calculator (``metatomic-torchsim``)."""
-    return _build_ga_calculator_params("UPET", effort="default")
-
-
-def _build_system_mlip_ga_params(
-    calculator: str,
-    *,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-    seed: int | None,
-    model_name: str | None,
-    calculator_kwargs: dict[str, Any] | None,
-    low_effort: bool = False,
-) -> GLOptimizerParams:
-    """Validate system settings, build MLIP GA params, and apply auto or low-effort budget."""
-    validate_system_type_settings(
-        system_type=system_type,
-        surface_config=surface_config,
-    )
-    params = _build_ga_calculator_params(
-        calculator,
-        effort="benchmark",
-        seed=seed,
-        model_name=model_name,
-        calculator_kwargs=calculator_kwargs,
-    )
+    params["optimizer_params"]["ga"]["torchsim_params"] = {"autobatcher": True}
     if surface_config is not None:
         params["surface_config"] = surface_config
-    if low_effort:
+
+    if effort == "low":
         return _apply_low_effort_ga_budget(params, system_type=system_type)
+    if effort == "benchmark":
+        params["optimizer_params"]["ga"].update(
+            {
+                "fmax": DEFAULT_FMAX_THRESHOLD,
+                "niter_local_relaxation": _BENCHMARK_GA_NITER_LOCAL_RELAXATION,
+                "niter": _BENCHMARK_GA_NITER,
+                "population_size": _BENCHMARK_GA_POPULATION_SIZE,
+            }
+        )
+        return params
+
     params["optimizer_params"]["ga"].update(
         {
             "niter": "auto",
@@ -589,21 +517,30 @@ def _build_system_mlip_ga_params(
 
 
 def get_torchsim_ga_params(
+    calculator: str = "MACE",
+    calculator_kwargs: dict[str, Any] | None = None,
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None = None,
     seed: int | None = None,
     model_name: str | None = None,
+    effort: str = "auto",
 ) -> GLOptimizerParams:
-    """Return GO params with a MACE TorchSim relaxer and ``"auto"`` GA budgets."""
+    """Return declarative TorchSim GA GO params for MACE, UMA, or UPET.
+
+    ``effort="auto"`` (default) scales GA budgets to the system;
+    ``effort="benchmark"`` uses the fixed ``50×10×200`` benchmark budget.
+    Leaves ``ga["relaxer"] = None`` so ``ga_go`` lazily builds a single
+    weight-sharing ``TorchSimBatchRelaxer`` from the loaded calculator.
+    """
     return _build_system_mlip_ga_params(
-        "MACE",
+        calculator,
         system_type=system_type,
         surface_config=surface_config,
         seed=seed,
         model_name=model_name,
-        calculator_kwargs=None,
-        low_effort=False,
+        calculator_kwargs=calculator_kwargs,
+        effort=effort,
     )
 
 
@@ -739,61 +676,23 @@ def _apply_low_effort_ga_budget(
 
 
 def get_low_effort_torchsim_ga_params(
+    calculator: str = "MACE",
+    calculator_kwargs: dict[str, Any] | None = None,
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None = None,
     seed: int | None = None,
     model_name: str | None = None,
 ) -> GLOptimizerParams:
-    """Return reduced-budget MACE TorchSim GO params (~25%) for demos and CI."""
+    """Return reduced-budget TorchSim GO params (~25%) for MACE, UMA, or UPET."""
     return _build_system_mlip_ga_params(
-        "MACE",
+        calculator,
         system_type=system_type,
         surface_config=surface_config,
         seed=seed,
         model_name=model_name,
-        calculator_kwargs=None,
-        low_effort=True,
-    )
-
-
-def get_low_effort_upet_ga_params(
-    *,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None = None,
-    seed: int | None = None,
-    model_name: str = DEFAULT_UPET_MODEL,
-    version: str = DEFAULT_UPET_VERSION,
-) -> GLOptimizerParams:
-    """Return reduced-budget UPET TorchSim GO params (~25%) for demos and CI."""
-    return _build_system_mlip_ga_params(
-        "UPET",
-        system_type=system_type,
-        surface_config=surface_config,
-        seed=seed,
-        model_name=model_name,
-        calculator_kwargs={"version": version},
-        low_effort=True,
-    )
-
-
-def get_low_effort_uma_ga_params(
-    *,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None = None,
-    seed: int | None = None,
-    model_name: str = DEFAULT_UMA_MODEL,
-    uma_task: str = DEFAULT_UMA_TASK,
-) -> GLOptimizerParams:
-    """Return reduced-budget UMA TorchSim GO params (~25%) for demos and CI."""
-    return _build_system_mlip_ga_params(
-        "UMA",
-        system_type=system_type,
-        surface_config=surface_config,
-        seed=seed,
-        model_name=model_name,
-        calculator_kwargs={"task_name": uma_task},
-        low_effort=True,
+        calculator_kwargs=calculator_kwargs,
+        effort="low",
     )
 
 

@@ -69,11 +69,11 @@ from scgo.database import setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
+    blmin_matrix,
     build_blmin_from_zs,
     mean_covalent_bond_length,
 )
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
-from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
@@ -91,7 +91,7 @@ from scgo.symmetry.representatives import (
 )
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
@@ -334,7 +334,7 @@ class _BHState:
     movable_indices: list[int]
     ads_movable: list[int]
     adsorbate_definition: AdsorbateDefinition | None
-    adsorbate_fragment_template: AdsorbateFragmentInput | None
+    adsorbate_fragment_template: AdsorbatesInput | None
     freeze_adsorbate_internal_geometry: bool
     freeze_core_geometry: bool
     validation: StructureValidationPolicy
@@ -357,8 +357,7 @@ class _BHState:
     timings: dict[str, Any]
     counters: dict[str, int]
     per_iteration: list[dict[str, Any]] | None
-    local_mov_mask: np.ndarray
-    req_tables: tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]
+    req_tables: tuple[np.ndarray | None, np.ndarray | None]
     a_current: Atoms
     e_current: float = 0.0
     fitness_current: float = 0.0
@@ -451,7 +450,7 @@ def _apply_bh_frozen_core(
 
 def _project_bh_geometry(st: _BHState, candidate: Atoms) -> None:
     """Project clashing/disconnected BH candidate onto feasible steric manifold in-place."""
-    if st.exact_pg is not None or not st.movable_indices or len(st.local_mov_mask) == 0:
+    if st.exact_pg is not None or not st.movable_indices:
         return
     pos_all, num_all = candidate.get_positions(), candidate.get_atomic_numbers()
     slab_prefix = candidate[: st.n_frozen_prefix] if st.n_frozen_prefix > 0 else None
@@ -459,7 +458,7 @@ def _project_bh_geometry(st: _BHState, candidate: Atoms) -> None:
     cf = st.validation.connectivity_factor
     if cf is None:
         raise SCGOValidationError("Missing connectivity_factor.")
-    req_matrix, slab_req_full, req_cross_mov = st.req_tables
+    req_matrix, slab_req = st.req_tables
     proj_mob = project_steric_and_connectivity(
         pos_all[st.n_frozen_prefix :],
         num_all[st.n_frozen_prefix :],
@@ -467,11 +466,9 @@ def _project_bh_geometry(st: _BHState, candidate: Atoms) -> None:
         cell=candidate.get_cell(),
         pbc=candidate.get_pbc(),
         tags=candidate.get_tags()[st.n_frozen_prefix :],
-        use_tags=bool(
-            st.freeze_adsorbate_internal_geometry or st.adsorbate_definition is not None
-        ),
+        use_tags=bool(st.freeze_adsorbate_internal_geometry),
         split_tag_zero=True,
-        movable_mask=st.local_mov_mask,
+        movable_mask=None,
         slab=slab_prefix,
         test_dist_to_slab=st.n_frozen_prefix > 0,
         use_mic=st.physical_mic,
@@ -482,7 +479,7 @@ def _project_bh_geometry(st: _BHState, candidate: Atoms) -> None:
         margin=DEFAULT_LOCAL_RELIEF_MARGIN,
         rng=st.rng,
         req_matrix=req_matrix,
-        req_cross_mov=req_cross_mov,
+        req_cross_mov=slab_req,
     )
     if (
         st.policy.uses_surface
@@ -496,8 +493,8 @@ def _project_bh_geometry(st: _BHState, candidate: Atoms) -> None:
             st.blmin,
             connectivity_factor=cf,
             surface_normal_axis=normal_axis,
-            movable_mask=st.local_mov_mask,
-            slab_req_matrix=slab_req_full,
+            movable_mask=None,
+            slab_req_matrix=slab_req,
         )
     pos_all[st.n_frozen_prefix :] = proj_mob
     candidate.set_positions(pos_all, apply_constraint=False)
@@ -515,7 +512,7 @@ def _propose_bh_trial(st: _BHState) -> tuple[Atoms, str] | None:
     ads_dr: float | None = None
     ads_frac: float | None = None
     ads_idx: list[int] | None = None
-    if st.policy.constrain_adsorbate_moves and st.ads_movable:
+    if st.policy.has_adsorbate and st.ads_movable:
         s_dr = st.dr_base * st.policy.adsorbate_move_scale
         s_frac = min(st.move_fraction, _BH_MAX_ADSORBATE_MOVE_FRACTION)
         if len(st.ads_movable) < len(st.movable_indices):
@@ -778,7 +775,6 @@ def _run_bh_iteration(st: _BHState, iteration: int) -> None:
             _reject_bh_trial(st)
             return
         cand_trial, desc = proposed
-        strip_parent_db_tags(cand_trial)
         a_trial = _prep_bh_relax_frame(st, cand_trial)
         if st.run_id is not None:
             set_tags(a_trial, run_id=st.run_id)
@@ -864,9 +860,7 @@ def _finalize_bh_minima(
         extra["per_iteration"] = st.per_iteration
     result_minima: list[tuple[float, Atoms]] = []
     if not early_abort:
-        all_minima = collect_run_minima(
-            st.da, run_id=st.run_id, ga_eligible_default=True
-        )
+        all_minima = collect_run_minima(st.da, run_id=st.run_id)
         result_minima = all_minima
         if all_minima:
             result_minima = (
@@ -946,7 +940,7 @@ def bh_go(
     freeze_core_geometry: bool = False,
     go_target_mode: str = "any",
     reference_core: Atoms | None = None,
-    adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
+    adsorbate_fragment_template: AdsorbatesInput | None = None,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
@@ -1086,12 +1080,12 @@ def bh_go(
             sorted({int(z) for z in all_nums}),
             ratio=BLMIN_RATIO_DEFAULT,
         )
-        d_cov = mean_covalent_bond_length(part_plan.search_composition)
-        tags = a_current.get_tags()
-        mov_set = set(movable_indices)
-        local_mov_mask = np.array(
-            [g in mov_set for g in range(n_frozen_prefix, len(a_current))], dtype=bool
+        d_cov = mean_covalent_bond_length(
+            [all_symbols[i] for i in movable_indices]
+            if movable_indices
+            else part_plan.search_composition
         )
+        tags = a_current.get_tags()
         mob_nums = all_nums[n_frozen_prefix:]
         slab_req = (
             blmin_matrix(mob_nums, blmin, all_nums[:n_frozen_prefix])
@@ -1161,13 +1155,9 @@ def bh_go(
             timings={},
             counters={"niter": int(niter), "accepted": 0, "rejected_invalid": 0},
             per_iteration=[] if detailed_timing else None,
-            local_mov_mask=local_mov_mask,
             req_tables=(
                 blmin_matrix(mob_nums, blmin) if len(mob_nums) > 0 else None,
                 slab_req,
-                slab_req[local_mov_mask]
-                if slab_req is not None and bool(np.any(local_mov_mask))
-                else None,
             ),
             a_current=a_current,
             dr_base=_BH_DR_INIT_BOND_FRAC * d_cov if dr_is_auto else float(dr),

@@ -37,6 +37,7 @@ from scgo.calculators.torch_device import (
     resolve_torch_device,
     torch,
 )
+from scgo.calculators.torchsim_models import is_model_sequence
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
@@ -278,10 +279,7 @@ class MACE(InnerDelegatingCalculator):
             clean,
             device=self.device,
             d3_owner=self,
-            reuse_f64_model=(
-                normalize_torch_dtype_name(self.default_dtype, label="MACE")
-                == "float64"
-            ),
+            reuse_f64_model=(self.default_dtype == "float64"),
         )
 
 
@@ -318,11 +316,7 @@ def _eval_mace_hessian_with_d3(
 def _extract_mace_models_sequence(mace_calc: object) -> list[object] | None:
     """Return ``mace_calc.models`` as a list when it is a list/tuple/ModuleList."""
     models = getattr(mace_calc, "models", None)
-    if isinstance(models, (list, tuple)) or (
-        torch is not None and isinstance(models, torch.nn.ModuleList)
-    ):
-        return list(models)
-    return None
+    return list(models) if models is not None and is_model_sequence(models) else None
 
 
 def is_mace_committee_calculator(calculator: Calculator) -> bool:

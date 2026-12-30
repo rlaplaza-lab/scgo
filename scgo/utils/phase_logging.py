@@ -217,11 +217,13 @@ class InitDiagnosticsCollector:
         self._lock = threading.Lock()
         self._instance_fallbacks: list[tuple[str, str]] = []
         self._instance_placement_failures: list[tuple[str, str]] = []
+        self._instance_seed_failures: list[tuple[str, str]] = []
 
     def clear_instance(self) -> None:
         with self._lock:
             self._instance_fallbacks.clear()
             self._instance_placement_failures.clear()
+            self._instance_seed_failures.clear()
 
     def record_fallback_instance(self, used_strategy: str, from_strategy: str) -> None:
         with self._lock:
@@ -232,6 +234,29 @@ class InitDiagnosticsCollector:
     ) -> None:
         with self._lock:
             self._instance_placement_failures.append((compact_line, detail_msg))
+
+    def record_seed_failure_instance(self, formula: str, reason: str) -> None:
+        with self._lock:
+            self._instance_seed_failures.append((formula, reason))
+
+    def emit_seed_failures_instance(self, logger: Logger) -> None:
+        """Emit one INFO rollup for recorded seed-sampling failures and clear them."""
+        with self._lock:
+            failures = list(self._instance_seed_failures)
+            self._instance_seed_failures.clear()
+        if not failures:
+            return
+        by_reason: dict[str, int] = {}
+        for _formula, reason in failures:
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+        summary = ", ".join(
+            f"{reason}x{cnt}" for reason, cnt in sorted(by_reason.items())
+        )
+        logger.info(
+            "Seed sampling: %d attempt(s) fell back (%s)",
+            len(failures),
+            summary,
+        )
 
     def emit_instance(
         self,
@@ -307,6 +332,14 @@ class InitDiagnosticsCollector:
     @classmethod
     def record_placement_failure(cls, compact_line: str, detail_msg: str) -> None:
         cls._current().record_placement_failure_instance(compact_line, detail_msg)
+
+    @classmethod
+    def record_seed_failure(cls, formula: str, reason: str) -> None:
+        cls._current().record_seed_failure_instance(formula, reason)
+
+    @classmethod
+    def emit_seed_failures(cls, logger: Logger) -> None:
+        cls._current().emit_seed_failures_instance(logger)
 
     @classmethod
     def fallback_records(cls) -> list[tuple[str, str]]:

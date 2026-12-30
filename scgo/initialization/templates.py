@@ -67,15 +67,16 @@ from .geometry_helpers import (
     _identify_safe_removal_candidates,
     _place_hull_batch_round,
     _set_cubic_cell_and_center,
-    _validate_cluster_defaults,
     _verify_exact_composition,
     feasible_isotropic_scale,
     get_covalent_radius,
     mark_validation_complete,
     reorder_cluster_to_composition,
     resolve_cluster_extent,
+    should_check_connectivity,
     try_convex_hull,
     validate_cluster,
+    validate_cluster_structure,
 )
 from .initialization_config import (
     BLMIN_RATIO_DEFAULT,
@@ -85,7 +86,6 @@ from .initialization_config import (
     MAGIC_NUMBER_TOLERANCE,
     MAGIC_NUMBERS,
     OCTA_SIZE_TO_PARAMS,
-    PLACEMENT_RADIUS_SCALING_DEFAULT,
     TEMPLATE_NN_COORDINATION_FACTOR,
 )
 from .random_spherical import grow_from_seed
@@ -438,10 +438,11 @@ def remove_atoms_from_vertices(
             # and removing an atom cannot introduce new clashes.
             if len(indices_to_drop) == 1:
                 return cand_cluster, ""
-            ok_v, err_v = _validate_cluster_defaults(
+            ok_v, err_v = validate_cluster_structure(
                 cand_cluster,
                 min_distance_factor,
                 connectivity_factor,
+                check_connectivity=should_check_connectivity(cand_cluster),
             )
             return (cand_cluster if ok_v else None), (err_v or "")
 
@@ -578,10 +579,11 @@ def grow_template_via_facets(
         current.extend(Atoms(symbols=[lead_symbol] * placed_count, positions=accepted))
         to_add = to_add[placed_count:]
 
-        is_valid, err = _validate_cluster_defaults(
+        is_valid, err = validate_cluster_structure(
             current,
             min_distance_factor,
             connectivity_factor,
+            check_connectivity=should_check_connectivity(current),
         )
         if not is_valid:
             logger.debug(
@@ -849,7 +851,7 @@ def _adjust_template_to_target(
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     cell_side: float | None = None,
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
+    placement_radius_scaling: float = BOND_LENGTH_SCALE,
     *,
     allow_shrink_refusal: bool = False,
     max_removal_attempts: int = 1,
@@ -1377,7 +1379,8 @@ def _find_valid_template_types(
         deterministic_rng = np.random.default_rng(n_atoms)
         valid_types: list[str] = []
         allow_exact_fast_path = (
-            n_atoms <= 1 or mdf <= min_connectivity_scale(cf, test_composition) + 1e-9
+            n_atoms <= 1
+            or mdf <= 0.85 * min_connectivity_scale(cf, test_composition) + 1e-9
         )
         for template_type in sorted(_TEMPLATE_GENERATORS.keys()):
             gen_func: Callable[..., Atoms | None] = _TEMPLATE_GENERATORS[template_type]
@@ -1400,7 +1403,12 @@ def _find_valid_template_types(
                 )
                 if result is not None and len(result) == n_atoms:
                     if not allow_exact_fast_path:
-                        ok_v, _ = _validate_cluster_defaults(result, mdf, cf)
+                        ok_v, _ = validate_cluster_structure(
+                            result,
+                            mdf,
+                            cf,
+                            check_connectivity=should_check_connectivity(result),
+                        )
                         if not ok_v:
                             continue
                     valid_types.append(template_type)
@@ -1475,7 +1483,7 @@ def _generate_template_with_atom_adjustment(
     composition: list[str],
     rng: np.random.Generator,
     cell_side: float | None = None,
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
+    placement_radius_scaling: float = BOND_LENGTH_SCALE,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
@@ -1662,7 +1670,7 @@ def generate_template_matches(
     n_atoms: int,
     rng: np.random.Generator | None = None,
     cell_side: float | None = None,
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
+    placement_radius_scaling: float = BOND_LENGTH_SCALE,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,

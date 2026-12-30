@@ -684,28 +684,17 @@ def _planar_periodic_setup(
 
 
 def _planar_hollow_sites(
-    layer: Atoms,
-    *,
-    surface_normal_axis: int,
-    _pos: np.ndarray | None = None,
-    _setup: _PlanarPeriodicSetup | None = None,
-    _vor: Voronoi | None = None,
+    pos: np.ndarray,
+    setup: _PlanarPeriodicSetup,
+    vor: Voronoi,
+    axis: int,
 ) -> list[SurfaceSiteCandidate]:
     """Hollow (3-fold/4-fold/6-fold) adsorption sites for a flat slab layer via Voronoi."""
-    axis = validate_surface_normal_axis(int(surface_normal_axis))
     out: list[SurfaceSiteCandidate] = []
-    pos = np.asarray(layer.get_positions(), dtype=float) if _pos is None else _pos
-    if len(pos) == 0:
-        return out
-    setup = _planar_periodic_setup(layer, pos, axis) if _setup is None else _setup
-    if not setup.periodic and len(pos) < 4:
+    if len(pos) == 0 or (not setup.periodic and len(pos) < 4):
         return out
 
     try:
-        vor_pts = (
-            setup.tiled if (setup.periodic and setup.tiled is not None) else setup.proj
-        )
-        vor = Voronoi(vor_pts) if _vor is None else _vor
         vertices, vertices_query, kept_frac = setup.filter_voronoi_vertices(vor)
     except QhullError as exc:
         logger.debug("Planar hollow Voronoi failed (%s); skipping hollow sites", exc)
@@ -910,9 +899,8 @@ def planar_layer_site_candidates(
             )
         )
 
-    out["facet"] = _planar_hollow_sites(
-        layer, surface_normal_axis=axis, _pos=pos, _setup=setup, _vor=vor_shared
-    )
+    if vor_shared is not None:
+        out["facet"] = _planar_hollow_sites(pos, setup, vor_shared, axis)
     return out
 
 

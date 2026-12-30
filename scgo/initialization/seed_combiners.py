@@ -33,9 +33,8 @@ from .geometry_helpers import (
 )
 from .initialization_config import (
     BLMIN_RATIO_DEFAULT,
+    BOND_LENGTH_SCALE,
     CONNECTIVITY_FACTOR,
-    PLACEMENT_RADIUS_SCALING_DEFAULT,
-    SEED_CLASH_FACTOR,
 )
 from .random_spherical import grow_from_seed
 
@@ -84,7 +83,8 @@ def _ray_cast_dock_seed(
     u = np.einsum("ijk,k->ij", delta, n_hat)
     perp_sq = np.maximum(0.0, np.sum(delta * delta, axis=2) - u * u)
 
-    t_ceil = ray_sphere_contact_max(u, perp_sq, d_bond * d_bond)
+    bond_sq = d_bond * d_bond
+    t_ceil = ray_sphere_contact_max(u, perp_sq, bond_sq)
     if t_ceil is None:
         return None
     t_floor_opt = ray_sphere_contact_max(u, perp_sq, d_min * d_min, strict=True)
@@ -92,22 +92,32 @@ def _ray_cast_dock_seed(
     if t_floor > t_ceil + 1e-9:
         return None
     t_eq_opt = ray_sphere_contact_max(u, perp_sq, d_target * d_target)
-    t_eq = (
-        t_eq_opt
-        if t_eq_opt is not None
-        else 0.5 * (max(t_floor, t_ceil - 0.25) + t_ceil)
-    )
 
-    if np.isfinite(t_floor):
-        margin = min(1e-4, 0.25 * max(0.0, t_ceil - t_floor))
-        t_star = float(np.clip(t_eq, t_floor + margin, t_ceil - margin))
+    if t_eq_opt is not None:
+        if np.isfinite(t_floor):
+            margin = min(1e-4, 0.25 * max(0.0, t_ceil - t_floor))
+            t_star = float(np.clip(t_eq_opt, t_floor + margin, t_ceil - margin))
+        else:
+            t_star = min(t_eq_opt, t_ceil - 1e-4)
     else:
-        t_star = min(t_eq, t_ceil - 1e-4)
+        # Grazing contact: every pair misses d_target, so use the midpoint u[idx_ceil]
+        # of the pair attaining t_ceil rather than stepping a fixed offset below t_ceil.
+        t_bond = np.where(
+            perp_sq <= bond_sq,
+            u + np.sqrt(np.maximum(0.0, bond_sq - perp_sq)),
+            -np.inf,
+        )
+        idx_ceil = np.unravel_index(int(np.argmax(t_bond)), t_bond.shape)
+        u_ceil = float(u[idx_ceil])
+        if np.isfinite(t_floor):
+            margin = min(1e-4, 0.25 * max(0.0, t_ceil - t_floor))
+            hi = max(u_ceil, t_ceil - margin)
+            t_star = float(np.clip(u_ceil, t_floor + margin, hi))
+        else:
+            t_star = float(np.clip(u_ceil, u_ceil, t_ceil))
 
     dist_sq = perp_sq + (u - t_star) ** 2
-    if bool(np.any(dist_sq < d_min * d_min)) or not bool(
-        np.any(dist_sq <= d_bond * d_bond)
-    ):
+    if bool(np.any(dist_sq < d_min * d_min)) or not bool(np.any(dist_sq <= bond_sq)):
         return None
     cand.translate(t_star * n_hat)
     return cand
@@ -117,10 +127,10 @@ def combine_seeds(
     seeds: list[Atoms],
     cell_side: float,
     rng: np.random.Generator,
-    separation_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
+    separation_scaling: float = BOND_LENGTH_SCALE,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    min_distance_factor: float = SEED_CLASH_FACTOR,
+    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     *,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
@@ -220,8 +230,8 @@ def combine_and_grow(
     target_composition: list[str],
     cell_side: float,
     rng: np.random.Generator,
-    vdw_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
-    min_distance_factor: float = SEED_CLASH_FACTOR,
+    vdw_scaling: float = BOND_LENGTH_SCALE,
+    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     *,

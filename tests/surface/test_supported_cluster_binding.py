@@ -15,7 +15,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import get_covalent_radius
 from scgo.metadata.atoms import set_tags
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
-from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
+from scgo.surface.deposition import slab_surface_extreme
 from scgo.surface.layers import slab_exposed_top_layer_indices
 from scgo.surface.presets import make_graphite_surface_config
 from scgo.surface.validation import (
@@ -32,6 +32,7 @@ from scgo.system_types import (
     validate_mobile_symbols_match_adsorbate_definition,
     validate_structure_for_system_type,
 )
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 from scgo.utils.geometry_math import pairwise_distances
 from tests.helpers import build_pt111_slab, make_pt111_surface_config
 
@@ -47,7 +48,7 @@ def _combined_with_mobile(pt_slab: Atoms, mobile_positions: list[list[float]]) -
         cell=pt_slab.cell,
         pbc=pt_slab.pbc,
     )
-    return combine_slab_adsorbate(pt_slab, ads)
+    return concatenate_inherit_cell_pbc(pt_slab, ads)
 
 
 def _combined_core_ads_mobile(
@@ -66,7 +67,7 @@ def _combined_core_ads_mobile(
         cell=pt_slab.cell,
         pbc=pt_slab.pbc,
     )
-    return combine_slab_adsorbate(pt_slab, mobile)
+    return concatenate_inherit_cell_pbc(pt_slab, mobile)
 
 
 def _top_xy(pt_slab: Atoms) -> np.ndarray:
@@ -310,7 +311,7 @@ def test_contact_with_buried_slab_atom_is_rejected_in_both_paths() -> None:
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    combined = combine_slab_adsorbate(slab, mobile)
+    combined = concatenate_inherit_cell_pbc(slab, mobile)
 
     ok_strict, msg_strict = validate_supported_cluster_deposit(
         combined,
@@ -354,7 +355,7 @@ def test_two_and_three_atom_disconnected_mobile_share_one_message() -> None:
     messages = []
     for mobile in (two, three):
         ok, msg = validate_supported_cluster_deposit(
-            combine_slab_adsorbate(slab, mobile),
+            concatenate_inherit_cell_pbc(slab, mobile),
             len(slab),
             surface_normal_axis=2,
             use_mic=False,
@@ -512,7 +513,7 @@ def test_mobile_touch_slab_mic_non_orthogonal_and_unwrapped(
         shifted_slab.get_positions() - 2.0 * cell[0] + 5.0 * cell[1]
     )
     mobile = Atoms("Pt", positions=[unwrapped_mob_pos], cell=slab.cell, pbc=slab.pbc)
-    combined = combine_slab_adsorbate(shifted_slab, mobile)
+    combined = concatenate_inherit_cell_pbc(shifted_slab, mobile)
     assert _assert_mobile_touch_matches_bruteforce(combined, len(shifted_slab), cf=1.25)
 
 
@@ -534,7 +535,7 @@ def test_validation_edge_cases_n_slab_empty_top_and_stored_mobile_metadata() -> 
                 "n_core_atoms": -1,
                 "n_adsorbate_fragment_atoms": 1,
             },
-            "non-negative",
+            "n_core_atoms >= 0",
         ),
         (
             {
@@ -584,7 +585,7 @@ def test_validate_supported_cluster_deposit_exempts_intra_fragment_rigid_n2(
         cell=pt_slab_small.cell,
         pbc=pt_slab_small.pbc,
     )
-    combined = combine_slab_adsorbate(pt_slab_small, n2_mobile)
+    combined = concatenate_inherit_cell_pbc(pt_slab_small, n2_mobile)
     ok, msg = validate_supported_cluster_deposit(
         combined,
         len(pt_slab_small),
@@ -623,7 +624,9 @@ def test_validate_surface_config_slab_prefix_matrix(
     slab = cfg.slab
     ads = Atoms("Au", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
     if mode == "valid":
-        validate_surface_config_slab_prefix(combine_slab_adsorbate(slab, ads), cfg)
+        validate_surface_config_slab_prefix(
+            concatenate_inherit_cell_pbc(slab, ads), cfg
+        )
     else:
         bad = (
             ads + slab.copy()
@@ -646,7 +649,7 @@ def test_attach_slab_constraints_from_surface_config_validates_first() -> None:
 def test_validate_stored_slab_adsorbate_metadata_with_json() -> None:
     slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=(True, True, False))
     ads = Atoms("Cu", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
-    combined = combine_slab_adsorbate(slab, ads)
+    combined = concatenate_inherit_cell_pbc(slab, ads)
     syms = slab.get_chemical_symbols()
     set_tags(
         combined,
@@ -664,16 +667,17 @@ def test_validate_stored_slab_adsorbate_metadata_with_json() -> None:
         validate_stored_slab_adsorbate_metadata(combined2)
 
 
-def test_validate_stored_slab_adsorbate_metadata_skips_without_json() -> None:
+def test_validate_stored_slab_adsorbate_metadata_fails_closed_without_json() -> None:
     slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=(True, True, False))
     ads = Atoms("Cu", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
-    combined = combine_slab_adsorbate(slab, ads)
+    combined = concatenate_inherit_cell_pbc(slab, ads)
     set_tags(
         combined,
         n_slab_atoms=len(slab),
         system_type="surface_cluster_adsorbate",
     )
-    validate_stored_slab_adsorbate_metadata(combined)
+    with pytest.raises(SCGOValidationError, match="slab_chemical_symbols_json"):
+        validate_stored_slab_adsorbate_metadata(combined)
 
 
 def test_metadata_validation_keeps_adsorbate_order_for_pt5_two_oh() -> None:
@@ -694,7 +698,7 @@ def test_metadata_validation_keeps_adsorbate_order_for_pt5_two_oh() -> None:
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    combined = combine_slab_adsorbate(slab, ads)
+    combined = concatenate_inherit_cell_pbc(slab, ads)
     set_tags(
         combined,
         n_slab_atoms=len(slab),
@@ -763,7 +767,7 @@ def test_validate_mobile_symbols_match_matrix(
             cell=slab.get_cell(),
             pbc=slab.get_pbc(),
         )
-        atoms, n_s = combine_slab_adsorbate(slab, mobile), len(slab)
+        atoms, n_s = concatenate_inherit_cell_pbc(slab, mobile), len(slab)
     else:
         atoms = Atoms(
             formula,
@@ -932,7 +936,7 @@ def test_physisorbed_adsorbate_only_vs_detached_ads_on_vdw_slab() -> None:
         pbc=slab.pbc,
     )
     ok_ads_only, msg_ads_only = validate_supported_cluster_deposit(
-        combine_slab_adsorbate(slab, ads_only_mobile),
+        concatenate_inherit_cell_pbc(slab, ads_only_mobile),
         n_slab,
         surface_normal_axis=2,
         use_mic=True,
@@ -957,7 +961,7 @@ def test_physisorbed_adsorbate_only_vs_detached_ads_on_vdw_slab() -> None:
         pbc=slab.pbc,
     )
     ok_detached, msg_detached = validate_supported_cluster_deposit(
-        combine_slab_adsorbate(slab, core_and_detached_ads),
+        concatenate_inherit_cell_pbc(slab, core_and_detached_ads),
         n_slab,
         surface_normal_axis=2,
         use_mic=True,
@@ -985,7 +989,7 @@ def test_check_mobile_self_clash_rejects_malformed_fragment_lengths(
         cell=pt_slab_small.cell,
         pbc=pt_slab_small.pbc,
     )
-    combined = combine_slab_adsorbate(pt_slab_small, oh_mobile)
+    combined = concatenate_inherit_cell_pbc(pt_slab_small, oh_mobile)
     ok, msg = validate_supported_cluster_deposit(
         combined,
         len(pt_slab_small),

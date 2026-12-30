@@ -16,16 +16,12 @@ from scgo.cluster_adsorbate.sites import (
 )
 from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
 from scgo.surface.deposition import (
-    combine_slab_adsorbate,
     exposed_deposited_core_sites,
     outward_slab_site_candidates,
     slab_surface_layer,
     unwrap_core_for_hull_sites,
 )
-from scgo.utils.combine_atoms import (
-    concatenate_inherit_cell_pbc as combine_core_adsorbate,
-)
-from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc, copy_atoms
 
 
 class FragmentRepositionMutation(_FragmentMutation):
@@ -66,7 +62,7 @@ class FragmentRepositionMutation(_FragmentMutation):
             else None
         )
         clash_target = (
-            combine_core_adsorbate(slab, clash_mobile)
+            concatenate_inherit_cell_pbc(slab, clash_mobile)
             if len(slab) > 0
             else clash_mobile
         )
@@ -115,7 +111,7 @@ class FragmentRepositionMutation(_FragmentMutation):
         stacking_cutoff: float | None = None
         if is_surface and is_slab_target:
             slab_ref = (
-                combine_slab_adsorbate(slab, metal_core)
+                concatenate_inherit_cell_pbc(slab, metal_core)
                 if len(slab) > 0
                 else metal_core
             )
@@ -180,7 +176,7 @@ class FragmentRepositionMutation(_FragmentMutation):
         ):
             return None
         combined = (
-            combine_slab_adsorbate(slab, new_mobile)
+            concatenate_inherit_cell_pbc(slab, new_mobile)
             if len(slab) > 0
             else copy_atoms(new_mobile)
         )

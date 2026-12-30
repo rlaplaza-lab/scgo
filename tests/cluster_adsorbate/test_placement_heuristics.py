@@ -440,9 +440,11 @@ def test_fragment_reposition_placement_config_propagates_connectivity_factor() -
         adsorbate_definition=ads_def,
         rng=default_rng(0),
     )
+    from typing import Any, cast
+
     from scgo.system_types.connectivity_factor import normalize_connectivity_factor
 
-    op.connectivity_factor = 1.55
+    cast(Any, op).connectivity_factor = 1.55
     cfg = op._placement_config()
     cf = normalize_connectivity_factor(cfg.structure_connectivity_factor)
     assert cf.global_factor == pytest.approx(1.55)

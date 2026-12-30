@@ -16,6 +16,8 @@ from scgo.cluster_adsorbate.config import (
 )
 from scgo.cluster_adsorbate.helpers import (
     resolve_fragment_local_anchor_and_bond_axis,
+    validate_anchor_index,
+    validate_bond_axis,
 )
 from scgo.cluster_adsorbate.sites import (
     SiteType,
@@ -44,9 +46,7 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
     pair_bond_threshold,
 )
-from scgo.utils.combine_atoms import (
-    concatenate_inherit_cell_pbc as combine_core_adsorbate,
-)
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 from scgo.utils.geometry_math import (
     atoms_has_periodic_cell,
     find_mic_fast,
@@ -437,10 +437,10 @@ def _bonded_substituents(
     | NormalizedConnectivityFactor
     | None = None,
 ) -> list[int]:
-    if not (0 <= anchor_index < len(fragment)):
+    anchor_int = validate_anchor_index(anchor_index, label="anchor_index")
+    if anchor_int >= len(fragment):
         raise SCGOValidationError(
-            f"anchor_index={anchor_index} invalid for fragment with "
-            f"{len(fragment)} atoms"
+            f"anchor_index={anchor_int} invalid for fragment with {len(fragment)} atoms"
         )
     if len(fragment) < 2:
         return []
@@ -448,14 +448,14 @@ def _bonded_substituents(
     symbols = fragment.get_chemical_symbols()
     positions = fragment.get_positions()
     radii = covalent_radii_array(symbols)
-    dists = np.linalg.norm(positions - positions[anchor_index], axis=1)
+    dists = np.linalg.norm(positions - positions[anchor_int], axis=1)
     thresholds = bond_thresholds_to_atom(
-        radii, symbols, float(radii[anchor_index]), symbols[anchor_index], spec
+        radii, symbols, float(radii[anchor_int]), symbols[anchor_int], spec
     )
     return [
         int(i)
         for i in range(len(symbols))
-        if i != anchor_index and float(dists[i]) <= float(thresholds[i])
+        if i != anchor_int and float(dists[i]) <= float(thresholds[i])
     ]
 
 
@@ -610,8 +610,7 @@ def _score_trial_spins(
     clash_positions: np.ndarray,
     req_base: np.ndarray,
     req_hard: np.ndarray,
-    req_validate: np.ndarray | None,
-    blmin_ratio: float,
+    eff_hard_ratio: float,
     forbid_pos: np.ndarray | None,
     forbid_thresholds: np.ndarray | None,
     forbid_clash_idx: slice | np.ndarray | None,
@@ -672,11 +671,9 @@ def _score_trial_spins(
             continue
         if bool(np.any(distances < req_hard)):
             continue
-        if req_validate is not None and bool(np.any(distances < req_validate)):
-            continue
         score = (
             0.0
-            if blmin_ratio == 1.0
+            if eff_hard_ratio >= 1.0
             else float(np.maximum(req_base - distances, 0.0).sum())
         )
         if best_entry is None or score < best_entry[0]:
@@ -731,17 +728,19 @@ def place_fragment_on_cluster(
     n_frag = len(fragment_template)
     if n_frag == 0:
         raise SCGOValidationError("fragment_template must contain at least one atom")
-    if not (0 <= anchor_index < n_frag):
+    anchor_index = validate_anchor_index(anchor_index, label="anchor_index")
+    if anchor_index >= n_frag:
         raise SCGOValidationError(
             f"anchor_index={anchor_index} invalid for fragment with {n_frag} atoms"
         )
     outward_vec: np.ndarray | None = None
     if bond_axis is not None:
-        i, j = bond_axis
-        if not (0 <= i < n_frag and 0 <= j < n_frag) or i == j:
+        i, j = validate_bond_axis(bond_axis, label="bond_axis")
+        if i >= n_frag or j >= n_frag:
             raise SCGOValidationError(
-                f"bond_axis={bond_axis} invalid for this fragment"
+                f"bond_axis={bond_axis} invalid for fragment with {n_frag} atoms"
             )
+        bond_axis = (i, j)
     elif n_frag > 1:
         bond_axis, outward_vec = _infer_fragment_orientation(
             fragment_template, anchor_index, config.structure_connectivity_factor
@@ -810,16 +809,12 @@ def place_fragment_on_cluster(
 
     blmin_ratio = config.effective_blmin_ratio
     min_dist_factor = config.effective_min_distance_factor
-    req_hard = req_base if blmin_ratio == 1.0 else req_base * blmin_ratio
-    req_validate = (
-        req_base * min_dist_factor
-        if (
-            config.validate_combined_structure
-            and config.structure_check_clashes
-            and min_dist_factor > blmin_ratio
-        )
-        else None
+    eff_hard_ratio = (
+        max(blmin_ratio, min_dist_factor)
+        if (config.validate_combined_structure and config.structure_check_clashes)
+        else blmin_ratio
     )
+    req_hard = req_base if eff_hard_ratio == 1.0 else req_base * eff_hard_ratio
 
     cell_source = (
         clash_target
@@ -880,7 +875,7 @@ def place_fragment_on_cluster(
             and not uses_surface
             and config.structure_check_connectivity
         ):
-            trial_combined = combine_core_adsorbate(clash_target, frag)
+            trial_combined = concatenate_inherit_cell_pbc(clash_target, frag)
             if should_check_connectivity(trial_combined, uses_surface=False):
                 # _score_trial_spins already screened all frag-vs-clash_target pairs
                 # against max(blmin_ratio, min_dist_factor), so skip redundant clash scan.
@@ -952,8 +947,7 @@ def place_fragment_on_cluster(
                     clash_positions=clash_positions,
                     req_base=req_base,
                     req_hard=req_hard,
-                    req_validate=req_validate,
-                    blmin_ratio=blmin_ratio,
+                    eff_hard_ratio=eff_hard_ratio,
                     forbid_pos=forbid_pos,
                     forbid_thresholds=forbid_thresholds,
                     forbid_clash_idx=forbid_clash_idx,

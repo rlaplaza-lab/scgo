@@ -20,7 +20,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.system_types import resolve_neb_mic, resolve_structure_mic
+from scgo.system_types import resolve_structure_mic, uses_surface
 from scgo.utils.comparators import (
     _SORTED_DIST_FP_ATTR_KEY,
     ComparatorBlocks,
@@ -72,15 +72,15 @@ def test_pure_comparator_mic_false_does_not_fold_under_pbc() -> None:
 def test_resolve_structure_mic_gas_vs_surface() -> None:
     assert resolve_structure_mic("gas_cluster") is False
     assert resolve_structure_mic("gas_cluster_adsorbate") is False
-    assert resolve_neb_mic("gas_cluster") is False
-    assert resolve_neb_mic("gas_cluster_adsorbate") is False
+    assert uses_surface("gas_cluster") is False
+    assert uses_surface("gas_cluster_adsorbate") is False
 
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cfg_on = SurfaceSystemConfig(slab=slab)
     assert cfg_on.comparator_use_mic is True
     assert resolve_structure_mic("surface_cluster", cfg_on) is True
-    assert resolve_neb_mic("surface_cluster") is True
-    assert resolve_neb_mic("surface_cluster_adsorbate") is True
+    assert uses_surface("surface_cluster") is True
+    assert uses_surface("surface_cluster_adsorbate") is True
 
     cfg_off = SurfaceSystemConfig(slab=slab, comparator_use_mic=False)
     assert resolve_structure_mic("surface_cluster", cfg_off) is False
@@ -484,12 +484,14 @@ def test_heteronuclear_gas_cluster_comparator_detects_cross_element_moves(
     min_max_diff: float,
 ) -> None:
     """Non-block production comparator distinguishes heteronuclear geometries (F1)."""
-    from scgo.algorithms.search_context import resolve_run_uniqueness_comparator
+    import logging
+
+    from scgo.algorithms.search_context import build_comparator_and_diversity
 
     a1 = Atoms(formula, positions=positions)
-    comp, _settings, blocks = resolve_run_uniqueness_comparator(
+    comp, div_scorer = build_comparator_and_diversity(
+        atoms=a1,
         system_type="gas_cluster",
-        n_atoms=len(a1),
         surface_config=None,
         adsorbate_definition=None,
         comparator_tol=0.05,
@@ -497,11 +499,17 @@ def test_heteronuclear_gas_cluster_comparator_detects_cross_element_moves(
         comparator_component_weights=None,
         comparator_cross_weight=1.0,
         comparator_n_top=None,
-        effective_n_top=len(a1),
-        mic=False,
-        symbols=a1.get_chemical_symbols(),
+        n_top_default=len(a1),
+        mobile_composition=a1.get_chemical_symbols(),
+        fitness_strategy="low_energy",
+        diversity_reference_db=None,
+        diversity_max_references=10,
+        output_dir=".",
+        verbosity=0,
+        logger=logging.getLogger(__name__),
     )
-    assert blocks is None
+    assert div_scorer is None
+    assert comp.blocks is None
     a2 = a1.copy()
     for atom_idx, axis, val in moves:
         a2.positions[atom_idx, axis] = val

@@ -358,6 +358,7 @@ def _slab_pt_adsorbate_pair(
             run_id="run_test",
             system_type="surface_cluster",
             n_slab_atoms=n_slab,
+            slab_chemical_symbols_json=list(slab.get_chemical_symbols()),
             raw_score=0.0,
         )
     return ref, wrapped, n_slab
@@ -1667,7 +1668,7 @@ def test_validation_workdir_consistent_between_emt_and_fileio(
 
 def test_prune_stale_final_xyz_escapes_glob_metacharacters(tmp_path: Path) -> None:
     """Shared stale-XYZ pruning escapes brackets for both minima and TS outputs."""
-    from scgo.ts_search.transition_state_io import _prune_stale_final_ts_xyz
+    from scgo.utils.output_paths import prune_stale_xyz_files
 
     target_stale = tmp_path / "Pt2_[a]_minimum_01.xyz"
     unrelated = tmp_path / "Pt2_a_minimum_01.xyz"
@@ -1677,7 +1678,7 @@ def test_prune_stale_final_xyz_escapes_glob_metacharacters(tmp_path: Path) -> No
         p.write_text("x", encoding="utf-8")
 
     main_mod._prune_stale_final_xyz(tmp_path, "Pt2_[a]", keep=set())
-    _prune_stale_final_ts_xyz(tmp_path, "Pt2_[a]", keep=set())
+    prune_stale_xyz_files(tmp_path, "Pt2_[a]_ts_", "*.xyz", keep=set())
     assert not target_stale.exists() and not ts_stale.exists()
     assert unrelated.exists() and ts_unrelated.exists()
 

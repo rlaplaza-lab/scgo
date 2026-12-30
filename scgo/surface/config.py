@@ -8,7 +8,10 @@ from dataclasses import dataclass
 import numpy as np
 from ase import Atoms
 
-from scgo.constants import DEFAULT_MAX_HIERARCHICAL_ATTEMPTS
+from scgo.constants import (
+    DEFAULT_CLUSTER_INIT_VACUUM_A,
+    DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
+)
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -128,7 +131,7 @@ class SurfaceSystemConfig:
     n_fix_bottom_slab_layers: int | None = None
     n_relax_top_slab_layers: int | None = None
     comparator_use_mic: bool = True
-    cluster_init_vacuum: float = 8.0
+    cluster_init_vacuum: float = DEFAULT_CLUSTER_INIT_VACUUM_A
     init_mode: str = "smart"
     max_placement_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS
     structure_connectivity_factor: (

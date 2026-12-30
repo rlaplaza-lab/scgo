@@ -56,6 +56,7 @@ from scgo.initialization._batch_runner import (
     validate_fixed_core_symbols,
 )
 from scgo.initialization.atomic_radii import (
+    blmin_matrix,
     covalent_radii_array,
     covalent_surface_layer_thickness,
 )
@@ -68,20 +69,16 @@ from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
 )
-from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.surface.layers import _slab_in_plane_geometry, slab_exposed_top_layer_indices
 from scgo.surface.validation import (
     _detect_vdw_layered_slab,
-    effective_deposit_validation_policy,
     resolve_slab_stacking_cutoff,
     validate_supported_cluster_deposit,
 )
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     NormalizedConnectivityFactor,
-    StructureValidationPolicy,
-    as_adsorbate_definition,
     normalize_connectivity_factor,
     resolve_adsorbate_fragments,
     resolve_connectivity_factor,
@@ -306,32 +303,33 @@ def _blmin_vs_clash_floor(
     )
 
 
-def _validate_deposited_mobile(
-    combined: Atoms,
-    slab: Atoms,
+def _prescreen_deposited_mobile_clashes(
     mobile_nums: np.ndarray,
     mobile_pos: np.ndarray,
+    slab_cell: Any,
+    slab_in_plane_pbc: np.ndarray,
     blmin: dict,
     slab_checker: Any,
     self_mask_pair: tuple[np.ndarray, np.ndarray] | None,
     *,
-    config: SurfaceSystemConfig,
-    connectivity_factor: NormalizedConnectivityFactor,
-    n_core_mobile: int | None,
-    adsorbate_fragment_lengths: list[int] | None,
-    slab_stacking_cutoff_a: float | None,
+    n_mobile_total: int,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
-    slab_context: _SlabDepositionContext | None = None,
-    validation: StructureValidationPolicy | None = None,
-    reject_label: str = "deposited structure",
-) -> bool:
-    """Check slab/self clashes and supported-cluster deposit validity."""
+    blmin_floor_info: tuple[bool, bool] | None = None,
+) -> tuple[bool, bool]:
+    """Pre-screen slab and mobile self clashes before constructing combined ``Atoms``.
+
+    Returns ``(passed, screened_full_mobile)``.
+    """
     if slab_checker is not None and slab_checker.is_too_close(mobile_nums, mobile_pos):
-        return False
+        return False, False
     screened_full_mobile = False
     if blmin and len(mobile_nums) > 1:
-        has_stricter, covers_all = _blmin_vs_clash_floor(
-            mobile_nums, blmin, min_distance_factor=min_distance_factor
+        has_stricter, covers_all = (
+            blmin_floor_info
+            if blmin_floor_info is not None
+            else _blmin_vs_clash_floor(
+                mobile_nums, blmin, min_distance_factor=min_distance_factor
+            )
         )
         if has_stricter:
             skip_mask = self_mask_pair[1] if self_mask_pair is not None else None
@@ -339,39 +337,55 @@ def _validate_deposited_mobile(
             if mobile_self_clash_arrays(
                 mobile_nums,
                 mobile_pos,
-                in_plane_pbc_mask(
-                    slab.get_cell(), slab.get_pbc(), config.surface_normal_axis
-                ),
-                slab.get_cell(),
+                slab_in_plane_pbc,
+                slab_cell,
                 blmin,
                 skip_mask=skip_mask,
                 tags=tags,
             ):
-                return False
+                return False, False
             if (
                 self_mask_pair is None
-                and len(mobile_nums) == len(combined) - len(slab)
+                and len(mobile_nums) == n_mobile_total
                 and covers_all
             ):
                 screened_full_mobile = True
-    elif len(combined) - len(slab) <= 1:
+    elif n_mobile_total <= 1:
         screened_full_mobile = True
+    return True, screened_full_mobile
+
+
+def _validate_deposited_combined(
+    combined: Atoms,
+    n_slab: int,
+    *,
+    config: SurfaceSystemConfig,
+    use_mic: bool,
+    connectivity_factor: NormalizedConnectivityFactor,
+    n_core_mobile: int | None,
+    adsorbate_fragment_lengths: list[int] | None,
+    slab_stacking_cutoff_a: float | None,
+    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
+    slab_context: _SlabDepositionContext | None = None,
+    skip_mobile_self_clash: bool = False,
+    reject_label: str = "deposited structure",
+) -> bool:
+    """Run supported-cluster deposit validation on a pre-screened combined structure."""
     ok, err = validate_supported_cluster_deposit(
         combined,
-        len(slab),
+        n_slab,
         surface_normal_axis=config.surface_normal_axis,
-        use_mic=atoms_has_periodic_cell(slab),
+        use_mic=use_mic,
         min_distance_factor=min_distance_factor,
         connectivity_factor=connectivity_factor,
         n_core_mobile=n_core_mobile,
         adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-        validation=validation,
         slab_stacking_cutoff_a=slab_stacking_cutoff_a,
         layer_cluster_threshold_ang=config.layer_cluster_threshold_ang,
         precomputed_top_slab_idx=(
             slab_context.top_idx if slab_context is not None else None
         ),
-        skip_mobile_self_clash=screened_full_mobile,
+        skip_mobile_self_clash=skip_mobile_self_clash,
     )
     if not ok:
         logger.debug("Rejected %s by supported-cluster check: %s", reject_label, err)
@@ -449,6 +463,7 @@ def _place_adsorbates_on_deposited_core(
         slab_cell, slab.get_pbc(), config.surface_normal_axis
     )
     use_mic = bool(np.any(slab_in_plane_pbc))
+    slab_use_mic = atoms_has_periodic_cell(slab)
     ads_self_mask_pair = (
         _fragment_self_clash_tags_and_mask(fragments, effective_fragment_lengths)
         if blmin
@@ -456,20 +471,28 @@ def _place_adsorbates_on_deposited_core(
     )
     min_dist_factor = ca.effective_min_distance_factor
     core_ads_blmin: np.ndarray | None = None
-    if blmin and len(core_nums) > 0 and fragments:
+    ads_blmin_floor_info: tuple[bool, bool] | None = None
+    if blmin and fragments:
         ads_nums_exp = np.concatenate([f.get_atomic_numbers() for f in fragments])
-        raw_blmin = blmin_matrix(ads_nums_exp, blmin, core_nums)
-        r_ads = covalent_radii_array([chemical_symbols[int(z)] for z in ads_nums_exp])
-        r_core = covalent_radii_array(core_work.get_chemical_symbols())
-        if bool(
-            np.any(
-                raw_blmin
-                > (r_ads[:, None] + r_core[None, :])
-                * effective_clash_factor(min_dist_factor)
-                + 1e-12
+        if len(ads_nums_exp) > 1:
+            ads_blmin_floor_info = _blmin_vs_clash_floor(
+                ads_nums_exp, blmin, min_distance_factor=min_dist_factor
             )
-        ):
-            core_ads_blmin = raw_blmin
+        if len(core_nums) > 0:
+            raw_blmin = blmin_matrix(ads_nums_exp, blmin, core_nums)
+            r_ads = covalent_radii_array(
+                [chemical_symbols[int(z)] for z in ads_nums_exp]
+            )
+            r_core = covalent_radii_array(core_work.get_chemical_symbols())
+            if bool(
+                np.any(
+                    raw_blmin
+                    > (r_ads[:, None] + r_core[None, :])
+                    * effective_clash_factor(min_dist_factor)
+                    + 1e-12
+                )
+            ):
+                core_ads_blmin = raw_blmin
     outer_trials = _bounded_outer_trials(
         max_attempts, _CORE_ADS_MAX_OUTER_TRIALS, "core-adsorbate"
     )
@@ -482,7 +505,7 @@ def _place_adsorbates_on_deposited_core(
             anchor_index=anchor,
             bond_axis=bond_axis,
             site_candidates=exposed_sites,
-            clash_atoms_for=lambda mob: combine_slab_adsorbate(slab, mob),
+            clash_atoms_for=lambda mob: concatenate_inherit_cell_pbc(slab, mob),
             initial_mobile=core_work.copy(),
             combine_mobile=concatenate_inherit_cell_pbc,
             uses_surface=True,
@@ -506,23 +529,34 @@ def _place_adsorbates_on_deposited_core(
             )
             if bool(np.any(d_core < core_ads_blmin)):
                 continue
-        combined = combine_slab_adsorbate(slab, mobile_full)
-        stamp_site_metadata(combined, site_types=site_types)
-        if _validate_deposited_mobile(
-            combined,
-            slab,
+        passed, screened_full = _prescreen_deposited_mobile_clashes(
             ads_nums,
             ads_pos,
+            slab_cell,
+            slab_in_plane_pbc,
             blmin,
             slab_checker,
             ads_self_mask_pair,
+            n_mobile_total=len(mobile_full),
+            min_distance_factor=min_dist_factor,
+            blmin_floor_info=ads_blmin_floor_info,
+        )
+        if not passed:
+            continue
+        combined = concatenate_inherit_cell_pbc(slab, mobile_full)
+        stamp_site_metadata(combined, site_types=site_types)
+        if _validate_deposited_combined(
+            combined,
+            len(slab),
             config=config,
+            use_mic=slab_use_mic,
             connectivity_factor=connectivity_factor,
             n_core_mobile=len(core_work),
             adsorbate_fragment_lengths=effective_fragment_lengths,
             slab_stacking_cutoff_a=slab_stacking_cutoff_a,
             min_distance_factor=min_dist_factor,
             slab_context=slab_context,
+            skip_mobile_self_clash=screened_full,
             reject_label="core-first deposited structure",
         ):
             from scgo.utils.helpers import adsorbate_primary_cell_shift
@@ -644,11 +678,6 @@ def _jittered_in_plane_shift(
     shift[in_plane[0]] = target_pos[in_plane[0]] + offset_scale * np.cos(angle)
     shift[in_plane[1]] = target_pos[in_plane[1]] + offset_scale * np.sin(angle)
     return shift
-
-
-def combine_slab_adsorbate(slab: Atoms, adsorbate: Atoms) -> Atoms:
-    """Concatenate slab and adsorbate; adsorbate cell/pbc are replaced by slab's."""
-    return concatenate_inherit_cell_pbc(slab, adsorbate)
 
 
 @dataclass(frozen=True)
@@ -990,7 +1019,9 @@ def _resolve_deposition_ca_and_cf(
         resolved_ca = replace(
             resolved_ca,
             structure_connectivity_factor=connectivity_factor,
-            max_placement_attempts=config.max_placement_attempts,
+            max_placement_attempts=min(
+                config.max_placement_attempts, resolved_ca.max_placement_attempts
+            ),
         )
     return resolved_ca, connectivity_factor
 
@@ -1090,6 +1121,16 @@ def _deposit_cluster_with_pose_trials(
     )
     slab_cell = slab.get_cell()
     slab_pbc = slab.get_pbc()
+    slab_in_plane_pbc = in_plane_pbc_mask(slab_cell, slab_pbc, axis)
+    slab_use_mic = atoms_has_periodic_cell(slab)
+    n_slab = len(slab)
+    blmin_floor_info = (
+        _blmin_vs_clash_floor(
+            atomic_numbers, blmin, min_distance_factor=min_distance_factor
+        )
+        if (blmin and len(atomic_numbers) > 1)
+        else None
+    )
 
     for attempt in range(config.max_placement_attempts):
         if (
@@ -1118,28 +1159,39 @@ def _deposit_cluster_with_pose_trials(
         )
         if deposited_positions is None:
             continue
+        passed, screened_full = _prescreen_deposited_mobile_clashes(
+            atomic_numbers,
+            deposited_positions,
+            slab_cell,
+            slab_in_plane_pbc,
+            blmin,
+            slab_checker,
+            None,
+            n_mobile_total=len(atomic_numbers),
+            min_distance_factor=min_distance_factor,
+            blmin_floor_info=blmin_floor_info,
+        )
+        if not passed:
+            continue
         deposited_cluster = Atoms(
             numbers=atomic_numbers,
             positions=deposited_positions,
             cell=slab_cell,
             pbc=slab_pbc,
         )
-        combined = combine_slab_adsorbate(slab, deposited_cluster)
-        if not _validate_deposited_mobile(
+        combined = concatenate_inherit_cell_pbc(slab, deposited_cluster)
+        if not _validate_deposited_combined(
             combined,
-            slab,
-            atomic_numbers,
-            deposited_positions,
-            blmin,
-            slab_checker,
-            None,
+            n_slab,
             config=config,
+            use_mic=slab_use_mic,
             connectivity_factor=connectivity_factor,
             n_core_mobile=None,
             adsorbate_fragment_lengths=None,
             slab_stacking_cutoff_a=slab_stacking_cutoff_a,
             min_distance_factor=min_distance_factor,
             slab_context=slab_context,
+            skip_mobile_self_clash=screened_full,
         ):
             continue
         if on_core_accepted is None:
@@ -1182,7 +1234,7 @@ def _validate_fixed_deposited_core(
 
 def _resolve_adsorbate_setup(
     adsorbate_definition: AdsorbateDefinition,
-    adsorbate_fragment_template: AdsorbateFragmentInput | None,
+    adsorbate_fragment_template: AdsorbatesInput | None,
     *,
     context: str,
 ) -> _ResolvedAdsorbateSetup:
@@ -1214,7 +1266,7 @@ def create_deposited_cluster(
     config: SurfaceSystemConfig,
     previous_search_glob: str = DEFAULT_DB_GLOB,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
+    adsorbate_fragment_template: AdsorbatesInput | None = None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
     batch_site_counts: dict[str, int] | None = None,
     *,
@@ -1238,7 +1290,6 @@ def create_deposited_cluster(
     axis = config.surface_normal_axis
     slab_top = slab_surface_extreme(slab, axis, upper=True)
     min_dist_factor = cluster_adsorbate_config.effective_min_distance_factor
-    adsorbate_definition = as_adsorbate_definition(adsorbate_definition)
     if slab_context is None:
         slab_context = _build_slab_deposition_context(
             slab, axis, config, connectivity_factor=connectivity_factor
@@ -1365,11 +1416,6 @@ def create_deposited_cluster(
             if blmin
             else None
         )
-        ads_validation = effective_deposit_validation_policy(
-            StructureValidationPolicy(),
-            n_core_mobile=0,
-            adsorbate_fragment_lengths=ads_setup.effective_fragment_lengths,
-        )
         defect_pools = (
             _precompute_defect_biased_site_pools(
                 slab, empty_core_sites, axis, slab_context
@@ -1378,6 +1424,20 @@ def create_deposited_cluster(
             else None
         )
         slab_cell, slab_pbc = slab.get_cell(), slab.get_pbc()
+        slab_in_plane_pbc = in_plane_pbc_mask(slab_cell, slab_pbc, axis)
+        slab_use_mic = atoms_has_periodic_cell(slab)
+        ads_nums_all = (
+            np.concatenate([f.get_atomic_numbers() for f in ads_setup.fragments])
+            if (blmin and ads_setup.fragments)
+            else np.empty(0, dtype=int)
+        )
+        ads_blmin_floor_info = (
+            _blmin_vs_clash_floor(
+                ads_nums_all, blmin, min_distance_factor=min_dist_factor
+            )
+            if len(ads_nums_all) > 1
+            else None
+        )
 
         def _place_on_slab(
             first_pool: _SitePool | None = None,
@@ -1392,7 +1452,7 @@ def create_deposited_cluster(
                 site_candidates=empty_core_sites,
                 first_fragment_site_candidates=first_pool,
                 clash_atoms_for=lambda cur: (
-                    slab if len(cur) == 0 else combine_slab_adsorbate(slab, cur)
+                    slab if len(cur) == 0 else concatenate_inherit_cell_pbc(slab, cur)
                 ),
                 initial_mobile=Atoms(cell=slab_cell, pbc=slab_pbc),
                 combine_mobile=lambda cur, p: (
@@ -1428,24 +1488,34 @@ def create_deposited_cluster(
             mobile, site_types = placed_mobile
             if len(mobile) == 0:
                 continue
-            combined = combine_slab_adsorbate(slab, mobile)
-            stamp_site_metadata(combined, site_types=site_types)
-            if not _validate_deposited_mobile(
-                combined,
-                slab,
-                combined.get_atomic_numbers()[n_slab:],
-                combined.get_positions()[n_slab:],
+            passed, screened_full = _prescreen_deposited_mobile_clashes(
+                mobile.get_atomic_numbers(),
+                mobile.get_positions(),
+                slab_cell,
+                slab_in_plane_pbc,
                 blmin,
                 slab_checker_ads,
                 ads_self_mask_pair,
+                n_mobile_total=len(mobile),
+                min_distance_factor=min_dist_factor,
+                blmin_floor_info=ads_blmin_floor_info,
+            )
+            if not passed:
+                continue
+            combined = concatenate_inherit_cell_pbc(slab, mobile)
+            stamp_site_metadata(combined, site_types=site_types)
+            if not _validate_deposited_combined(
+                combined,
+                n_slab,
                 config=config,
+                use_mic=slab_use_mic,
                 connectivity_factor=connectivity_factor,
                 n_core_mobile=0,
                 adsorbate_fragment_lengths=ads_setup.effective_fragment_lengths,
                 slab_stacking_cutoff_a=ads_stacking_cutoff,
                 min_distance_factor=min_dist_factor,
                 slab_context=slab_context,
-                validation=ads_validation,
+                skip_mobile_self_clash=screened_full,
                 reject_label="adsorbate-only deposit",
             ):
                 continue
@@ -1536,7 +1606,7 @@ def _run_unseeded_deposition_batch(
     batch_plan: BatchInitPlan | None,
     *,
     batch_ads_def: AdsorbateDefinition | None = None,
-    batch_ads_tmpl: AdsorbateFragmentInput | None = None,
+    batch_ads_tmpl: AdsorbatesInput | None = None,
     batch_ca_cfg: ClusterAdsorbateConfig | None = None,
     site_counts_target: dict[str, int] | None = None,
     batch_verbosity: int | None = None,
@@ -1596,7 +1666,7 @@ def _run_seeded_deposition_batch(
     env: _BatchDepositEnv,
     n_structures: int,
     adsorbate_definition: AdsorbateDefinition,
-    adsorbate_fragment_template: AdsorbateFragmentInput | None,
+    adsorbate_fragment_template: AdsorbatesInput | None,
     *,
     fixed_deposited_core: Atoms | None,
     sites_per_core: int,
@@ -1672,9 +1742,7 @@ def _run_seeded_deposition_batch(
             _prepare_core(c)
         return cores
 
-    retry_cap = _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE * (
-        1 if fixed_deposited_core is not None else 2
-    )
+    retry_cap = _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE
 
     def _place_on_core(
         base_core: Atoms,
@@ -1768,7 +1836,7 @@ def create_deposited_cluster_batch(
     previous_search_glob: str = DEFAULT_DB_GLOB,
     n_jobs: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
+    adsorbate_fragment_template: AdsorbatesInput | None = None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
     batch_site_counts: dict[str, int] | None = None,
     verbosity: int = 1,
@@ -1782,7 +1850,6 @@ def create_deposited_cluster_batch(
     if n_structures <= 0:
         return []
 
-    adsorbate_definition = as_adsorbate_definition(adsorbate_definition)
     if fixed_deposited_core is not None:
         _validate_fixed_deposited_core(fixed_deposited_core, adsorbate_definition)
 

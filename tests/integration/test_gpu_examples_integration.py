@@ -4,12 +4,11 @@ Each base example case is expanded over MACE, UPET, and UMA calculators. Each
 suite collects **only its six cases** via ``test_run_go_ts_gpu_example_smoke_*``.
 
 Budgets come from the shared low-effort presets:
-``get_low_effort_torchsim_ga_params`` / ``get_low_effort_upet_ga_params`` /
-``get_low_effort_uma_ga_params`` / ``get_low_effort_ts_search_params`` (~25% of
-production GA, full production ``neb_steps="auto"`` convergence physics, default
-``CONNECTIVITY_FACTOR=1.2`` with automatic Alvarez vdW stacking on graphite).
-Per-case deltas are limited to T4-budgeted ``max_pairs`` (the dominant TS cost
-lever).
+``get_low_effort_torchsim_ga_params`` and ``get_low_effort_ts_search_params``
+(~25% of production GA, full production ``neb_steps="auto"`` convergence
+physics, default ``CONNECTIVITY_FACTOR=1.2`` with automatic Alvarez vdW
+stacking on graphite). Per-case deltas are limited to T4-budgeted ``max_pairs``
+(the dominant TS cost lever).
 
 Slabs use the shared HOPG 5×5 × 3-layer preset defaults (~12.3 × 10.7 Å in-plane,
 ~36.7 Å cell height) so clusters do not self-interact across the cell.
@@ -39,8 +38,6 @@ from ase import Atoms
 from scgo import (
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
-    get_low_effort_uma_ga_params,
-    get_low_effort_upet_ga_params,
     make_defected_graphite_surface_config,
     make_graphite_surface_config,
     make_n_doped_graphite_surface_config,
@@ -199,27 +196,13 @@ UMA_GPU_EXAMPLE_CASES = [c for c in ALL_GPU_EXAMPLE_CASES if c.calculator == "UM
 
 def _build_go_params(case: GpuExampleCase):
     # Calculator-specific low-effort GO preset (suite installs only one extra).
-    if case.calculator == "UPET":
-        go_params = get_low_effort_upet_ga_params(
-            system_type=case.system_type,
-            surface_config=case.surface_config,
-            seed=SEED,
-            **case.calculator_kwargs,
-        )
-    elif case.calculator == "UMA":
-        go_params = get_low_effort_uma_ga_params(
-            system_type=case.system_type,
-            surface_config=case.surface_config,
-            seed=SEED,
-            model_name=case.calculator_kwargs.get("model_name", DEFAULT_UMA_MODEL),
-            uma_task=case.calculator_kwargs.get("task_name", DEFAULT_UMA_TASK),
-        )
-    else:
-        go_params = get_low_effort_torchsim_ga_params(
-            system_type=case.system_type,
-            surface_config=case.surface_config,
-            seed=SEED,
-        )
+    go_params = get_low_effort_torchsim_ga_params(
+        case.calculator,
+        case.calculator_kwargs or None,
+        system_type=case.system_type,
+        surface_config=case.surface_config,
+        seed=SEED,
+    )
     if case.freeze_adsorbate_internal_geometry:
         go_params["freeze_adsorbate_internal_geometry"] = True
     return go_params

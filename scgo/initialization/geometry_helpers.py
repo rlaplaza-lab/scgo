@@ -215,15 +215,15 @@ def _get_positions_hash(positions: np.ndarray) -> str:
     return hashlib.sha256(positions.tobytes()).hexdigest()
 
 
-def feasible_isotropic_scale(
+def feasible_isotropic_scale_bounds(
     dists_condensed: np.ndarray,
     d_min_condensed: np.ndarray,
     inv_d_bond_condensed: np.ndarray,
     n_atoms: int,
-) -> float | None:
-    """Return an isotropic scale in ``[s_min, s_max]`` avoiding clashes while connected."""
+) -> tuple[float, float] | None:
+    """Return ``(s_min, s_max)`` isotropic scale bounds avoiding clashes while connected."""
     if n_atoms < 2 or len(dists_condensed) == 0:
-        return 1.0
+        return (1.0, 1.0)
     min_d = float(np.min(dists_condensed))
     if not np.isfinite(min_d) or min_d <= 1e-12:
         return None
@@ -236,6 +236,24 @@ def feasible_isotropic_scale(
     s_max = 1.0 / max(max_ratio, 1e-12)
     if s_min > s_max:
         return None
+    return (s_min, s_max)
+
+
+def feasible_isotropic_scale(
+    dists_condensed: np.ndarray,
+    d_min_condensed: np.ndarray,
+    inv_d_bond_condensed: np.ndarray,
+    n_atoms: int,
+) -> float | None:
+    """Return an isotropic scale in ``[s_min, s_max]`` avoiding clashes while connected."""
+    if n_atoms < 2 or len(dists_condensed) == 0:
+        return 1.0
+    bounds = feasible_isotropic_scale_bounds(
+        dists_condensed, d_min_condensed, inv_d_bond_condensed, n_atoms
+    )
+    if bounds is None:
+        return None
+    s_min, s_max = bounds
     lo, hi = s_min * 1.01, s_max * 0.99
     if lo > hi:
         return 0.5 * (s_min + s_max)
@@ -501,37 +519,30 @@ def _compute_facet_properties(
     hull: ConvexHull, atoms: Atoms
 ) -> list[tuple[np.ndarray, np.ndarray, float]]:
     """Compute ``(centroid, outward_normal, area)`` for each convex-hull facet."""
-    positions = atoms.get_positions()
-    center_of_mass = atoms.get_center_of_mass()
-    equations = hull.equations
-    facet_properties: list[tuple[np.ndarray, np.ndarray, float]] = []
+    positions = np.asarray(atoms.get_positions(), dtype=np.float64)
+    simplices = np.asarray(hull.simplices, dtype=np.intp)
+    if len(simplices) == 0:
+        return []
 
-    for simplex_idx, simplex_indices in enumerate(hull.simplices):
-        facet_positions = positions[simplex_indices]
+    facet_verts = positions[simplices]
+    centroids = facet_verts.mean(axis=1)
+    v1 = facet_verts[:, 1, :] - facet_verts[:, 0, :]
+    v2 = facet_verts[:, 2, :] - facet_verts[:, 0, :]
+    areas = 0.5 * np.linalg.norm(np.cross(v1, v2), axis=1)
 
-        v1 = facet_positions[1] - facet_positions[0]
-        v2 = facet_positions[2] - facet_positions[0]
-        centroid = np.mean(facet_positions, axis=0)
+    # Qhull equations[:, :3] are outward-pointing unit normals.
+    raw_normals = np.asarray(hull.equations[:, :3], dtype=np.float64)
+    norms = np.linalg.norm(raw_normals, axis=1, keepdims=True)
+    safe_norms = np.where(norms > 1e-12, norms, 1.0)
+    normals = raw_normals / safe_norms
 
-        cross = np.cross(v1, v2)
-        cross_norm = float(np.linalg.norm(cross))
-        if cross_norm <= 1e-12:
-            area = 0.0
-            if simplex_idx < len(equations):
-                normal = normalize_or(equations[simplex_idx, :3])
-            else:
-                normal = normalize_or(centroid - center_of_mass)
-        else:
-            area = 0.5 * cross_norm
-            normal = cross / cross_norm
+    zero_mask = norms[:, 0] <= 1e-12
+    if np.any(zero_mask):
+        geo_center = positions.mean(axis=0)
+        for idx in np.flatnonzero(zero_mask):
+            normals[idx] = normalize_or(centroids[idx] - geo_center)
 
-        # Ensure normal points outwards from the center of mass
-        if np.dot(normal, centroid - center_of_mass) < 0:
-            normal = -normal
-
-        facet_properties.append((centroid, normal, area))
-
-    return facet_properties
+    return [(centroids[i], normals[i], float(areas[i])) for i in range(len(simplices))]
 
 
 def _facet_cap_target_distances(
@@ -869,13 +880,11 @@ def _place_hull_batch_round(
 def _get_cached_facet_properties(
     hull: ConvexHull, atoms: Atoms
 ) -> tuple[tuple[np.ndarray, np.ndarray, float], ...]:
-    """Return cached read-only convex-hull facet properties keyed by ``(positions, masses)``."""
+    """Return cached read-only convex-hull facet properties keyed by ``positions``."""
     positions = np.ascontiguousarray(atoms.get_positions(), dtype=np.float64)
-    masses = np.ascontiguousarray(atoms.get_masses(), dtype=np.float64)
     facet_key = (
         "facets",
         positions.tobytes(),
-        masses.tobytes(),
     )
 
     def _compute_frozen() -> tuple[tuple[np.ndarray, np.ndarray, float], ...]:
@@ -999,6 +1008,7 @@ def bonded_pairs(
     *,
     dist: np.ndarray | None = None,
     radii: np.ndarray | None = None,
+    tree: KDTree | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(i, j)`` index arrays (``i < j``) of covalently bonded pairs.
 
@@ -1011,7 +1021,7 @@ def bonded_pairs(
     through a periodic image, so it is used exclusively for the (non-periodic)
     open-boundary case, where it keeps large clusters near ``O(n log n)``.
 
-    Optional ``dist`` / ``radii`` reuse a caller-built matrix.
+    Optional ``dist`` / ``radii`` / ``tree`` reuse caller-built structures.
     """
     n_atoms = len(atoms)
     symbols = atoms.get_chemical_symbols()
@@ -1030,9 +1040,9 @@ def bonded_pairs(
         return i_idx, j_idx
 
     positions = atoms.get_positions()
-    tree = KDTree(positions)
+    kdtree = tree if tree is not None else KDTree(positions)
     query_radius = 2.0 * float(np.max(radii)) * cf_max
-    pairs = tree.query_pairs(query_radius, output_type="ndarray")
+    pairs = kdtree.query_pairs(query_radius, output_type="ndarray")
     if pairs.size == 0:
         return np.empty(0, dtype=int), np.empty(0, dtype=int)
     i_idx, j_idx = pairs[:, 0], pairs[:, 1]
@@ -1048,6 +1058,7 @@ def find_connected_components(
     *,
     dist: np.ndarray | None = None,
     radii: np.ndarray | None = None,
+    tree: KDTree | None = None,
 ) -> dict[int, list[int]]:
     """Find connected components using Union-Find algorithm.
 
@@ -1057,6 +1068,7 @@ def find_connected_components(
         use_mic: If True, use minimum image convention for distance calculations
         dist: Optional precomputed pairwise distance matrix
         radii: Optional precomputed covalent-radii array
+        tree: Optional precomputed KDTree over positions (non-MIC path)
 
     Returns:
         Components dict mapping root to atom indices
@@ -1066,7 +1078,7 @@ def find_connected_components(
 
     n_atoms = len(atoms)
     i_idx, j_idx = bonded_pairs(
-        atoms, connectivity_factor, use_mic, dist=dist, radii=radii
+        atoms, connectivity_factor, use_mic, dist=dist, radii=radii, tree=tree
     )
     return union_find_components(n_atoms, i_idx, j_idx)
 
@@ -1334,31 +1346,58 @@ def get_structure_diagnostics(
 
     symbols = atoms.get_chemical_symbols()
     radii_arr = covalent_radii_array(symbols)
-    need_dist = check_clashes or (
-        check_connectivity and (compute_gap or use_mic or len(atoms) < KDTREE_THRESHOLD)
-    )
+    positions = atoms.get_positions()
+    use_kdtree = not use_mic and len(atoms) >= KDTREE_THRESHOLD
+    need_dist = (check_clashes or check_connectivity) and not use_kdtree
     dist = (
-        _pairwise_distances(
-            atoms.get_positions(), cell=atoms.cell, pbc=atoms.pbc, use_mic=use_mic
-        )
+        _pairwise_distances(positions, cell=atoms.cell, pbc=atoms.pbc, use_mic=use_mic)
         if need_dist
         else None
     )
 
     total_clashes = 0
     clash_details: list[str] = []
-    if check_clashes and dist is not None:
-        clash_thresh = clash_threshold_matrix(radii_arr, min_distance_factor)
-        clash_i, clash_j = np.nonzero(np.triu(dist < clash_thresh, k=1))
-        total_clashes = int(len(clash_i))
-        for i, j in zip(clash_i[:10].tolist(), clash_j[:10].tolist(), strict=True):
-            distance = float(dist[i, j])
-            min_allowed = float(clash_thresh[i, j])
-            clash_details.append(
-                f"{symbols[i]}({i})-{symbols[j]}({j}): "
-                f"{distance:.3f}Å < {min_allowed:.3f}Å "
-                f"(gap: {min_allowed - distance:.3f}Å)"
-            )
+    tree: KDTree | None = None
+    if check_clashes:
+        if use_kdtree:
+            clash_factor = effective_clash_factor(min_distance_factor)
+            query_radius = 2.0 * float(np.max(radii_arr)) * clash_factor
+            if query_radius > 0.0:
+                tree = KDTree(positions)
+                pairs = tree.query_pairs(query_radius, output_type="ndarray")
+                if pairs.size > 0:
+                    p_i, p_j = pairs[:, 0], pairs[:, 1]
+                    d_pairs = np.linalg.norm(positions[p_i] - positions[p_j], axis=1)
+                    min_allowed_pairs = (radii_arr[p_i] + radii_arr[p_j]) * clash_factor
+                    clash_mask = d_pairs < min_allowed_pairs
+                    c_i = p_i[clash_mask]
+                    c_j = p_j[clash_mask]
+                    c_d = d_pairs[clash_mask]
+                    c_min = min_allowed_pairs[clash_mask]
+                    total_clashes = int(len(c_i))
+                    if total_clashes > 0:
+                        order = np.lexsort((c_j, c_i))[:10]
+                        for idx in order.tolist():
+                            i, j = int(c_i[idx]), int(c_j[idx])
+                            distance = float(c_d[idx])
+                            min_allowed = float(c_min[idx])
+                            clash_details.append(
+                                f"{symbols[i]}({i})-{symbols[j]}({j}): "
+                                f"{distance:.3f}Å < {min_allowed:.3f}Å "
+                                f"(gap: {min_allowed - distance:.3f}Å)"
+                            )
+        elif dist is not None:
+            clash_thresh = clash_threshold_matrix(radii_arr, min_distance_factor)
+            clash_i, clash_j = np.nonzero(np.triu(dist < clash_thresh, k=1))
+            total_clashes = int(len(clash_i))
+            for i, j in zip(clash_i[:10].tolist(), clash_j[:10].tolist(), strict=True):
+                distance = float(dist[i, j])
+                min_allowed = float(clash_thresh[i, j])
+                clash_details.append(
+                    f"{symbols[i]}({i})-{symbols[j]}({j}): "
+                    f"{distance:.3f}Å < {min_allowed:.3f}Å "
+                    f"(gap: {min_allowed - distance:.3f}Å)"
+                )
     has_clashes = total_clashes > 0
 
     n_components = 1
@@ -1368,11 +1407,15 @@ def get_structure_diagnostics(
     disconnection_message = ""
     if check_connectivity:
         components = find_connected_components(
-            atoms, cf, use_mic, dist=dist, radii=radii_arr
+            atoms, cf, use_mic, dist=dist, radii=radii_arr, tree=tree
         )
         n_components = len(components)
         is_disconnected = n_components > 1
-        if is_disconnected and compute_gap and dist is not None:
+        if is_disconnected and compute_gap:
+            if dist is None:
+                dist = _pairwise_distances(
+                    positions, cell=atoms.cell, pbc=atoms.pbc, use_mic=use_mic
+                )
             gap = _closest_inter_component_gap(components, dist, radii_arr)
             if gap is not None:
                 (
@@ -1522,22 +1565,6 @@ def _set_cubic_cell_and_center(atoms: Atoms, cell_side: float) -> None:
     """
     atoms.set_cell([cell_side, cell_side, cell_side])
     atoms.center()
-
-
-def _validate_cluster_defaults(
-    atoms: Atoms,
-    min_distance_factor: float,
-    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-) -> tuple[bool, str]:
-    """Validate clashes and composition-aware connectivity without MIC."""
-    return validate_cluster_structure(
-        atoms,
-        min_distance_factor,
-        connectivity_factor,
-        check_clashes=True,
-        check_connectivity=should_check_connectivity(atoms),
-        use_mic=False,
-    )
 
 
 def rotate_atoms_randomly(

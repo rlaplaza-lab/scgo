@@ -201,8 +201,14 @@ def _r2scan_d3_parameters(*, device: object, dtype: object) -> Any:
     import torch
     from nvalchemiops.torch.interactions.dispersion import D3Parameters
 
-    resolved_device = as_torch_device(device)
-    resolved_dtype = resolve_torch_dtype(dtype, label="dispersion")
+    resolved_device = (
+        device if isinstance(device, torch.device) else as_torch_device(device)
+    )
+    resolved_dtype = (
+        dtype
+        if dtype in (torch.float32, torch.float64)
+        else resolve_torch_dtype(dtype, label="dispersion")
+    )
     key = (canonical_cuda_device_key(resolved_device), str(resolved_dtype))
     with _d3_parameter_cache_lock:
         cached = _d3_parameter_cache.get(key)
@@ -267,6 +273,11 @@ def _is_d3_dispersion_model(model: Any) -> bool:
     return any(cls.__name__ == "D3DispersionModel" for cls in type(model).__mro__)
 
 
+# Float tolerance for matching r²SCAN D3(BJ) coefficients on wrapped models
+# (accounts for float32 parameter storage in upstream D3DispersionModel).
+_D3_COEFF_MATCH_TOL: float = 1e-6
+
+
 def is_r2scan_d3_model(model: Any) -> bool:
     """Return True if ``model`` is a ``D3DispersionModel`` matching r²SCAN-D3(BJ) params."""
     if not _is_d3_dispersion_model(model):
@@ -282,7 +293,7 @@ def is_r2scan_d3_model(model: Any) -> bool:
         if val is None:
             return False
         try:
-            if not (abs(float(val) - target) <= 1e-6):
+            if not (abs(float(val) - target) <= _D3_COEFF_MATCH_TOL):
                 return False
         except (TypeError, ValueError):
             return False
@@ -333,6 +344,9 @@ def r2scan_d3_energy_forces(
 # to catastrophic cancellation). Kept decoupled from DEFAULT_FD_HESSIAN_DELTA_A
 # used by float64 TS saddle Hessians.
 _D3_FD_HESSIAN_DELTA_A: float = 2e-3
+# Target ~4096 total atoms per batched FD forward pass to saturate GPU occupancy
+# without risking OOM; cap chunks at 64 images so small clusters do not allocate
+# oversized neighbor-list workspaces.
 _D3_FD_HESSIAN_TARGET_ATOMS: int = 4096
 _D3_FD_HESSIAN_MAX_CHUNK: int = 64
 

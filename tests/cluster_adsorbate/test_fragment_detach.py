@@ -113,8 +113,10 @@ def test_fragment_detach_moves_bound_fragment_onto_slab() -> None:
         )
         assert not rejected
         if not checked_individual:
+            from scgo.algorithms.ga_operators import _post_process_ga_mutant
+
             op.rng = default_rng(seed)
-            child, _desc = op.get_new_individual([full])
+            child = _post_process_ga_mutant(op, full, op.mutate(full))
             assert child is not None
             checked_individual = True
     assert successes >= 6, f"Low fragment_detach success rate: {successes}/10"

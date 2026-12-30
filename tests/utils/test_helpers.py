@@ -41,7 +41,6 @@ from scgo.utils.logging import (
     suppress_matching_stdout,
     validate_verbosity,
 )
-from scgo.utils.search_budget import auto_niter_local_relaxation, auto_niter_ts
 
 
 class TestDeepMergeDicts:
@@ -163,7 +162,7 @@ class TestFilterUniqueMinima:
     def test_filter_unique_minima_preserves_energy_order(self) -> None:
         """Output is energy-ascending even when input order is non-monotonic.
 
-        ``_find_unique_minima_with_binning`` appends in the order of the already
+        ``_find_unique_minima_sorted`` appends in the order of the already
         energy-sorted input, so the result is energy-ascending by construction.
         """
         a0 = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
@@ -173,6 +172,23 @@ class TestFilterUniqueMinima:
         energies = [e for e, _ in out]
         assert energies == sorted(energies)
         assert energies == [-1.0, 0.5, 2.0]
+
+    def test_filter_unique_minima_dedupes_across_zero_energy_boundary(self) -> None:
+        """Exact backward window scan deduplicates identical minima straddling E=0.0."""
+        a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+        merged = filter_unique_minima(
+            [(-0.004, a.copy()), (0.004, a.copy())],
+            energy_tolerance=0.01,
+            n_top=2,
+        )
+        assert [e for e, _ in merged] == [-0.004]
+
+        separate = filter_unique_minima(
+            [(-0.006, a.copy()), (0.006, a.copy())],
+            energy_tolerance=0.01,
+            n_top=2,
+        )
+        assert [e for e, _ in separate] == [-0.006, 0.006]
 
     def test_filter_unique_minima_zero_energy_tolerance(self) -> None:
         """Comparator energy_tolerance=0.0 bins distinct energies separately and keeps them."""
@@ -206,61 +222,6 @@ class TestEnsureFinalId:
         assert ensure_final_id(atoms, energy) == compute_final_id(atoms, energy)
 
 
-class TestAutoNiterLocalRelaxation:
-    """Tests for auto_niter_local_relaxation function."""
-
-    @pytest.mark.parametrize(
-        "composition,expected",
-        [
-            (["Pt"], 84),
-            (["Pt", "Pt"], 104),
-            (["Pt"] * 5, 139),
-            (["Pt"] * 10, 169),
-            (["Pt"] * 20, 202),
-            (["Pt"] * 50, 246),
-        ],
-    )
-    def test_auto_niter_local_relaxation_scaling(
-        self, composition: list[str], expected: int
-    ) -> None:
-        """auto_niter_local_relaxation matches the pinned scaling values."""
-        assert auto_niter_local_relaxation(composition) == expected
-
-    def test_auto_niter_local_relaxation_monotonic_and_clipped(self) -> None:
-        """Scaling is non-decreasing with cluster size and obeys min/max clamps."""
-        vals = [auto_niter_local_relaxation(["Pt"] * k) for k in (1, 2, 5, 10, 20, 50)]
-        assert vals == sorted(vals)
-        assert auto_niter_local_relaxation(["Pt"], min_steps=120) == 120
-        assert auto_niter_local_relaxation(["Pt"] * 10, max_steps=100) == 100
-
-
-class TestAutoNiterTS:
-    """Tests for `auto_niter_ts` (TS/NEB auto-scaling helper)."""
-
-    @pytest.mark.parametrize(
-        "composition,expected",
-        [
-            (["Pt"], 174),
-            (["Pt", "Pt"], 247),
-            (["Pt"] * 5, 372),
-            (["Pt"] * 6, 400),
-            (["Pt"] * 10, 481),
-            (["Pt"] * 20, 598),
-            (["Pt"] * 50, 757),
-        ],
-    )
-    def test_auto_niter_ts_exact(self, composition: list[str], expected: int) -> None:
-        """auto_niter_ts matches the pinned scaling values."""
-        assert auto_niter_ts(composition) == expected
-
-    def test_auto_niter_ts_monotonic_and_clipped(self) -> None:
-        """Explicit min_steps/max_steps clamp the budget and size scaling increases."""
-        results = [auto_niter_ts(["Pt"] * n) for n in (1, 6, 10, 20)]
-        assert all(a < b for a, b in zip(results[:-1], results[1:], strict=True))
-        assert auto_niter_ts(["Pt"], min_steps=200) == 200
-        assert auto_niter_ts(["Pt"] * 10, max_steps=300) == 300
-
-
 class TestGetClusterFormula:
     """Tests for get_cluster_formula function."""
 
@@ -292,11 +253,13 @@ class TestGetSystemPathKey:
         assert get_system_path_key(["Pt"] * 5) == "Pt5"
 
     def test_gas_with_adsorbates(self) -> None:
-        ads_def: Any = {
-            "core_symbols": ["Pt"] * 5,
-            "adsorbate_symbols": ["O", "H", "O", "H"],
-            "adsorbate_fragment_lengths": [2, 2],
-        }
+        from scgo.system_types import AdsorbateDefinition
+
+        ads_def = AdsorbateDefinition(
+            core_symbols=["Pt"] * 5,
+            adsorbate_symbols=["O", "H", "O", "H"],
+            adsorbate_fragment_lengths=[2, 2],
+        )
         assert (
             get_system_path_key(
                 ["Pt"] * 5 + ["O", "H", "O", "H"],
@@ -306,11 +269,13 @@ class TestGetSystemPathKey:
         )
 
     def test_surface_with_adsorbates(self) -> None:
-        ads_def: Any = {
-            "core_symbols": ["Pt"] * 5,
-            "adsorbate_symbols": ["O", "H", "O", "H"],
-            "adsorbate_fragment_lengths": [2, 2],
-        }
+        from scgo.system_types import AdsorbateDefinition
+
+        ads_def = AdsorbateDefinition(
+            core_symbols=["Pt"] * 5,
+            adsorbate_symbols=["O", "H", "O", "H"],
+            adsorbate_fragment_lengths=[2, 2],
+        )
         assert (
             get_system_path_key(
                 ["Pt"] * 5 + ["O", "H", "O", "H"],
@@ -327,12 +292,13 @@ class TestGetSystemPathKey:
         """GO resolve_run_path_key and TS get_system_path_key must agree."""
         from scgo.runner_params import resolve_run_path_key
         from scgo.surface.presets import make_graphite_surface_config
+        from scgo.system_types import AdsorbateDefinition
 
-        ads_def: Any = {
-            "core_symbols": ["Pt"] * 5,
-            "adsorbate_symbols": ["O", "H", "O", "H"],
-            "adsorbate_fragment_lengths": [2, 2],
-        }
+        ads_def = AdsorbateDefinition(
+            core_symbols=["Pt"] * 5,
+            adsorbate_symbols=["O", "H", "O", "H"],
+            adsorbate_fragment_lengths=[2, 2],
+        )
         cfg = make_graphite_surface_config(slab_layers=2, slab_repeat_xy=1)
         full = ["Pt"] * 5 + ["O", "H", "O", "H"]
         go = resolve_run_path_key(

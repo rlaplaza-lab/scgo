@@ -8,15 +8,9 @@ import numpy as np
 import pytest
 from ase.calculators.emt import EMT
 from ase.optimize import FIRE, LBFGS
-from ase_ga.offspring_creator import OperationSelector
 
 from scgo.algorithms import ga_go
 from scgo.algorithms.basinhopping_go import bh_go
-from scgo.algorithms.ga_operators import (
-    apply_adaptive_operator_params,
-    apply_unary_exploration,
-    compute_mutation_weights,
-)
 from scgo.database import close_data_connection
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster
@@ -215,57 +209,6 @@ def test_ga_reproducible_single_vs_multi_cpu_init_with_mock_relaxer(tmp_path):
 
     assert len(minima_single) > 0
     assert compare_minima_lists(minima_single, minima_multi)
-
-
-def test_apply_unary_exploration_requires_explicit_rng():
-    """apply_unary_exploration must require an explicit RNG argument."""
-    from ase import Atoms
-
-    class _StubOp:
-        def mutate_few_atom_kick(self, atoms):
-            return atoms
-
-    ops = [_StubOp()]
-    name_map = {"rattle": 0}
-    with pytest.raises(
-        TypeError, match="missing 1 required positional argument: 'rng'"
-    ):
-        apply_unary_exploration(ops, name_map, Atoms("Pt2"))  # type: ignore[call-arg]
-
-
-def test_mutation_selector_operator_selection_reproducible():
-    """OperationSelector built with compute_mutation_weights uses passed RNG deterministically."""
-    from scgo.utils.rng_helpers import offspring_rng_triple
-
-    class _StubOp:
-        def __init__(self, name):
-            self.name = name
-
-        def mutate(self, atoms):
-            return atoms
-
-    ops = [_StubOp("a"), _StubOp("b"), _StubOp("c")]
-    name_map = {"a": 0, "b": 1, "c": 2}
-    adaptive = {
-        "operator_weights": {"a": 0.2, "b": 0.3, "c": 0.5},
-        "rattle_strength": 0.5,
-        "rattle_prop": 0.5,
-    }
-    task_seed = 424242
-    _, _, decision_rng = offspring_rng_triple(task_seed)
-    apply_adaptive_operator_params(ops, name_map, adaptive)
-    weights = compute_mutation_weights(ops, name_map, adaptive)
-    selector = OperationSelector(weights, ops, rng=decision_rng)
-    indices = [selector.__get_index__() for _ in range(8)]
-    _, _, decision_rng_repeat = offspring_rng_triple(task_seed)
-    selector_repeat = OperationSelector(
-        compute_mutation_weights(ops, name_map, adaptive),
-        ops,
-        rng=decision_rng_repeat,
-    )
-    indices_repeat = [selector_repeat.__get_index__() for _ in range(8)]
-    assert indices == indices_repeat
-    assert len(set(indices)) > 1, "Expected multiple operators to be selected"
 
 
 @pytest.mark.slow

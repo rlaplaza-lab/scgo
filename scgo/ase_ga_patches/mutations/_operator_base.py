@@ -7,9 +7,12 @@ from typing import Any, TypedDict, Unpack
 
 import numpy as np
 from ase import Atoms
-from ase_ga.offspring_creator import OffspringCreator
 
-from scgo.ase_ga_patches._slab_clash import unwrap_ga_mobile_pbc
+from scgo.ase_ga_patches._slab_clash import (
+    build_same_moiety_mask,
+    resolve_split_tag_zero,
+    unwrap_ga_mobile_pbc,
+)
 from scgo.ase_ga_patches.mutations._geometry import (
     _filter_unique_tags,
     _select_target_group_tags,
@@ -30,7 +33,6 @@ from scgo.system_types.policy import (
     get_system_policy,
     uses_surface,
 )
-from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.helpers import get_composition_counts
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
 
@@ -161,59 +163,28 @@ def validate_mutant_symmetry_and_connectivity(
             use_mic = uses_surface(st)
         else:
             use_mic = False
+        parent_mob = parent[len(parent) - n_mobile :]
+        mutant_mob = mutant[len(mutant) - n_mobile :]
+        same_moiety: np.ndarray | None = None
+        if getattr(creator, "use_tags", False):
+            st_for_split = getattr(creator, "system_type", None)
+            split_zero = resolve_split_tag_zero(
+                bool(getattr(creator, "split_core_tag", False)),
+                "gas_cluster" if st_for_split is None else st_for_split,
+                getattr(creator, "target_tags", None),
+            )
+            same_moiety = build_same_moiety_mask(
+                mutant_mob.get_tags(), split_tag_zero=split_zero
+            )
         if not preserves_mobile_connectivity(
-            parent[len(parent) - n_mobile :],
-            mutant[len(mutant) - n_mobile :],
+            parent_mob,
+            mutant_mob,
             use_mic=use_mic,
             connectivity_factor=resolve_op_connectivity_factor(creator),
+            same_moiety_mask=same_moiety,
         ):
             return None
     return mutant
-
-
-def _finalize_mutant(
-    creator: Any,
-    parent: Atoms,
-    mutant: Any,
-    description: str,
-) -> tuple[Atoms | None, str]:
-    """Finalize a mutated ``Atoms`` object into a new GA individual."""
-    if mutant is None:
-        return mutant, description
-
-    label = getattr(creator, "descriptor", type(creator).__name__)
-    if not isinstance(mutant, Atoms):
-        raise SCGOValidationError(
-            f"{label} produced a non-Atoms mutant ({type(mutant).__name__})."
-        )
-    assert_offspring_integrity(mutant, parent, label=label)
-    if not np.all(np.isfinite(mutant.get_positions())):
-        return None, description
-    connectivity_prechecked = bool(mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, False))
-    detached = copy_atoms(mutant)
-    strip_parent_db_tags(detached)
-    raw_kvp = detached.info.get("key_value_pairs")
-    cleaned_kvp: dict[str, Any] = dict(raw_kvp) if isinstance(raw_kvp, dict) else {}
-    cleaned_kvp["extinct"] = 0
-    detached.info["key_value_pairs"] = cleaned_kvp
-    detached.info["data"] = {}
-    mutant = validate_mutant_symmetry_and_connectivity(
-        creator,
-        parent,
-        detached,
-        connectivity_prechecked=connectivity_prechecked,
-    )
-    if mutant is None:
-        return None, description
-
-    preserved_kvp = dict(mutant.info.get("key_value_pairs") or {})
-    indi = creator.initialize_individual(parent, mutant)
-    if preserved_kvp:
-        indi.info.setdefault("key_value_pairs", {}).update(preserved_kvp)
-    indi.info["key_value_pairs"]["extinct"] = 0
-    indi.info["data"]["parents"] = [parent.info.get("confid")]
-
-    return creator.finalize_individual(indi), description
 
 
 class _MutationOperatorKwargs(TypedDict, total=False):
@@ -231,8 +202,8 @@ _ALLOWED_OPERATOR_KWARGS: frozenset[str] = frozenset(
 )
 
 
-class MutationOperator(OffspringCreator):
-    """Shared creator setup and ``get_new_individual`` for SCGO mutations."""
+class MutationOperator:
+    """Shared creator setup for SCGO mutations."""
 
     descriptor: str
     blmin: Any
@@ -245,6 +216,7 @@ class MutationOperator(OffspringCreator):
     target_tags: Any
     surface_normal_axis: int
     last_attempt_count: int
+    verbose: bool
     rng: np.random.Generator
     allow_disconnected_mobile: bool = False
 
@@ -262,8 +234,8 @@ class MutationOperator(OffspringCreator):
         target_tags: Any = None,
         surface_normal_axis: int | None = None,
     ) -> None:
-        rng = _ensure_rng(rng)
-        OffspringCreator.__init__(self, verbose, rng=rng)
+        self.verbose = bool(verbose)
+        self.rng = _ensure_rng(rng)
         self.blmin = blmin
         self.n_top = n_top
         self.system_type = system_type
@@ -310,15 +282,6 @@ class MutationOperator(OffspringCreator):
     def mutate(self, atoms: Atoms) -> Atoms | None:
         """Return a mutated copy of ``atoms``, or ``None`` if no move succeeded."""
         raise NotImplementedError
-
-    def get_new_individual(self, parents: Sequence[Atoms]) -> tuple[Atoms | None, str]:
-        parent = parents[0]
-        raw = self.descriptor.removesuffix("Mutation")
-        snake = "".join(
-            (f"_{c.lower()}" if c.isupper() and i else c.lower())
-            for i, c in enumerate(raw)
-        )
-        return _finalize_mutant(self, parent, self.mutate(parent), f"mutation: {snake}")
 
 
 def _prepare_unwrapped_mobile(

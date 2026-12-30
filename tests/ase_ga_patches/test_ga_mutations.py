@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.constraints import FixBondLengths
+from ase.data import atomic_numbers
 from ase.geometry import find_mic
-from ase_ga.offspring_creator import OperationSelector
 from ase_ga.utilities import atoms_too_close
 from numpy.random import Generator, default_rng
 
@@ -41,16 +41,15 @@ from scgo.ase_ga_patches.mutations._geometry import (
     preserves_mobile_connectivity,
     split_slab_and_mobile,
 )
-from scgo.ase_ga_patches.mutations._operator_base import _finalize_mutant
 from scgo.ase_ga_patches.mutations._projection import project_steric_and_connectivity
 from scgo.cluster_adsorbate import reposition as reposition_mod
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin, build_blmin_from_zs
+from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.initialization.geometry_helpers import validate_cluster_structure
 from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
-    MIN_DISTANCE_FACTOR_DEFAULT,
 )
 from scgo.metadata.atoms import set_tags
 from scgo.system_types import AdsorbateDefinition
@@ -374,7 +373,7 @@ def test_rotational_mutation_twist_ladder_recovers_packed_gas_cluster(
         ],
     )
     cluster.center(vacuum=8.0)
-    blmin = build_blmin(cluster.get_chemical_symbols(), ratio=0.8)
+    blmin = build_blmin_from_zs(cluster.numbers, ratio=0.8)
     seed = int(rng.integers(0, 2**31 - 1))
     mut_pi_only = RotationalMutation(
         blmin,
@@ -754,10 +753,13 @@ def test_draw_successful_mutation_retries_after_none() -> None:
     moved = parent.copy()
     moved.positions[0, 0] += 1.5
     failing, succeeding = _Op(None), _Op(moved)
-    selector = OperationSelector(
-        [1.0, 1.0], [failing, succeeding], rng=_FirstRemaining()
+    mutant, tried = draw_successful_mutation(
+        [failing, succeeding],
+        [1.0, 1.0],
+        _FirstRemaining(),  # type: ignore[arg-type]
+        parent,
+        {0: "dead", 1: "live"},
     )
-    mutant, tried = draw_successful_mutation(selector, parent, {0: "dead", 1: "live"})
     assert mutant is not None and np.allclose(
         mutant.get_positions(), moved.get_positions()
     )
@@ -782,10 +784,13 @@ def test_draw_can_select_a_low_weight_operator() -> None:
             return moved
 
     heavy, light = _Op(), _Op()
-    selector = OperationSelector([0.99, 0.01], [heavy, light], rng=_LastRemaining())
     parent = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
     mutant, tried = draw_successful_mutation(
-        selector, parent, {0: "rattle", 1: "rotational"}
+        [heavy, light],
+        [0.99, 0.01],
+        _LastRemaining(),  # type: ignore[arg-type]
+        parent,
+        {0: "rattle", 1: "rotational"},
     )
     assert mutant is not None and mutant.get_chemical_symbols() == ["Pt", "Pt"]
     assert tried == ["rotational"]
@@ -808,8 +813,9 @@ def test_draw_successful_mutation_rejects_an_unchanged_copy() -> None:
             return atoms.copy()
 
     parent = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-    selector = OperationSelector([1.0], [_Op()], rng=np.random.default_rng(0))
-    mutant, tried = draw_successful_mutation(selector, parent, {0: "rattle"})
+    mutant, tried = draw_successful_mutation(
+        [_Op()], [1.0], np.random.default_rng(0), parent, {0: "rattle"}
+    )
     assert mutant is None
     assert tried == ["rattle"]
 
@@ -1072,12 +1078,6 @@ def test_breathing_coincident_atoms_returns_none_and_finalize_rejects_nan(
         == []
     )
     assert mut.mutate(coincident) is None
-
-    # Defense-in-depth in _finalize_mutant rejects non-finite positions.
-    parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    nan_mutant = Atoms("Pt2", positions=[[np.nan, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    out, _desc = _finalize_mutant(mut, parent, nan_mutant, "mutation: breathing")
-    assert out is None
 
 
 def test_fix_bond_lengths_pbc_scratch_copy_safety(rng: Generator) -> None:
@@ -1693,15 +1693,16 @@ class TestBreathingBoundedCandidates:
         compress = 1.0
         while compress >= 0.5:
             trial_pos = cm + compress * (pos - cm)
-            if mut._minimum_feasible_scale(trial_pos, num) > mut.scale_max:
+            trial_bounds = mut._feasible_scale_bounds(trial_pos, num)
+            if trial_bounds is not None and trial_bounds[0] > mut.scale_max:
                 atoms.set_positions(trial_pos)
                 pos = trial_pos
                 break
             compress -= 0.02
         else:
             pytest.fail("Could not synthesize a cluster requiring relief expansion")
-        feasible_lower = mut._minimum_feasible_scale(pos, num)
-        assert feasible_lower > mut.scale_max
+        bounds = mut._feasible_scale_bounds(pos, num)
+        assert bounds is not None and bounds[0] > mut.scale_max
         scales, intervals = mut._candidate_scales_and_intervals(pos, num, atoms[:0])
         assert scales == []
         assert intervals == []
@@ -1854,7 +1855,7 @@ def test_fragment_reposition_uses_run_connectivity_factor(
         fragment_templates=[oh],
         rng=default_rng(0),
     )
-    op.connectivity_factor = factor
+    op.connectivity_factor = factor  # type: ignore[attr-defined]
     seen: dict[str, object] = {}
 
     def _spy_preserves(parent: Atoms, mutant: Atoms, **kwargs: Any) -> bool:
@@ -1952,7 +1953,7 @@ def test_surface_rattle_returns_connected_mobile(rng: Generator) -> None:
     mobile = out[n_slab:]
     ok, msg = validate_cluster_structure(
         mobile,
-        MIN_DISTANCE_FACTOR_DEFAULT,
+        BLMIN_RATIO_DEFAULT,
         CONNECTIVITY_FACTOR,
         check_clashes=False,
         check_connectivity=True,
@@ -1985,7 +1986,7 @@ def test_flattening_ads_keeps_barely_connected_core_contact(rng: Generator) -> N
     assert out is not None
     ok, msg = validate_cluster_structure(
         out[n_slab:],
-        MIN_DISTANCE_FACTOR_DEFAULT,
+        BLMIN_RATIO_DEFAULT,
         CONNECTIVITY_FACTOR,
         check_clashes=False,
         check_connectivity=True,
@@ -2073,7 +2074,7 @@ def test_mirror_core_keeps_adsorbate_contact(rng: Generator) -> None:
     assert out is not None
     ok, msg = validate_cluster_structure(
         out[n_slab:],
-        MIN_DISTANCE_FACTOR_DEFAULT,
+        BLMIN_RATIO_DEFAULT,
         CONNECTIVITY_FACTOR,
         check_clashes=False,
         check_connectivity=True,
@@ -2502,7 +2503,7 @@ def test_rattle_few_atom_kick_stretches_short_steps_when_strength_le_floor(
 
 def test_allow_cluster_fragmentation_propagates_to_all_standard_operators() -> None:
     comp = ["Au", "Au", "Pt", "Pt"]
-    blmin = build_blmin(comp, ratio=0.7)
+    blmin = build_blmin_from_zs([atomic_numbers[s] for s in comp], ratio=0.7)
     ops, _ = create_mutation_operators(
         comp,
         len(comp),
@@ -3013,10 +3014,62 @@ def test_rattle_ray_backtrack_succeeds_first_try_and_c1_draw_skips_symmetry() ->
     weights[nm["rattle"]] = 0.2
     weights[nm["symmetry_fragment"]] = 0.4
     weights[nm["symmetry_operator"]] = 0.4
-    selector = OperationSelector(weights, ops, rng=np.random.default_rng(0))
+    draw_rng = np.random.default_rng(0)
     c1_parent = pt20[:4].copy()
     c1_parent.info.setdefault("key_value_pairs", {})[TAG_POINT_GROUP] = "C1"
     for _ in range(10):
-        child, tried = draw_successful_mutation(selector, c1_parent, idx_to_name)
+        child, tried = draw_successful_mutation(
+            ops, weights, draw_rng, c1_parent, idx_to_name
+        )
         assert child is not None and len(child) == len(c1_parent)
         assert tried == ["rattle"]
+
+
+def test_rattle_bare_surface_does_not_rigidly_seat_periodic_mobile_slab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RattleMutation on bare surface (slab_is_search_target=True) skips rigid layer seating."""
+    from scgo.surface.partition import prepare_slab_search_surface_config
+    from scgo.surface.presets import make_n_doped_graphite_surface_config
+
+    cfg, part = prepare_slab_search_surface_config(
+        make_n_doped_graphite_surface_config(
+            slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
+        )
+    )
+    slab = cfg.slab.copy()
+    n_fixed = int(part.n_fixed)
+    n_mobile = int(part.n_mobile_slab)
+    assert n_fixed > 0 and n_mobile > 2
+
+    seat_calls: list[str] = []
+    real_place = _MutationContext.apply_surface_placement
+
+    def _spy_place(self: Any, *args: Any, **kwargs: Any) -> Any:
+        seat_calls.append(str(kwargs.get("mode", "seat")))
+        return real_place(self, *args, **kwargs)
+
+    monkeypatch.setattr(_MutationContext, "apply_surface_placement", _spy_place)
+
+    blmin = build_blmin_from_zs(slab.numbers, ratio=0.6)
+    mut = RattleMutation(
+        blmin,
+        n_top=n_mobile,
+        system_type="surface",
+        rattle_strength=0.15,
+        rattle_prop=0.15,
+        rng=np.random.default_rng(7),
+    )
+    out = mut.mutate(slab.copy())
+    assert out is not None
+    assert seat_calls == []
+    np.testing.assert_allclose(
+        out.positions[:n_fixed], slab.positions[:n_fixed], atol=1e-12
+    )
+    mob_dz = np.abs(out.positions[n_fixed:, 2] - slab.positions[n_fixed:, 2])
+    # At least one mobile atom moved, while unperturbed mobile slab atoms kept exact z.
+    assert np.any(
+        np.linalg.norm(out.positions[n_fixed:] - slab.positions[n_fixed:], axis=1)
+        > 1e-3
+    )
+    assert int(np.sum(mob_dz < 1e-12)) >= n_mobile // 2

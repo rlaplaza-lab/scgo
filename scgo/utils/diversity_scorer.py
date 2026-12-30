@@ -11,7 +11,7 @@ from typing import Any, Literal, overload
 import numpy as np
 from ase import Atoms
 
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
 from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.combine_atoms import copy_atoms
@@ -155,11 +155,16 @@ class DiversityScorer:
         self, atoms: Atoms
     ) -> tuple[np.ndarray, DescriptorLayout]:
         """Convert Atoms to ``(flat_descriptor, canonical_layout)``."""
-        if self.comparator.blocks is not None:
+        active_blocks = (
+            self.comparator._active_blocks
+            if self.comparator._active_blocks is not None
+            else self.comparator.blocks
+        )
+        if active_blocks is not None:
             units = get_block_distance_units(
                 atoms,
                 mic=self.comparator.mic,
-                blocks=self.comparator.blocks,
+                blocks=active_blocks,
             )
             ordered = iter_ordered_units(units)
             parts = [np.asarray(u, dtype=float) for _, u in ordered]
@@ -222,7 +227,11 @@ class DiversityScorer:
     ) -> list[tuple[int, int, float, float]]:
         """Return ``(start, stop, unit_weight, pair_frac)`` per descriptor unit."""
         comparator = self.comparator
-        blocks = comparator.blocks
+        blocks = (
+            comparator._active_blocks
+            if comparator._active_blocks is not None
+            else comparator.blocks
+        )
         cache_key = (layout, 0 if blocks is not None else len(atoms))
         cached = self._unit_meta_cache.get(cache_key)
         if cached is not None:
@@ -297,6 +306,8 @@ class DiversityScorer:
             candidate_desc, candidate_layout = self._atoms_to_descriptor_with_layout(
                 atoms
             )
+        except SCGORuntimeError:
+            raise
         except (SCGOValidationError, IndexError, ValueError, RuntimeError) as exc:
             logger.warning(
                 "Failed to extract diversity descriptor for candidate: %s", exc
@@ -454,6 +465,8 @@ class DiversityScorer:
             bond_scale = self._mean_bond_diameter(atoms)
             cand_desc, cand_layout = self._atoms_to_descriptor_with_layout(atoms)
             cand_meta = self._unit_slices_metadata(atoms, cand_layout)
+        except SCGORuntimeError:
+            raise
         except (SCGOValidationError, IndexError, ValueError, RuntimeError) as exc:
             logger.warning(
                 "Failed to extract diversity descriptor in fallback: %s", exc
@@ -478,6 +491,8 @@ class DiversityScorer:
                     ref,
                     ref_idx=ref_idx,
                 )
+            except SCGORuntimeError:
+                raise
             except (SCGOValidationError, IndexError, ValueError, RuntimeError) as exc:
                 logger.debug("Skipping comparator pair in diversity fallback: %s", exc)
                 continue

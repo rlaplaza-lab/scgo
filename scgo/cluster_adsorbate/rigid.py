@@ -14,7 +14,7 @@ from scgo.cluster_adsorbate.helpers import resolve_adsorbate_slice_layout
 from scgo.exceptions import SCGOValidationError
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     resolve_adsorbate_fragments,
 )
 from scgo.utils.geometry_math import kabsch_rotation, unwrap_connected_pbc
@@ -74,7 +74,7 @@ def enforce_frozen_adsorbate_geometry(
     *,
     n_slab: int,
     adsorbate_definition: AdsorbateDefinition | None,
-    fragment_templates: AdsorbateFragmentInput | None,
+    fragment_templates: AdsorbatesInput | None,
     reattach_constraints: bool = False,
 ) -> None:
     """Snap adsorbate fragments back to templates and optionally reattach constraints."""

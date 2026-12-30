@@ -26,7 +26,6 @@ from scgo.system_types.policy import SystemType, get_system_policy
 from scgo.utils.validation import validation_context_prefix
 
 AdsorbatesInput: TypeAlias = Atoms | list[Atoms] | tuple[Atoms, ...]  # noqa: UP040
-AdsorbateFragmentInput: TypeAlias = AdsorbatesInput  # noqa: UP040
 
 
 def _is_nonempty_str(value: object) -> bool:
@@ -160,29 +159,10 @@ class AdsorbateDefinition:
             fragment_anchor_index=self.fragment_anchor_index,
             fragment_bond_axis=self.fragment_bond_axis,
             check_sum=True,
+            check_bounds=True,
         )
         if norm_axis is not None:
             object.__setattr__(self, "fragment_bond_axis", norm_axis)
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> AdsorbateDefinition:
-        """Build a validated :class:`AdsorbateDefinition` from a plain mapping.
-
-        Used at the runtime boundary where ``adsorbate_definition`` arrives as a
-        user-supplied dict (e.g. inside ``params``). Missing keys default to an
-        empty list / ``None`` so this mirrors the previous ``total=False``
-        TypedDict semantics.
-        """
-        core = data.get("core_symbols")
-        ads = data.get("adsorbate_symbols")
-        lengths = data.get("adsorbate_fragment_lengths")
-        return cls(
-            core_symbols=[] if core is None else core,
-            adsorbate_symbols=[] if ads is None else ads,
-            adsorbate_fragment_lengths=[] if lengths is None else lengths,
-            fragment_anchor_index=data.get("fragment_anchor_index"),
-            fragment_bond_axis=data.get("fragment_bond_axis"),
-        )
 
     @property
     def n_core(self) -> int:
@@ -199,26 +179,6 @@ class AdsorbateDefinition:
         if lengths:
             return lengths
         return [len(self.adsorbate_symbols)] if self.adsorbate_symbols else []
-
-
-def as_adsorbate_definition(
-    obj: Any,
-) -> AdsorbateDefinition | None:
-    """Coerce a boundary value into an :class:`AdsorbateDefinition` or ``None``.
-
-    Accepts ``None``, a plain dict (via :meth:`AdsorbateDefinition.from_dict`), or
-    an already-built :class:`AdsorbateDefinition`.
-    """
-    if obj is None:
-        return None
-    if isinstance(obj, AdsorbateDefinition):
-        return obj
-    if isinstance(obj, Mapping):
-        return AdsorbateDefinition.from_dict(obj)
-    raise SCGOValidationError(
-        f"adsorbate_definition must be a mapping/dict or AdsorbateDefinition, got "
-        f"{type(obj).__name__}."
-    )
 
 
 def _reject_adsorbate_inputs_for_non_adsorbate(
@@ -354,7 +314,15 @@ def extract_adsorbate_definition_from_params(
 ) -> AdsorbateDefinition | None:
     if not params:
         return None
-    return as_adsorbate_definition(params.get("adsorbate_definition"))
+    val = params.get("adsorbate_definition")
+    if val is None:
+        return None
+    if not isinstance(val, AdsorbateDefinition):
+        raise SCGOValidationError(
+            "adsorbate_definition must be an AdsorbateDefinition or None, "
+            f"got {type(val).__name__}."
+        )
+    return val
 
 
 def resolve_adsorbate_run_composition(
@@ -502,19 +470,9 @@ def validate_adsorbate_definition(
             f"when system_type={system_type!r}."
         )
 
-    _validate_adsorbate_fields(
-        adsorbate_symbols=ads_list,
-        adsorbate_fragment_lengths=adsorbate_definition.adsorbate_fragment_lengths,
-        fragment_anchor_index=adsorbate_definition.fragment_anchor_index,
-        fragment_bond_axis=adsorbate_definition.fragment_bond_axis,
-        prefix=prefix,
-        check_sum=True,
-        check_bounds=True,
-    )
-
 
 def resolve_adsorbate_fragments(
-    templates: AdsorbateFragmentInput | None,
+    templates: AdsorbatesInput | None,
     adsorbate_definition: AdsorbateDefinition,
     *,
     context: str = "",

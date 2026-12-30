@@ -1098,7 +1098,8 @@ def test_surface_symmetry_alignment_transforms_unfixed_top_slab_layer() -> None:
 def test_3d_periodic_nonslab_mic_preserves_z_axis() -> None:
     """With ``n_slab=0`` and ``pbc=[True, True, True]``, MIC preserves z-axis wrapping."""
     from scgo.ts_search.neb_alignment import _pair_mic_context
-    from scgo.ts_search.neb_surface import _central_band_tangent, _effective_mic_pbc
+    from scgo.ts_search.neb_surface import _central_band_tangent
+    from scgo.utils.geometry_math import effective_mic_pbc
 
     bulk = Atoms(
         "Pt",
@@ -1106,8 +1107,8 @@ def test_3d_periodic_nonslab_mic_preserves_z_axis() -> None:
         cell=[10.0, 10.0, 10.0],
         pbc=[True, True, True],
     )
-    assert _effective_mic_pbc(bulk, n_slab=0).tolist() == [True, True, True]
-    assert _effective_mic_pbc(bulk, n_slab=1).tolist() == [True, True, False]
+    assert effective_mic_pbc(bulk, n_slab=0).tolist() == [True, True, True]
+    assert effective_mic_pbc(bulk, n_slab=1).tolist() == [True, True, False]
 
     _cell, mic_pbc = _pair_mic_context(bulk, use_mic=True, n_slab=0)
     assert mic_pbc is not None and mic_pbc.tolist() == [True, True, True]

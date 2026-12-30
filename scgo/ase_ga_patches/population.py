@@ -117,7 +117,6 @@ class Population:
         logfile: str | None = None,
         rng: Any = None,
         run_id: str | None = None,
-        ga_eligible_default: bool = False,
     ) -> None:
         self.dc = data_connection
         self.population_size = population_size
@@ -129,13 +128,19 @@ class Population:
         self.logfile = logfile
         self.rng = ensure_rng_or_create(rng)
         self.run_id = run_id
-        self.ga_eligible_default = bool(ga_eligible_default)
         self.pop: list[Any] = []
         self.pairs: set[Any] = set()
         self._pair_prob_cache: dict[
-            tuple[bool, int], tuple[np.ndarray, np.ndarray, np.ndarray]
+            tuple[bool, int],
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                tuple[Any, ...],
+                dict[tuple[Any, Any], list[int]],
+            ],
         ] = {}
-        self.__initialize_pop__()
+        self._initialize_pop()
 
     def _invalidate_pair_cache(self) -> None:
         self._pair_prob_cache.clear()
@@ -146,30 +151,25 @@ class Population:
         return filter_by_tags(candidates, run_id=self.run_id)
 
     def _filter_candidates_by_ga_eligibility(self, candidates):
-        """Filter candidates by ``ga_eligible`` (fail-closed by default via ``ga_eligible_default``)."""
+        """Filter candidates by ``ga_eligible`` (fail-closed when tag is missing)."""
         kept = []
         n_missing = 0
         n_ineligible = 0
         for cand in candidates:
             raw_tag = get_tag(cand, "ga_eligible", default=None)
             if raw_tag is None:
-                eligible = self.ga_eligible_default
-                if not eligible:
-                    n_missing += 1
+                n_missing += 1
+            elif not bool(raw_tag):
+                n_ineligible += 1
             else:
-                eligible = bool(raw_tag)
-                if not eligible:
-                    n_ineligible += 1
-            if eligible:
                 kept.append(cand)
         if n_missing or n_ineligible:
             logger.debug(
                 "Population GA eligibility filter excluded %d candidate(s) "
-                "(missing ga_eligible tag=%d, ga_eligible=False=%d; default=%s).",
+                "(missing ga_eligible tag=%d, ga_eligible=False=%d).",
                 n_missing + n_ineligible,
                 n_missing,
                 n_ineligible,
-                self.ga_eligible_default,
             )
         return kept
 
@@ -186,7 +186,7 @@ class Population:
         """Sort key placing higher-ranked candidates first with stable tie-breaking."""
         return (-self._candidate_rank_score(atoms), _population_tie_id(atoms))
 
-    def __initialize_pop__(self):
+    def _initialize_pop(self):
         """Private method that initializes the population when
         the population is created.
         """
@@ -232,7 +232,7 @@ class Population:
         self._max_generation: int | None = None
         for c in all_cand:
             self._record_generation(c)
-        self.__calc_participation__()
+        self._calc_participation()
 
     def _record_generation(self, atoms: Atoms) -> None:
         gen = get_tag(atoms, "generation", default=None)
@@ -245,7 +245,7 @@ class Population:
         if self._max_generation is None or gen_i > self._max_generation:
             self._max_generation = gen_i
 
-    def __calc_participation__(self) -> None:
+    def _calc_participation(self) -> None:
         """Determines, from the database, how many times each
         candidate has been used to generate new candidates.
         """
@@ -273,7 +273,7 @@ class Population:
         refreshed).  ``None`` falls back to the database path.
         """
         if not self.pop and new_cand is None:
-            self.__initialize_pop__()
+            self._initialize_pop()
             if _write_log:
                 self._write_log()
             return
@@ -294,17 +294,17 @@ class Population:
         )
 
         for a in new_cand:
-            self.__add_candidate__(a)
+            self._add_candidate(a)
             self._record_generation(a)
             if already is not None:
                 gaid = a.info.get("confid")
                 if gaid is not None:
                     already.add(int(gaid))
-        self.__calc_participation__()
+        self._calc_participation()
         if _write_log:
             self._write_log()
 
-    def __add_candidate__(self, a):
+    def _add_candidate(self, a):
         """Adds a single candidate to the population."""
         score_a = self._candidate_rank_score(a)
 
@@ -317,7 +317,7 @@ class Population:
             return
 
         # Check duplicates against current population members first so
-        # looks_like rediscovery counts match __initialize_pop__ even when a
+        # looks_like rediscovery counts match _initialize_pop even when a
         # worse duplicate arrives after the population is full.
         for i, b in enumerate(self.pop):
             if self.comparator.looks_like(a, b):
@@ -356,25 +356,25 @@ class Population:
         self._invalidate_pair_cache()
 
     def _rank_fitness_from_scores(
-        self, scores: list[float], indecies: Any, with_history: bool, transform: Any
+        self, scores: list[float], indices: Any, with_history: bool, transform: Any
     ) -> list[float]:
-        if isinstance(indecies, int):
-            indecies = [indecies]
+        if isinstance(indices, int):
+            indices = [indices]
         quantiles = _normalized_rank_quantiles(scores)
         if not quantiles or max(scores) - min(scores) <= 1e-12:
-            f = [1.0 for _ in indecies]
+            f = [1.0 for _ in indices]
         else:
-            f = [transform(quantiles[i]) for i in indecies]
+            f = [transform(quantiles[i]) for i in indices]
         if with_history:
-            f = _apply_pairing_history_penalty(f, self.pop, indecies)
+            f = _apply_pairing_history_penalty(f, self.pop, indices)
         return f
 
-    def __get_fitness__(self, indecies, with_history=True):
+    def get_fitness(self, indices, with_history=True):
         """Outlier-invariant rank-quantile Vilhelmsen fitness (maximizing ``raw_score``)."""
         scores = [_raw_score(x) for x in self.pop]
         return self._rank_fitness_from_scores(
             scores,
-            indecies,
+            indices,
             with_history,
             lambda q: 0.5 * (1.0 - tanh(2.0 * (1.0 - q) - 1.0)),
         )
@@ -397,9 +397,9 @@ class Population:
         cache_key = (bool(with_history), len(self.pairs))
         cached = self._pair_prob_cache.get(cache_key)
         if cached is not None:
-            iu, ju, probs = cached
+            iu, ju, probs, _confids, pair_index_map = cached
         else:
-            fit = self.__get_fitness__(range(n_pop), with_history)
+            fit = self.get_fitness(range(n_pop), with_history)
             p = np.clip(np.asarray(fit, dtype=float), 0.0, None)
             if not np.all(np.isfinite(p)) or int(np.count_nonzero(p > 0.0)) < 2:
                 p = np.ones(n_pop, dtype=float)
@@ -409,40 +409,39 @@ class Population:
             if float(np.sum(base_weights)) <= 1e-18:
                 base_weights = np.ones(len(iu), dtype=float)
 
-            confids = [a.info.get("confid") for a in self.pop]
-            unused_mask = np.array(
-                [
-                    not _pair_was_used(confids[int(i)], confids[int(j)], self.pairs)
-                    for i, j in zip(iu, ju, strict=True)
-                ],
-                dtype=bool,
-            )
+            confids = tuple(a.info.get("confid") for a in self.pop)
+            unused_mask = np.empty(len(iu), dtype=bool)
+            pair_index_map = {}
+            for k, (i_val, j_val) in enumerate(zip(iu, ju, strict=True)):
+                ci, cj = confids[int(i_val)], confids[int(j_val)]
+                unused_mask[k] = not _pair_was_used(ci, cj, self.pairs)
+                pair_index_map.setdefault((ci, cj), []).append(k)
+                if ci != cj:
+                    pair_index_map.setdefault((cj, ci), []).append(k)
             masked_weights = np.where(unused_mask, base_weights, 0.0)
             masked_total = float(np.sum(masked_weights))
             weights = masked_weights if masked_total > 1e-18 else base_weights
             probs = weights / float(np.sum(weights))
-            self._pair_prob_cache[cache_key] = (iu, ju, probs)
+            self._pair_prob_cache[cache_key] = (iu, ju, probs, confids, pair_index_map)
 
         draw_probs = probs
         if exclude_pairs:
-            confids = [a.info.get("confid") for a in self.pop]
-            wave_keep = np.array(
-                [
-                    (confids[int(i)], confids[int(j)]) not in exclude_pairs
-                    and (confids[int(j)], confids[int(i)]) not in exclude_pairs
-                    for i, j in zip(iu, ju, strict=True)
-                ],
-                dtype=bool,
-            )
-            wave_weights = np.where(wave_keep, probs, 0.0)
-            wave_total = float(np.sum(wave_weights))
-            if wave_total <= 1e-18:
-                logger.debug(
-                    "All %d candidate parent pairs excluded by exclude_pairs",
-                    len(iu),
-                )
-                return None
-            draw_probs = wave_weights / wave_total
+            excluded_idx: list[int] = []
+            for pair in exclude_pairs:
+                hits = pair_index_map.get(pair)
+                if hits:
+                    excluded_idx.extend(hits)
+            if excluded_idx:
+                wave_weights = probs.copy()
+                wave_weights[excluded_idx] = 0.0
+                wave_total = float(np.sum(wave_weights))
+                if wave_total <= 1e-18:
+                    logger.debug(
+                        "All %d candidate parent pairs excluded by exclude_pairs",
+                        len(iu),
+                    )
+                    return None
+                draw_probs = wave_weights / wave_total
 
         pair_idx = int(self.rng.choice(len(iu), p=draw_probs))
         i_sel, j_sel = int(iu[pair_idx]), int(ju[pair_idx])
@@ -507,7 +506,6 @@ class FitnessStrategyPopulation(Population):
         logfile: str | None = None,
         rng: Any = None,
         run_id: str | None = None,
-        ga_eligible_default: bool = False,
     ) -> None:
         """Initialize fitness strategy population."""
         self.fitness_strategy: FitnessStrategy = resolve_fitness_strategy(
@@ -530,7 +528,6 @@ class FitnessStrategyPopulation(Population):
             logfile=logfile,
             rng=rng,
             run_id=run_id,
-            ga_eligible_default=ga_eligible_default,
         )
 
     def _candidate_rank_score(self, atoms: Atoms) -> float:
@@ -560,13 +557,13 @@ class FitnessStrategyPopulation(Population):
             )
         return float(fitness)
 
-    def __get_fitness__(self, indecies, with_history=True):
+    def get_fitness(self, indices, with_history=True):
         """Calculate fitness based on configured strategy."""
         if self.fitness_strategy == FitnessStrategy.LOW_ENERGY:
-            return super().__get_fitness__(indecies, with_history)
+            return super().get_fitness(indices, with_history)
         all_scores = [self._candidate_rank_score(a) for a in self.pop]
         return self._rank_fitness_from_scores(
-            all_scores, indecies, with_history, lambda q: 0.1 + 0.9 * q
+            all_scores, indices, with_history, lambda q: 0.1 + 0.9 * q
         )
 
     def update(

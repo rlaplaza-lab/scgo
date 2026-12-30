@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import copy
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.singlepoint import SinglePointCalculator
 from ase.optimize import FIRE
 from ase.optimize.optimize import Optimizer
 
@@ -18,19 +16,15 @@ from scgo.constants import (
     DEFAULT_LOCAL_RELAX_STEPS,
     DEFAULT_SYMMETRY_TOL,
 )
-from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag, pop_tags, set_tags
 from scgo.symmetry.constraints import (
     PointGroupProjection,
     attach_point_group_constraint,
 )
-from scgo.system_types.composition import (
-    AdsorbateDefinition,
-    as_adsorbate_definition,
-)
+from scgo.system_types.composition import AdsorbateDefinition
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.helpers import (
-    ensure_float64_forces,
     mark_non_finite_energy_tags,
     perform_local_relaxation,
 )
@@ -81,84 +75,6 @@ def finalize_non_finite_atoms_tags(
     return finite_ok
 
 
-def _reattach_input_metadata(relaxed: Atoms, source: Atoms) -> None:
-    """Copy ``tags`` / ``constraints`` / ``info`` from the input onto an output."""
-    if len(relaxed) == len(source):
-        relaxed.set_tags(source.get_tags())
-        if source.constraints:
-            relaxed.set_constraint(copy.deepcopy(source.constraints))
-    for key, value in source.info.items():
-        if key in relaxed.info:
-            continue
-        if key == "data" or isinstance(value, (dict, list, set, bytearray, np.ndarray)):
-            try:
-                relaxed.info[key] = copy.deepcopy(value)
-            except (TypeError, copy.Error):
-                relaxed.info[key] = value.copy() if hasattr(value, "copy") else value
-        else:
-            relaxed.info[key] = value
-
-
-def _finalize_torchsim_atoms(
-    out: Atoms,
-    reference: Atoms,
-    energy: float,
-    *,
-    forces: np.ndarray | None = None,
-    relaxation_steps: int | None = None,
-    final_fmax: float | None = None,
-    relax_converged: bool | None = None,
-    reattach_metadata: bool = False,
-) -> Atoms:
-    """Apply shared static/optimize result finalization to one Atoms object."""
-    if reattach_metadata:
-        _reattach_input_metadata(out, reference)
-    positions_finite = bool(np.all(np.isfinite(out.get_positions())))
-    energy_finite = math.isfinite(energy)
-    if forces is not None:
-        forces_arr = np.asarray(forces, dtype=np.float64)
-        if forces_arr.shape != (len(out), 3):
-            raise SCGORuntimeError(
-                f"Forces shape mismatch: expected ({len(out)}, 3), "
-                f"got {forces_arr.shape}"
-            )
-        if energy_finite and positions_finite and bool(np.all(np.isfinite(forces_arr))):
-            # Mirror perform_local_relaxation: SPC holds unprojected forces and
-            # ensure_float64_forces projects constraint-adjusted forces into arrays['forces'].
-            out.calc = SinglePointCalculator(out, energy=energy, forces=forces_arr)
-            ensure_float64_forces(out)
-        elif energy_finite and positions_finite:
-            out.arrays.pop("forces", None)
-            out.calc = SinglePointCalculator(out, energy=energy)
-        else:
-            out.arrays.pop("forces", None)
-            out.calc = None
-    elif (
-        energy_finite
-        and positions_finite
-        and ("forces" in out.arrays or out.calc is not None)
-    ):
-        ensure_float64_forces(out)
-    tag_kwargs: dict[str, Any] = {}
-    if relaxation_steps is not None:
-        tag_kwargs["relaxation_steps"] = relaxation_steps
-    if final_fmax is not None and math.isfinite(final_fmax):
-        tag_kwargs["final_fmax"] = float(final_fmax)
-    else:
-        pop_tags(out, "final_fmax")
-    if relax_converged is not None:
-        tag_kwargs["relax_converged"] = bool(relax_converged)
-    finite_tags = {**tag_kwargs, "potential_energy": energy, "raw_score": -energy}
-    finalize_non_finite_atoms_tags(
-        out,
-        energy,
-        extra_tags=tag_kwargs,
-        finite_tags=finite_tags,
-        source_label="TorchSim",
-    )
-    return out
-
-
 class AseBatchRelaxer:
     """Relax structures one-by-one with ASE optimizers.
 
@@ -193,9 +109,16 @@ class AseBatchRelaxer:
         n_slab: int = 0,
         target_point_group: str | None = None,
         symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
-        adsorbate_definition: AdsorbateDefinition | Mapping[str, Any] | None = None,
+        adsorbate_definition: AdsorbateDefinition | None = None,
         preserve_frame: bool = False,
     ) -> None:
+        if adsorbate_definition is not None and not isinstance(
+            adsorbate_definition, AdsorbateDefinition
+        ):
+            raise SCGOValidationError(
+                "adsorbate_definition must be an AdsorbateDefinition or None, "
+                f"got {type(adsorbate_definition).__name__}."
+            )
         self.calculator = calculator
         self.optimizer = optimizer
         self.force_tol = force_tol
@@ -204,7 +127,7 @@ class AseBatchRelaxer:
         self.n_slab = int(n_slab)
         self.target_point_group = target_point_group
         self.symmetry_tol = float(symmetry_tol)
-        self.adsorbate_definition = as_adsorbate_definition(adsorbate_definition)
+        self.adsorbate_definition = adsorbate_definition
         self.preserve_frame = bool(preserve_frame)
         self.last_batch_relax_steps: list[int] = []
         self.last_batch_converged: list[bool] = []

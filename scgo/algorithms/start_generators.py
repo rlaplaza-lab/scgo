@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
-from ase_ga.startgenerator import StartGenerator
 from numpy.random import Generator
 
 from scgo.algorithms.partition_metadata import normalize_adsorbate_fragment_templates
@@ -53,7 +52,7 @@ from scgo.surface.deposition import (
 )
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     SystemType,
     get_system_policy,
 )
@@ -64,18 +63,18 @@ from scgo.utils.parallel_workers import resolve_n_jobs
 from scgo.utils.phase_logging import log_phase_header
 from scgo.utils.rng_helpers import ensure_rng_or_create
 from scgo.utils.site_counts import record_site_type
+from scgo.utils.validation import validate_int_bounds
 
 logger = get_logger(__name__)
 
 _SLAB_RATTLE_MIN_SIGMA_A: float = 1e-4
 _SLAB_RATTLE_NN_FRAC: float = 0.15
 _SLAB_RATTLE_CLEARANCE_FRAC: float = 0.35
-_SLAB_RATTLE_FALLBACK_NN_A: float = 2.5
 _SLAB_RATTLE_FALLBACK_SIGMA_A: float = 5e-3
 _SLAB_ALLOY_SWAP_FRAC: float = 0.35
 
 
-class _BaseStartGenerator(StartGenerator):
+class _BaseStartGenerator:
     """Shared batch-serving and calculator-attachment scaffolding for GA start generators."""
 
     rng: Generator
@@ -95,7 +94,11 @@ class _BaseStartGenerator(StartGenerator):
     ) -> None:
         self.rng = ensure_rng_or_create(rng)
         self.calculator = calculator
-        self.population_size = population_size
+        self.population_size = (
+            validate_int_bounds("population_size", population_size, min_val=1)
+            if population_size is not None
+            else None
+        )
         self.verbosity = verbosity
         self._candidate_count = 0
         self._candidate_batch = None
@@ -107,7 +110,7 @@ class _BaseStartGenerator(StartGenerator):
         previous_search_glob: str,
         n_jobs: int | None,
         adsorbate_definition: AdsorbateDefinition | None,
-        adsorbate_fragment_template: AdsorbateFragmentInput | None,
+        adsorbate_fragment_template: AdsorbatesInput | None,
         cluster_adsorbate_config: ClusterAdsorbateConfig | None,
         target_point_group: str | None,
         symmetry_tol: float,
@@ -183,7 +186,7 @@ class ClusterStartGenerator(_BaseStartGenerator):
         *,
         system_type: SystemType = "gas_cluster",
         adsorbate_definition: AdsorbateDefinition | None = None,
-        adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
+        adsorbate_fragment_template: AdsorbatesInput | None = None,
         cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
         max_hierarchical_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
         verbosity: int = 1,
@@ -206,14 +209,6 @@ class ClusterStartGenerator(_BaseStartGenerator):
             raise SCGOValidationError(
                 "adsorbate_definition, adsorbate_fragment_template, and "
                 "cluster_adsorbate_config are only valid for system_type=gas_cluster_adsorbate"
-            )
-        if (
-            adsorbate_fragment_template is not None
-            or cluster_adsorbate_config is not None
-        ) and adsorbate_definition is None:
-            raise SCGOValidationError(
-                "adsorbate_fragment_template and cluster_adsorbate_config require "
-                "adsorbate_definition"
             )
         if st_pol.has_adsorbate and adsorbate_definition is None:
             raise SCGOValidationError(
@@ -253,7 +248,7 @@ class ClusterStartGenerator(_BaseStartGenerator):
                 "gas_cluster_adsorbate initialization."
             )
 
-        if population_size is not None:
+        if self.population_size is not None:
             log_phase_header(logger, "Population initialization", verbosity=verbosity)
             sym_kw = self._sym_kwargs()
             if self._hierarchical and adsorbate_definition is not None:
@@ -265,7 +260,7 @@ class ClusterStartGenerator(_BaseStartGenerator):
                     self.cluster_adsorbate_config,
                     cluster_init_vacuum=self.vacuum,
                     init_mode=self.mode,
-                    n_structures=population_size,
+                    n_structures=self.population_size,
                     max_placement_attempts=self.max_hierarchical_attempts,
                     batch_site_counts=self._batch_site_type_counts,
                     n_jobs=self.n_jobs,
@@ -276,7 +271,7 @@ class ClusterStartGenerator(_BaseStartGenerator):
             else:
                 self._candidate_batch = create_initial_cluster_batch(
                     composition=composition,
-                    n_structures=population_size,
+                    n_structures=self.population_size,
                     rng=self.rng,
                     vacuum=vacuum,
                     previous_search_glob=previous_search_glob,
@@ -339,7 +334,7 @@ class SurfaceClusterStartGenerator(_BaseStartGenerator):
         previous_search_glob: str = DEFAULT_DB_GLOB,
         n_jobs: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,
-        adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
+        adsorbate_fragment_template: AdsorbatesInput | None = None,
         cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
         verbosity: int = 1,
         target_point_group: str | None = None,
@@ -375,13 +370,13 @@ class SurfaceClusterStartGenerator(_BaseStartGenerator):
             else None
         )
 
-        if population_size is not None:
+        if self.population_size is not None:
             log_phase_header(logger, "Population initialization", verbosity=verbosity)
             self._candidate_batch = create_deposited_cluster_batch(
                 composition=composition,
                 slab=self.slab,
                 blmin=blmin,
-                n_structures=population_size,
+                n_structures=self.population_size,
                 rng=self.rng,
                 config=surface_config,
                 n_jobs=self.n_jobs,
@@ -451,7 +446,11 @@ def rattle_mobile_slab_positions(
     d_mat_masked = np.where(d_mat > 1e-6, d_mat, np.inf)
     row_nn = np.min(d_mat_masked, axis=1)
     finite_nn = row_nn[np.isfinite(row_nn)]
-    d_nn = float(np.median(finite_nn)) if finite_nn.size else _SLAB_RATTLE_FALLBACK_NN_A
+    d_nn = (
+        float(np.median(finite_nn))
+        if finite_nn.size
+        else DEFAULT_REFERENCE_BOND_DIAMETER_A
+    )
     mean_blmin = float(np.mean(list(eff_blmin.values()))) if eff_blmin else 1.5
     sigma = min(
         float(rattle_strength),
@@ -545,11 +544,11 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
         self._is_multimetallic = len(set(self._mobile_numbers.tolist())) > 1
         self._surface_normal_axis = int(surface_normal_axis)
         self._candidate_batch: list[Atoms] = []
-        if population_size is not None:
+        if self.population_size is not None:
             log_phase_header(logger, "Population initialization", verbosity=verbosity)
             self._candidate_batch = [
                 self._make_candidate(slot_idx=slot_idx)
-                for slot_idx in range(max(int(population_size), 1))
+                for slot_idx in range(self.population_size)
             ]
 
     def _diversify_alloy_ordering(self, atoms: Atoms, slot_idx: int) -> Atoms:

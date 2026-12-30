@@ -150,14 +150,12 @@ def probe_db_stoichiometry(
     *,
     require_final_minimum: bool = False,
     exclude_transition_states: bool = False,
-    fallback_to_atoms: bool = False,
 ) -> Counter[str] | None:
     """Return full-system stoichiometry of the first matching relaxed row.
 
-    Queries SQLite ``species`` first to avoid deserializing full ASE ``Atoms``.
-    Returns an empty :class:`~collections.Counter` when no matching relaxed row
-    exists, or ``None`` if the ``species`` table could not be queried (and
-    ``fallback_to_atoms`` is disabled or also fails).
+    Queries SQLite ``species`` (and ``systems.numbers`` blob fallback) to avoid
+    deserializing full ASE ``Atoms``. Returns an empty :class:`~collections.Counter`
+    when no matching relaxed row exists, or ``None`` if probing fails.
     """
     where_sql = relaxed_rows_where_clause(
         require_final_minimum=require_final_minimum,
@@ -165,14 +163,8 @@ def probe_db_stoichiometry(
     )
     try:
         with da.c.managed_connection() as conn:
-            counts, fallback_rowid = _query_stoichiometry_from_conn(conn, where_sql)
-        if counts is not None:
-            return counts
-        if fallback_to_atoms and fallback_rowid is not None:
-            atoms = da.get_atoms(fallback_rowid)
-            if atoms:
-                return get_composition_counts(atoms.get_chemical_symbols())
-        return None
+            counts, _ = _query_stoichiometry_from_conn(conn, where_sql)
+        return counts
     except (
         AttributeError,
         IndexError,
@@ -182,8 +174,6 @@ def probe_db_stoichiometry(
     ) as e:
         if isinstance(e, sqlite3.OperationalError) and is_retryable_error(e):
             raise
-        if fallback_to_atoms:
-            logger.warning("Failed relaxed-candidate probe: %s", e)
         return None
 
 
@@ -446,8 +436,11 @@ def discover_db_files(
                 "Dropped %d non-SCGO paths from registry results",
                 len(registry_files) - len(filtered),
             )
-        if composition is not None:
-            filtered = effective_comp_filter(filtered, composition)
+        # Registry entries already matched exact ``composition_str`` in
+        # ``find_databases(composition=...)``; only run an explicit caller
+        # ``composition_filter`` callable here to avoid re-opening every DB.
+        if composition is not None and composition_filter is not None:
+            filtered = composition_filter(filtered, composition)
         for path in filtered:
             by_resolved[str(path.resolve())] = Path(path)
 

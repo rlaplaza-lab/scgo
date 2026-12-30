@@ -11,6 +11,7 @@ import numpy as np
 from ase import Atoms
 
 from scgo.calculators import torchsim_helpers as _tsh
+from scgo.constants import is_auto_sentinel
 from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
@@ -46,6 +47,7 @@ from scgo.utils.cuda import clear_oom_traceback, release_gpu_memory
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
 from scgo.utils.phase_logging import log_neb_search_summaries
 from scgo.utils.ts_runner_kwargs import NebRunConfig
+from scgo.utils.validation import validate_int_bounds
 
 _MISSING_PAIR_RESULT = "Parallel NEB produced a missing pair result"
 
@@ -65,13 +67,6 @@ class _SetupPair:
     images: list[Atoms]
 
 
-def normalize_parallel_neb_band_cap(parallel_neb_max_bands: int | None) -> int | None:
-    """Return a positive int band cap, or ``None`` when disabled."""
-    if parallel_neb_max_bands is not None and int(parallel_neb_max_bands) > 0:
-        return int(parallel_neb_max_bands)
-    return None
-
-
 def run_parallel_neb_search(
     pairs: list[tuple[int, int]],
     minima: list[tuple[float, Atoms]],
@@ -79,7 +74,7 @@ def run_parallel_neb_search(
     neb_cfg: NebRunConfig,
     run_dir: Path,
     rng: np.random.Generator | None,
-    parallel_neb_max_bands: int | None = None,
+    parallel_neb_max_bands: int | str | None = None,
     relaxer: Any | None = None,
     verbosity: int = 1,
     prebuilt_bands: dict[tuple[int, int], list[Atoms]] | None = None,
@@ -91,6 +86,13 @@ def run_parallel_neb_search(
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
     """Run candidate pairs through native TorchSim multi-band CI-NEB."""
     t_parallel0 = perf_counter()
+    band_cap = (
+        None
+        if is_auto_sentinel(parallel_neb_max_bands, include_none=True)
+        else validate_int_bounds(
+            "parallel_neb_max_bands", parallel_neb_max_bands, min_val=1
+        )
+    )
     eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
         neb_cfg, require_first_order_saddle, hessian_max_mobile
     )
@@ -290,7 +292,6 @@ def run_parallel_neb_search(
 
     if active_bands:
         active_relaxer = _ensure_relaxer()
-        band_cap = normalize_parallel_neb_band_cap(parallel_neb_max_bands)
         atom_budget = neb_cfg.parallel_neb_max_batch_atoms
         if band_cap is not None and band_cap < len(active_bands):
             log_info_v(

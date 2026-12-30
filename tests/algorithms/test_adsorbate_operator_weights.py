@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from ase import Atoms
-from ase_ga.offspring_creator import OperationSelector
-from numpy.random import Generator, default_rng
+from numpy.random import default_rng
 
 from scgo.algorithms.ga_operators import (
     _effective_operator_weight,
@@ -21,16 +20,13 @@ from scgo.utils.mutation_weights import (
 from tests.helpers import blmin_for_atoms, build_pt111_slab
 
 
-def _build_selector(
+def _resolve_weights(
     ops: list,
     name_map: dict[str, int],
     adaptive: dict,
-    *,
-    rng: Generator,
-) -> OperationSelector:
+) -> list[float]:
     apply_adaptive_operator_params(ops, name_map, adaptive)
-    weights = compute_mutation_weights(ops, name_map, adaptive)
-    return OperationSelector(weights, ops, rng=rng)
+    return compute_mutation_weights(ops, name_map, adaptive)
 
 
 def test_partitioned_operators_inherit_base_weights() -> None:
@@ -77,12 +73,9 @@ def test_adsorbate_operator_selector_assigns_weight_to_partitioned_ops() -> None
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
     )
-    selector = _build_selector(ops, name_map, adaptive, rng=default_rng(0))
-    increments = np.diff(np.asarray(selector.rho, dtype=float), prepend=0.0)
-    assert selector.rho[name_map["flattening_core"]] > 0.0
-    assert (
-        increments[name_map["fragment_reposition"]] > increments[name_map["rotational"]]
-    )
+    weights = _resolve_weights(ops, name_map, adaptive)
+    assert weights[name_map["flattening_core"]] > 0.0
+    assert weights[name_map["fragment_reposition"]] > weights[name_map["rotational"]]
 
 
 def test_surface_cluster_adsorbate_selector_uses_whole_mobile_in_plane_slide() -> None:
@@ -113,10 +106,9 @@ def test_surface_cluster_adsorbate_selector_uses_whole_mobile_in_plane_slide() -
         system_type="surface_cluster_adsorbate",
         adsorbate_definition=ads,
     )
-    selector = _build_selector(ops, name_map, adaptive, rng=default_rng(0))
-    increments = np.diff(np.asarray(selector.rho, dtype=float), prepend=0.0)
+    weights = _resolve_weights(ops, name_map, adaptive)
     assert np.isclose(
-        increments[name_map["in_plane_slide"]],
+        weights[name_map["in_plane_slide"]],
         adaptive["operator_weights"]["in_plane_slide"],
         rtol=1e-6,
     )
@@ -135,13 +127,10 @@ def test_zero_weights_uniform_fallback() -> None:
     adaptive = get_adaptive_mutation_config(comp, use_adaptive=True)
     adaptive["operator_weights"] = dict.fromkeys(name_map, 0.0)
 
-    selector = _build_selector(ops, name_map, adaptive, rng=default_rng(0))
+    weights = _resolve_weights(ops, name_map, adaptive)
 
     n_ops = len(ops)
-    increments = np.diff(np.asarray(selector.rho, dtype=float), prepend=0.0)
-    np.testing.assert_allclose(increments, np.full(n_ops, 1.0 / n_ops))
-    drawn = {selector.get_operator() for _ in range(20)}
-    assert drawn.issubset(set(ops)) and len(drawn) >= 2
+    np.testing.assert_allclose(weights, np.full(n_ops, 1.0 / n_ops))
 
 
 def test_stagnation_boost_propagates_to_partitioned_flattening_weight() -> None:

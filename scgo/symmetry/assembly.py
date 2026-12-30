@@ -39,6 +39,7 @@ from scgo.symmetry.analyze import (
 from scgo.symmetry.child_geometry import positions_geometry_ok
 from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import (
+    allow_linear_supergroup,
     cached_wyckoff_positions,
     contains_required_point_group,
     require_point_group_label,
@@ -871,10 +872,11 @@ def _finalize_symmetric_atoms(
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     use_known_higher_groups: bool | None = None,
     verified_sym: ClusterSymmetry | None = None,
+    skip_geometry_check: bool = False,
 ) -> Atoms:
     """Fast raw-xyz geometry gate, NumPy centering, PG check, optional validate, and tags."""
     xyz_arr = np.asarray(xyz, dtype=np.float64)
-    if not positions_geometry_ok(
+    if not skip_geometry_check and not positions_geometry_ok(
         xyz_arr,
         zs,
         symbols,
@@ -893,7 +895,7 @@ def _finalize_symmetric_atoms(
         cell=[cell_side, cell_side, cell_side],
     )
     eff_use_higher = (
-        (len(zs) == 2)
+        allow_linear_supergroup(len(zs), point_group)
         if use_known_higher_groups is None
         else bool(use_known_higher_groups)
     )
@@ -1265,6 +1267,7 @@ def _pack_try_wyckoff(
                 apply_tags=apply_tags,
                 clash_factor=clash_factor,
                 connectivity_factor=cf_norm,
+                skip_geometry_check=True,
             )
         except SCGOValidationError:
             continue

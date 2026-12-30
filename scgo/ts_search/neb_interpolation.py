@@ -15,7 +15,10 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from scgo.ase_ga_patches.mutations._projection import project_steric_and_connectivity
 from scgo.calculators import torchsim_helpers as _tsh
-from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
+from scgo.cluster_adsorbate.constraints import (
+    attach_core_fixatoms,
+    independent_distance_pairs_for_fragment,
+)
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
@@ -62,10 +65,8 @@ from scgo.ts_search.neb_alignment import (
     align_product_for_neb,
 )
 from scgo.ts_search.neb_checkpoint import (
-    _UNSET,
     _clear_cached_energy_tags,
     _extract_relaxed_forces,
-    _Unset,
     _validate_neb_endpoint_species,
     attach_singlepoint_from_relax_output,
 )
@@ -73,16 +74,10 @@ from scgo.ts_search.neb_endpoints import (
     apply_endpoint_constraints_to_band,
     prepare_neb_endpoints,
 )
-from scgo.ts_search.neb_surface import (
-    _bond_edge_set,
-    _cell_array,
-    _effective_mic_pbc,
-    extract_fixbondlengths_pairs,
-)
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
     atoms_has_periodic_cell,
-    dense_mst_from_weights,
+    effective_mic_pbc,
     find_mic_fast,
     pairwise_distances,
     rotation_matrix_a_to_b,
@@ -107,6 +102,7 @@ from scgo.utils.ts_runner_kwargs import (
 )
 from scgo.utils.validation import (
     extract_fixatoms_indices,
+    extract_fixbondlengths_pairs,
     validate_atoms,
     validate_int_bounds,
 )
@@ -140,13 +136,11 @@ _NEB_TWO_STAGE_ADS_BARRIER_FLOOR_EV: float = 0.30
 _NEB_IDPP_REFINE_FMAX: float = 0.1
 _NEB_IDPP_REFINE_STEPS: int = 60
 _IDPP_STERIC_CLASH_FACTOR: float = 0.55
+_IDPP_ROBUST_PROMINENCE_EV: float = 0.35
 _IDPP_OVERLAP_MIN_SEP_A: float = 0.05
 _IDPP_OVERLAP_MARGIN_A: float = 0.01
 _IDPP_OVERLAP_MAX_PASSES: int = 6
 _IDPP_STERIC_PROJECT_MAX_STEPS: int = 6
-_SCAFFOLD_MIN_EDGE_A: float = 1e-6
-_SCAFFOLD_MIN_REL_AREA: float = 1e-3
-_SCAFFOLD_MIN_REL_VOL: float = 1e-3
 _NEB_CART_DISP_D_COV_MULT: float = 2.4
 _NEB_CART_DISP_GATE_MULT: float = 3.0
 
@@ -233,14 +227,14 @@ def _fragment_endpoint_distances_agree(
     d_r = pairwise_distances(
         reactant.get_positions()[idx],
         cell=reactant.cell,
-        pbc=_effective_mic_pbc(reactant, n_slab=n_slab),
+        pbc=effective_mic_pbc(reactant, n_slab=n_slab),
         use_mic=mic,
         require_any_pbc=True,
     )
     d_p = pairwise_distances(
         product.get_positions()[idx],
         cell=product.cell,
-        pbc=_effective_mic_pbc(product, n_slab=n_slab),
+        pbc=effective_mic_pbc(product, n_slab=n_slab),
         use_mic=mic,
         require_any_pbc=True,
     )
@@ -290,8 +284,8 @@ def _select_fragment_anchor(
     p_pos = product.get_positions()
     r_sup = r_pos[support]
     p_sup = p_pos[support]
-    cell = _cell_array(reactant.cell) if mic else None
-    pbc = _effective_mic_pbc(reactant, n_slab=n_slab) if mic else None
+    cell = np.asarray(reactant.cell.array, dtype=float) if mic else None
+    pbc = effective_mic_pbc(reactant, n_slab=n_slab) if mic else None
     best_i = idx[0]
     best_score = float("inf")
     for atom_i in idx:
@@ -355,8 +349,8 @@ def _unwrap_fragment_about_row(
     arr = np.asarray(pts, dtype=float)
     if len(arr) <= 1 or not atoms_has_periodic_cell(atoms):
         return arr
-    cell = _cell_array(atoms.cell)
-    pbc_eff = _effective_mic_pbc(atoms, n_slab=n_slab)
+    cell = np.asarray(atoms.cell.array, dtype=float)
+    pbc_eff = effective_mic_pbc(atoms, n_slab=n_slab)
     if ref_row == 0:
         return unwrap_fragment_positions(arr, cell, pbc_eff, use_mic=True)
     swapped = arr.copy()
@@ -483,8 +477,8 @@ def resolve_neb_band_params(
             if mic and bool(np.any(reactant.pbc)):
                 dlt_mic, _ = find_mic_fast(
                     dlt,
-                    _cell_array(reactant.cell),
-                    _effective_mic_pbc(reactant, n_slab=n_slab_i),
+                    np.asarray(reactant.cell.array, dtype=float),
+                    effective_mic_pbc(reactant, n_slab=n_slab_i),
                 )
                 dlt = np.asarray(dlt_mic, dtype=float)
             d2 = np.sum(dlt * dlt, axis=1)
@@ -652,8 +646,8 @@ def _relieve_zero_overlaps_for_idpp(
     movable_group = {
         a: grp for a, grp in atom_group.items() if fixed_or_slab.isdisjoint(grp)
     }
-    pbc_eff = _effective_mic_pbc(sub_images[0], n_slab=n_slab)
-    cell_arr = _cell_array(sub_images[0].cell)
+    pbc_eff = effective_mic_pbc(sub_images[0], n_slab=n_slab)
+    cell_arr = np.asarray(sub_images[0].cell.array, dtype=float)
     use_mic_eff = bool(mic and np.any(pbc_eff))
     fallback_dirs = np.eye(3, dtype=float)[[2, 0, 1]]  # +z first (lifts off slabs)
     for sub_img in sub_images[1:-1]:
@@ -846,8 +840,8 @@ def _slerp_rigid_fragment_about_com(
     if mic and atoms_has_periodic_cell(images[0]):
         d_com_mic, _ = find_mic_fast(
             d_com.reshape(1, 3),
-            _cell_array(images[0].cell),
-            _effective_mic_pbc(images[0], n_slab=n_slab),
+            np.asarray(images[0].cell.array, dtype=float),
+            effective_mic_pbc(images[0], n_slab=n_slab),
         )
         d_com = np.asarray(d_com_mic, dtype=float).reshape(3)
     n_img = len(images)
@@ -893,82 +887,6 @@ def _restore_agreed_fixbondlengths_on_subset(
             mic=eff_com_mic,
             n_slab=n_slab,
         )
-
-
-def _minimally_rigid_scaffold_edges(
-    members: Sequence[int],
-    positions: np.ndarray,
-    *,
-    atoms: Atoms | None = None,
-    n_slab: int = 0,
-) -> list[tuple[int, int]]:
-    """Return a minimally rigid 3D trilateration edge set (3n-6 edges for n >= 4).
-
-    Collinear fragments with ``n >= 3`` (e.g., ``CO2``, ``HCN``) and planar or
-    collinear fragments with ``n >= 4`` (e.g., ``H2CO``, ``HCOO``, ``CO3``,
-    ``NO3``, ``C2H2``, benzene) have rank-deficient all-pairs / 4-point
-    tetrahedron Jacobians under ``FixBondLengths``; for those, fall back to
-    covalent bonded-graph edges (or a Euclidean spanning tree).
-    """
-    idx = [int(m) for m in members]
-    n = len(idx)
-    if n < 2:
-        return []
-    if n == 2:
-        return [(idx[0], idx[1])]
-    pts = np.asarray(positions, dtype=float)[idx]
-    if atoms is not None and atoms_has_periodic_cell(atoms):
-        pts = _unwrap_fragment_about_row(pts, 0, atoms, n_slab=n_slab)
-
-    def _fallback_edges() -> list[tuple[int, int]]:
-        if atoms is not None:
-            sub = atoms[idx]
-            bond_edges = sorted(
-                {
-                    (min(idx[u], idx[v]), max(idx[u], idx[v]))
-                    for u, v in _bond_edge_set(
-                        sub, None, use_mic=atoms_has_periodic_cell(atoms)
-                    )
-                }
-            )
-            if bond_edges:
-                return bond_edges
-        _bn, mst_edges = dense_mst_from_weights(pairwise_distances(pts))
-        return [(min(idx[u], idx[v]), max(idx[u], idx[v])) for u, v, _w in mst_edges]
-
-    d0 = np.linalg.norm(pts - pts[0], axis=1)
-    a1 = int(np.argmax(d0)) or 1
-    v01 = pts[a1] - pts[0]
-    len01 = float(np.linalg.norm(v01))
-    areas = np.linalg.norm(np.cross(pts - pts[0], v01), axis=1)
-    areas[[0, a1]] = -1.0
-    a2 = int(np.argmax(areas))
-    max_area = float(areas[a2])
-    scale = max(len01, 1.0)
-    if len01 < _SCAFFOLD_MIN_EDGE_A or max_area < _SCAFFOLD_MIN_REL_AREA * (scale**2):
-        return _fallback_edges()
-    if n == 3:
-        return [(idx[0], idx[1]), (idx[0], idx[2]), (idx[1], idx[2])]
-
-    vols = np.abs((pts - pts[0]) @ np.cross(v01, pts[a2] - pts[0]))
-    vols[[0, a1, a2]] = -1.0
-    a3 = int(np.argmax(vols))
-    max_vol = float(vols[a3])
-    if max_vol < _SCAFFOLD_MIN_REL_VOL * (scale**3):
-        return _fallback_edges()
-    if n == 4:
-        return [(idx[a], idx[b]) for a in range(4) for b in range(a + 1, 4)]
-    core_local = (0, a1, a2, a3)
-    core = [idx[k] for k in core_local]
-    edges = [(core[i], core[j]) for i in range(4) for j in range(i + 1, 4)]
-    core_set = set(core_local)
-    edges.extend(
-        (anc, g_i)
-        for loc_i, g_i in enumerate(idx)
-        if loc_i not in core_set
-        for anc in core[:3]
-    )
-    return edges
 
 
 def _apply_rigid_adsorbate_pose_interpolation(
@@ -1039,10 +957,13 @@ def _apply_rigid_adsorbate_pose_interpolation(
         fixed_set = set(fixed_global_indices or ())
         rigid_edges: list[tuple[int, int]] = list(agreed_bond_pairs)
         for members, _anchor in rigid_specs:
+            idx = [int(m) for m in members]
+            frag_pos = _unwrap_fragment_about_row(
+                r_pos[idx], 0, reactant, n_slab=n_slab
+            )
             rigid_edges.extend(
-                _minimally_rigid_scaffold_edges(
-                    members, r_pos, atoms=reactant, n_slab=n_slab
-                )
+                (idx[i_loc], idx[j_loc])
+                for i_loc, j_loc in independent_distance_pairs_for_fragment(frag_pos, 0)
             )
         rigid_edges = [
             (a, b)
@@ -1200,13 +1121,19 @@ def _project_idpp_steric_clashes(
     fixed_interp_indices: set[int],
     agreed_bonds: list[tuple[int, int]],
     posed_atoms: set[int],
+    *,
+    prescreen_clash_distance: float = CLASH_HARD_CAP_FACTOR,
 ) -> None:
     """Relieve residual steric clashes on interior IDPP images while preserving rigid fragments."""
     n_slab, n_core, ads_frag_lengths = dims
     a1 = images[0]
+    clash_factor = min(
+        float(BLMIN_RATIO_DEFAULT),
+        max(_IDPP_STERIC_CLASH_FACTOR, float(prescreen_clash_distance)),
+    )
     soft_blmin = build_blmin_from_zs(
         sorted({int(z) for z in a1.get_atomic_numbers()}),
-        ratio=min(BLMIN_RATIO_DEFAULT, _IDPP_STERIC_CLASH_FACTOR),
+        ratio=clash_factor,
     )
     mob_tags = np.arange(-1, -(len(a1) - n_slab) - 1, -1, dtype=int)
     rigid_merge_edges = list(agreed_bonds)
@@ -1242,16 +1169,14 @@ def _project_idpp_steric_clashes(
         dists, ri, rj = _mobile_pair_distances_with_radii(
             img, n_slab=n_slab, mic=mic, include_slab=(n_slab > 0), plan=pair_plan
         )
-        if dists.size > 0 and bool(
-            np.any(dists < (ri + rj) * _IDPP_STERIC_CLASH_FACTOR)
-        ):
+        if dists.size > 0 and bool(np.any(dists < (ri + rj) * clash_factor)):
             p_all = img.get_positions().copy()
             p_all[n_slab:] = project_steric_and_connectivity(
                 p_all[n_slab:],
                 mob_nums,
                 soft_blmin,
                 cell=img.get_cell(),
-                pbc=_effective_mic_pbc(img, n_slab=n_slab),
+                pbc=effective_mic_pbc(img, n_slab=n_slab),
                 tags=mob_tags,
                 use_tags=bool(rigid_groups),
                 movable_mask=mob_mov_mask,
@@ -1271,8 +1196,11 @@ def _refine_neb_band_idpp(
     mic_opts: tuple[bool, bool],
     dims: tuple[int, int | None, int | None, list[int] | None],
     fixed_interp_indices: set[int],
+    *,
+    prescreen_clash_distance: float = CLASH_HARD_CAP_FACTOR,
 ) -> None:
     """Run rigid-adsorbate/subset interpolation, linear bond restore, and IDPP steric projection."""
+    method = normalize_neb_interpolation_method(method)
     mic, linear_seed_mic = mic_opts
     n_slab, n_core_mobile, n_adsorbate_mobile, ads_frag_lengths = dims
     a1_copy, a2_copy = images[0], images[-1]
@@ -1318,8 +1246,7 @@ def _refine_neb_band_idpp(
             agreed_bond_pairs=agreed_bonds,
         )
 
-    norm_method = normalize_neb_interpolation_method(method)
-    if norm_method == "linear" and len(images) > 2 and (n_slab > 0 or n_core > 0):
+    if method == "linear" and len(images) > 2 and (n_slab > 0 or n_core > 0):
         _restore_agreed_fixbondlengths(
             images,
             tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
@@ -1330,7 +1257,7 @@ def _refine_neb_band_idpp(
             n_slab=n_slab,
             n_core=n_core,
         )
-    elif norm_method == "idpp" and len(images) > 2 and len(a1_copy) > n_slab:
+    elif method == "idpp" and len(images) > 2 and len(a1_copy) > n_slab:
         _project_idpp_steric_clashes(
             images,
             (n_slab, n_core, ads_frag_lengths),
@@ -1338,6 +1265,7 @@ def _refine_neb_band_idpp(
             fixed_interp_indices,
             agreed_bonds,
             posed_atoms,
+            prescreen_clash_distance=prescreen_clash_distance,
         )
 
 
@@ -1359,6 +1287,7 @@ def interpolate_path(
     neb_surface_cell_remap: bool = True,
     neb_surface_max_lattice_shift: int = DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT,
     neb_interpolation_bond_tolerance_a: float | None = None,
+    neb_prescreen_clash_distance: float = CLASH_HARD_CAP_FACTOR,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
     | None = None,
@@ -1450,10 +1379,12 @@ def interpolate_path(
         raw_fixed_indices.update(range(n_slab_i, n_slab_i + n_core_i))
         p_pin = a2_copy.get_positions().copy()
         core_ref = a1_copy.get_positions()[core_sl]
-        if float(np.max(np.abs(p_pin[core_sl] - core_ref))) > FROZEN_CORE_SNAP_TOL_A:
+        max_diff = float(np.max(np.abs(p_pin[core_sl] - core_ref)))
+        if max_diff > 0.0:
             p_pin[core_sl] = core_ref
             a2_copy.set_positions(p_pin, apply_constraint=False)
-            _clear_cached_energy_tags(a2_copy)
+            if max_diff > FROZEN_CORE_SNAP_TOL_A:
+                _clear_cached_energy_tags(a2_copy)
 
     r_all, p_all_ep = a1_copy.get_positions(), a2_copy.get_positions()
     fixed_interp_indices = {
@@ -1468,6 +1399,7 @@ def interpolate_path(
         (bool(mic), linear_seed_mic),
         (n_slab_i, n_core_mobile, n_adsorbate_mobile, adsorbate_fragment_lengths),
         fixed_interp_indices,
+        prescreen_clash_distance=neb_prescreen_clash_distance,
     )
 
     if perturb_sigma > 0.0:
@@ -1567,7 +1499,9 @@ def _mobile_pair_distances_with_radii(
     dlt = pos[pair_j] - pos[pair_i]
     if mic and np.any(atoms.pbc):
         dlt, _ = find_mic_fast(
-            dlt, _cell_array(atoms.cell), _effective_mic_pbc(atoms, n_slab=n_slab)
+            dlt,
+            np.asarray(atoms.cell.array, dtype=float),
+            effective_mic_pbc(atoms, n_slab=n_slab),
         )
     return np.linalg.norm(dlt, axis=1), ri, rj
 
@@ -1587,7 +1521,9 @@ def _endpoint_mobile_max_displacement(
         return 0.0
     if mic and bool(np.any(reactant.pbc)):
         dlt, _ = find_mic_fast(
-            dlt, _cell_array(reactant.cell), _effective_mic_pbc(reactant, n_slab=n_slab)
+            dlt,
+            np.asarray(reactant.cell.array, dtype=float),
+            effective_mic_pbc(reactant, n_slab=n_slab),
         )
     return float(np.linalg.norm(dlt, axis=1).max())
 
@@ -1623,6 +1559,7 @@ def interpolate_kwargs_from_neb_config(
         "neb_surface_cell_remap": neb_cfg.neb_surface_cell_remap,
         "neb_surface_max_lattice_shift": neb_cfg.neb_surface_max_lattice_shift,
         "neb_interpolation_bond_tolerance_a": neb_cfg.neb_interpolation_bond_tolerance_a,
+        "neb_prescreen_clash_distance": neb_cfg.neb_prescreen_clash_distance,
         "connectivity_factor": neb_cfg.connectivity_factor,
         "allow_symmetry_copies": not bool(neb_cfg.freeze_core_geometry),
         "freeze_core_geometry": bool(neb_cfg.freeze_core_geometry),
@@ -1886,16 +1823,11 @@ def build_validated_neb_band_from_cfg(
     calculator: Any | None = None,
     prebuilt_band: Sequence[Atoms] | None = None,
     prepare_endpoints: bool = True,
-    system_type_override: SystemType | None | _Unset = _UNSET,
+    polish_frozen_core: bool = True,
     interpolate_fn: Callable[..., list[Atoms]] = interpolate_path,
     validate_path_fn: Callable[..., None] = validate_initial_neb_path,
 ) -> list[Atoms]:
     """Prepare endpoints, build (or constrain prebuilt) NEB band, and validate geometry."""
-    eff_sys_type = (
-        neb_cfg.system_type
-        if isinstance(system_type_override, _Unset)
-        else system_type_override
-    )
     if prebuilt_band is not None:
         imgs = list(prebuilt_band)
         if imgs and imgs[-1].info.get("scgo_band_geom_verified"):
@@ -1909,15 +1841,17 @@ def build_validated_neb_band_from_cfg(
     else:
         if prepare_endpoints:
             react_ep, prod_ep = prepare_neb_endpoints(atom_i, atom_j, neb_cfg)
+        elif polish_frozen_core and neb_cfg.freeze_core_geometry:
+            react_ep, prod_ep = copy_atoms(atom_i), copy_atoms(atom_j)
+        else:
+            react_ep, prod_ep = atom_i, atom_j
+        if polish_frozen_core:
             react_ep, prod_ep = align_and_polish_frozen_core_pair(
                 react_ep, prod_ep, neb_cfg, relaxer=relaxer, calculator=calculator
             )
-        else:
-            react_ep, prod_ep = atom_i, atom_j
         interp_kw = interpolate_kwargs_from_neb_config(
             neb_cfg, rng=rng, verbosity=verbosity
         )
-        interp_kw["system_type"] = eff_sys_type
         imgs = interpolate_fn(react_ep, prod_ep, **interp_kw)
         if (
             imgs
@@ -1933,7 +1867,7 @@ def build_validated_neb_band_from_cfg(
         mic=neb_cfg.neb_interpolation_mic,
         max_endpoint_mismatch=neb_cfg.max_endpoint_mismatch,
         clash_distance=neb_cfg.neb_prescreen_clash_distance,
-        system_type=eff_sys_type,
+        system_type=neb_cfg.system_type,
         n_core_mobile=neb_cfg.n_core_mobile,
         ts_target_mode=neb_cfg.ts_target_mode,
         freeze_core_geometry=bool(neb_cfg.freeze_core_geometry),
@@ -1979,7 +1913,7 @@ def build_ts_torchsim_relaxer(
             resolved_steps = int(neb_steps)
         elif neb_cfg is not None:
             sample_mob_syms = (
-                minima[0][1].get_chemical_symbols()[max(0, int(neb_cfg.n_slab)) :]
+                mobile_chemical_symbols(minima[0][1], n_slab=neb_cfg.n_slab)
                 if minima
                 else []
             )
@@ -2127,7 +2061,7 @@ def idpp_band_optimization_priority(
     energies: list[float] | np.ndarray,
     *,
     min_saddle_prominence: float = DEFAULT_MIN_SADDLE_PROMINENCE_EV,
-    robust_prominence: float = 0.35,
+    robust_prominence: float = _IDPP_ROBUST_PROMINENCE_EV,
 ) -> tuple[int, float, float]:
     """Sort key for NEB attempt order (higher tier ``[0]``, then ascending ``[1], [2]``).
 

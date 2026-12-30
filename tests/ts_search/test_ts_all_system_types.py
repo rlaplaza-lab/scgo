@@ -643,10 +643,10 @@ def test_neb_finds_first_order_ts_across_all_six_system_types_cpu(
         f"{system_type}: expected exact first-order saddle (n_imaginary_modes=1), "
         f"got {ts_res['n_imaginary_modes']} (freq={ts_res.get('ts_imaginary_freq_cm')})"
     )
-    assert ts_res["ts_imaginary_freq_cm"] is not None
+    assert isinstance(ts_res["ts_imaginary_freq_cm"], (int, float))
     assert float(ts_res["ts_imaginary_freq_cm"]) < -15.0
-    assert ts_res["ts_mode_tangent_overlap"] is not None
-    assert float(ts_res["ts_mode_tangent_overlap"]) > 0.85
+    assert isinstance(ts_res["ts_mode_tangent_overlap"], (int, float))
+    assert 0.85 < float(ts_res["ts_mode_tangent_overlap"]) <= 1.0
 
 
 _GPU_PT111_KWARGS: dict[str, Any] = {

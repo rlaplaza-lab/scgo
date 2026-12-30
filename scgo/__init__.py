@@ -56,26 +56,18 @@ from scgo.param_presets import (
     AVAILABLE_UMA_MODELS,
     AVAILABLE_UPET_MODELS,
     get_default_params,
-    get_default_uma_params,
-    get_default_upet_params,
     get_diversity_params,
     get_high_energy_params,
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
-    get_low_effort_uma_ga_params,
-    get_low_effort_upet_ga_params,
-    get_minimal_ga_params,
     get_testing_params,
     get_torchsim_ga_params,
     get_ts_search_params,
-    get_uma_ga_benchmark_params,
-    get_upet_ga_benchmark_params,
 )
 from scgo.runner_api import (
     CompositionInput,
     build_one_element_compositions,
     build_two_element_compositions,
-    log_go_ts_summary,
     parse_composition_arg,
     resolve_workflow_seed,
     run_go,
@@ -112,7 +104,6 @@ from scgo.utils.logging import (
     configure_logging,
     get_logger,
 )
-from scgo.utils.rng_helpers import get_child_rng_or_none
 
 
 def __dir__() -> list[str]:
@@ -168,17 +159,10 @@ __all__ = [
     "get_diversity_params",
     "get_high_energy_params",
     "get_low_effort_torchsim_ga_params",
-    "get_low_effort_upet_ga_params",
-    "get_low_effort_uma_ga_params",
     "get_low_effort_ts_search_params",
-    "get_minimal_ga_params",
     "get_testing_params",
-    "get_ts_search_params",
-    "get_default_uma_params",
-    "get_default_upet_params",
     "get_torchsim_ga_params",
-    "get_uma_ga_benchmark_params",
-    "get_upet_ga_benchmark_params",
+    "get_ts_search_params",
     # Main run API (see scgo.runner_api)
     "CompositionInput",
     "build_one_element_compositions",
@@ -188,13 +172,11 @@ __all__ = [
     "run_go_campaign",
     "run_go_ts",
     "run_go_ts_campaign",
-    "log_go_ts_summary",
     "parse_composition_arg",
     "run_ts_campaign",
     "run_ts_search",
     "select_scgo_minima_algorithm",
     # Utilities
-    "get_child_rng_or_none",
     "get_cluster_formula",
     "get_ordered_formula",
     "get_system_path_key",

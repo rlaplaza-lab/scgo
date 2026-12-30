@@ -40,6 +40,9 @@ MIN_ATOMIC_DISTANCE_WARNING: float = 0.5
 CLOSE_CONTACT_RADIUS_SCALE: float = 0.5
 """Default covalent-radii sum scale for close-contact warning checks."""
 
+DEFAULT_CLUSTER_INIT_VACUUM_A: float = 8.0
+"""Default vacuum padding (Å) around gas/cluster-adsorbate initialization cells."""
+
 DEFAULT_FREQ_REF_MASS_AMU: float = 20.0
 """Reference atomic mass (amu) anchoring mass-scaled imaginary-frequency cutoffs."""
 

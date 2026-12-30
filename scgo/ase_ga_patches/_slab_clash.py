@@ -35,7 +35,7 @@ import numpy as np
 from ase import Atoms
 from scipy.spatial.distance import cdist, pdist
 
-from scgo.initialization.steric_scoring import blmin_matrix
+from scgo.initialization.atomic_radii import blmin_matrix
 from scgo.system_types import SystemType, slab_is_search_target
 from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.geometry_math import (

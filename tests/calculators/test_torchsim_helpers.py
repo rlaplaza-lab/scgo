@@ -1010,7 +1010,7 @@ def test_relax_batch_retries_on_max_metric_sticky_scaler(
         return False
 
     monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.is_cuda_oom_error", _record_oom
+        "scgo.calculators.torchsim_autobatch.is_cuda_oom_error", _record_oom
     )
 
     results = relaxer.relax_batch(
@@ -1309,7 +1309,7 @@ def test_optimize_warp_oom_retries_after_one_release(
     monkeypatch.setattr(
         "scgo.calculators.torchsim_helpers.release_gpu_memory", _release
     )
-    monkeypatch.setattr("scgo.calculators.torchsim_helpers.is_cuda_oom_error", _spy)
+    monkeypatch.setattr("scgo.calculators.torchsim_autobatch.is_cuda_oom_error", _spy)
 
     results = relaxer.relax_batch(atoms)
     assert [energy for energy, _atoms in results] == [1.0, 2.0]
@@ -1537,13 +1537,8 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
     assert h_mace is not None
     np.testing.assert_allclose(h_mace, 5.0 * eye6)
 
-    # Default FairChem & UPET loader helpers trigger compat shims before model init
+    # Default FairChem & UPET loader helpers initialize models (UPET triggers compat shim).
     events: list[str] = []
-    monkeypatch.setattr(
-        uma_mod,
-        "ensure_fairchem_torchsim_pbc_compat",
-        lambda: events.append("fairchem_compat"),
-    )
     monkeypatch.setattr(
         upet_mod,
         "ensure_metatomic_torchsim_compat",
@@ -1583,7 +1578,7 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
         )[0]
         == "upet_loaded"
     )
-    assert events == ["fairchem_compat", "fairchem_init", "upet_compat", "upet_init"]
+    assert events == ["fairchem_init", "upet_compat", "upet_init"]
 
 
 def test_sync_device_dtype_from_model_warns_on_explicit_override(
@@ -1612,11 +1607,14 @@ def test_sync_device_dtype_from_model_warns_on_explicit_override(
     assert any("differs from model.dtype" in r.message for r in caplog.records)
 
 
-def test_finalize_torchsim_atoms_non_finite_stale_fmax_and_deep_metadata() -> None:
-    """Non-finite energy omits raw_score; missing/NaN final_fmax clears stale value; info deep-copied."""
+def test_finalize_torchsim_atoms_metadata_forces_and_validation() -> None:
+    """_finalize_torchsim_atoms handles non-finite tags, deep info copy, SPC raw forces, and shape checks."""
+    import numpy as np
     from ase import Atoms
+    from ase.constraints import FixAtoms
 
-    from scgo.calculators.ase_batch_relaxer import _finalize_torchsim_atoms
+    from scgo.calculators.torchsim_params import _finalize_torchsim_atoms
+    from scgo.exceptions import SCGORuntimeError
     from scgo.metadata.atoms import get_tag, set_tags
 
     src = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
@@ -1653,11 +1651,23 @@ def test_finalize_torchsim_atoms_non_finite_stale_fmax_and_deep_metadata() -> No
     )
     assert get_tag(out_none, "final_fmax") is None
 
+    # Finite run attaches SPC raw forces and stores constraint-projected forces in arrays.
+    src_fixed = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]])
+    src_fixed.set_constraint(FixAtoms(indices=[0]))
+    raw_f = np.array([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]], dtype=float)
+    out_fixed = _finalize_torchsim_atoms(
+        Atoms("Pt2", positions=src_fixed.positions.copy()),
+        src_fixed,
+        -5.0,
+        forces=raw_f,
+        reattach_metadata=True,
+    )
+    assert out_fixed.calc is not None
+    np.testing.assert_allclose(out_fixed.get_forces(apply_constraint=False), raw_f)
+    np.testing.assert_allclose(out_fixed.arrays["forces"][0], [0.0, 0.0, 0.0])
+    np.testing.assert_allclose(out_fixed.arrays["forces"][1], [-1.0, -2.0, -3.0])
+
     # Non-(N, 3) force arrays must raise SCGORuntimeError.
-    import numpy as np
-
-    from scgo.exceptions import SCGORuntimeError
-
     for bad_forces in (np.zeros((2, 2)), np.zeros((2,)), np.zeros((1, 3))):
         with pytest.raises(SCGORuntimeError, match="Forces shape mismatch"):
             _finalize_torchsim_atoms(
@@ -1804,14 +1814,18 @@ def test_neb_fire_step_keys_and_max_steps_zero_oom_scaler_routing(
     assert captured_opt_kw["fire_flavor"] == "ase_fire"
 
     # 2) relax_neb_subset_recovering routes max_steps=0 OOM recovery to scaler_kind="static".
-    seen_kinds: list[str | None] = []
+    seen_kinds: list[str] = []
 
-    def _record_recovering(items: Any, **kw: Any) -> list[Any]:
-        _ = items
-        seen_kinds.append(kw.get("scaler_kind"))
+    def _spy_backoff(_factor: float, *, kind: str = "all") -> bool:
+        seen_kinds.append(kind)
+        return False
+
+    def _record_recovering(_items: Any, **kw: Any) -> list[Any]:
+        kw["backoff_scalers"](0.8)
         return []
 
-    monkeypatch.setattr(relaxer, "_run_items_recovering_oom", _record_recovering)
+    monkeypatch.setattr(relaxer, "_backoff_batcher_scalers", _spy_backoff)
+    monkeypatch.setattr(ts_neb, "run_items_recovering_oom", _record_recovering)
     for steps_val in (0, 5):
         ts_neb.relax_neb_subset_recovering(
             relaxer,
@@ -1899,30 +1913,6 @@ def test_mace_committee_calculator_raises_and_detected() -> None:
         try_extract_torchsim_model_from_mace_calculator(committee)  # type: ignore[arg-type]
 
 
-def test_finalize_torchsim_atoms_attaches_spc_and_projects_forces() -> None:
-    """_finalize_torchsim_atoms attaches SPC raw forces and stores constraint-projected forces in arrays."""
-    import numpy as np
-    from ase import Atoms
-    from ase.constraints import FixAtoms
-
-    from scgo.calculators.ase_batch_relaxer import _finalize_torchsim_atoms
-
-    src = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]])
-    src.set_constraint(FixAtoms(indices=[0]))
-    raw_f = np.array([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]], dtype=float)
-    out = _finalize_torchsim_atoms(
-        Atoms("Pt2", positions=src.positions.copy()),
-        src,
-        -5.0,
-        forces=raw_f,
-        reattach_metadata=True,
-    )
-    assert out.calc is not None
-    np.testing.assert_allclose(out.get_forces(apply_constraint=False), raw_f)
-    np.testing.assert_allclose(out.arrays["forces"][0], [0.0, 0.0, 0.0])
-    np.testing.assert_allclose(out.arrays["forces"][1], [-1.0, -2.0, -3.0])
-
-
 def test_walk_sum_model_ignores_non_sum_model_containers() -> None:
     """_walk_sum_model must only unwrap exact torch_sim SumModel instances."""
     from scgo.calculators.torchsim_models import unwrap_torchsim_base_model
@@ -1934,3 +1924,76 @@ def test_walk_sum_model_ignores_non_sum_model_containers() -> None:
     inner = object()
     wrapper = _FakeSerialContainer([inner, object()])
     assert unwrap_torchsim_base_model(wrapper) is wrapper
+
+
+def test_autobatch_oom_bisection_warning_filters_and_mace_reload_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cover step_down_scaler, run_items_recovering_oom, warning filter idempotence, and MACE reload warning."""
+    import logging
+
+    from scgo.calculators import torchsim_autobatch as ab
+    from scgo.calculators import torchsim_helpers as tsh
+    from scgo.utils import torchsim_policy as tsp
+
+    assert ab.step_down_scaler(100.0, 10.0, 0.5) == pytest.approx(50.0)
+    assert ab.step_down_scaler(15.0, 10.0, 0.5) == pytest.approx(
+        10.0 * ab.OOM_SCALER_FLOOR_CLAMP_RATIO
+    )
+    assert ab.step_down_scaler(10.0, 10.0, 0.5) is None
+
+    seen_sizes: list[int] = []
+
+    def _run_once(sub: list[int]) -> list[int]:
+        seen_sizes.append(len(sub))
+        if len(sub) > 1:
+            raise RuntimeError("CUDA out of memory")
+        return [x * 10 for x in sub]
+
+    out = ab.run_items_recovering_oom(
+        [1, 2, 3, 4],
+        run_once_fn=_run_once,
+        evict_and_release_vram=lambda: "released",
+        backoff_scalers=lambda _f: False,
+        item_noun="items",
+        same_batch_retry=False,
+        scaler_backoff_steps=0,
+        on_single_item_oom=lambda x, _msg, _rep: [-x],
+    )
+    assert out == [10, 20, 30, 40]
+    assert seen_sizes == [4, 2, 1, 1, 2, 1, 1]
+
+    class _StubMace:
+        model_name = "mace_matpes_0"
+        dispersion_xc = None
+
+    monkeypatch.setattr(tsp, "is_mace_like_calculator", lambda _c: True)
+    monkeypatch.setattr(tsp, "is_uma_like_calculator", lambda _c: False)
+    monkeypatch.setattr(tsp, "is_upet_like_calculator", lambda _c: False)
+    monkeypatch.setattr(
+        "scgo.calculators.mace_helpers.try_extract_torchsim_model_from_mace_calculator",
+        lambda _c: None,
+    )
+    monkeypatch.setattr(tsh, "TorchSimBatchRelaxer", lambda **kw: kw)
+    with caplog.at_level("WARNING", logger="scgo.calculators.torchsim_helpers"):
+        tsh.build_torchsim_relaxer(
+            _StubMace(), fmax=0.05, max_steps=10, expected_max_atoms=4
+        )
+    assert any(
+        "Could not extract live MACE module" in r.getMessage() for r in caplog.records
+    )
+
+    ab.register_torchsim_warning_filters()
+    ab.register_torchsim_warning_filters()
+    runners_filters = logging.getLogger("torch_sim.runners").filters
+    assert runners_filters.count(ab._UNCONVERGED_RUNNERS_LOG_FILTER) == 1
+
+    captured_lines: list[str] = []
+
+    def _noisy() -> str:
+        print(f"{ab.MODEL_MEMORY_ESTIMATION} 128 MiB")
+        return "quiet_ok"
+
+    res = ab.call_torchsim_quiet(_noisy, on_complete=captured_lines.extend)
+    assert res == "quiet_ok"
+    assert any(ab.MODEL_MEMORY_ESTIMATION in line for line in captured_lines)

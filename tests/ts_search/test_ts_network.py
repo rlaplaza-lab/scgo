@@ -276,6 +276,9 @@ def test_persist_canonical_ts_entry_retries_operational_error_without_nested_swa
     demote_calls = 0
 
     class _FakeConnC:
+        def select(self, **_kw: Any) -> list[Any]:
+            return []
+
         def update(self, row_id: int, **_kw: Any) -> None:
             nonlocal demote_calls
             demote_calls += 1

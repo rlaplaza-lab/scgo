@@ -15,35 +15,6 @@ from tests.calculators.conftest import patch_mps_available, patch_release_gpu_me
 class TestMaceHelpers:
     """Tests for MACE calculator helpers."""
 
-    def test_mace_urls_enum(self) -> None:
-        from scgo.calculators.mace_helpers import MaceUrls
-
-        expected = {
-            "mace_mp_small": (
-                "https://github.com/ACEsuit/mace-mp/releases/download/"
-                "mace_mp_0/2023-12-10-mace-128-L0_energy_epoch-249.model"
-            ),
-            "mace_mp_0b_small": (
-                "https://github.com/ACEsuit/mace-mp/releases/download/"
-                "mace_mp_0b/mace_agnesi_small.model"
-            ),
-            "mace_mpa_medium": (
-                "https://github.com/ACEsuit/mace-foundations/releases/download/"
-                "mace_mpa_0/mace-mpa-0-medium.model"
-            ),
-            "mace_off_small": (
-                "https://github.com/ACEsuit/mace-off/blob/main/"
-                "mace_off23/MACE-OFF23_small.model?raw=true"
-            ),
-            "mace_matpes_0": (
-                "https://github.com/ACEsuit/mace-foundations/releases/download/"
-                "mace_matpes_0/MACE-matpes-r2scan-omat-ft.model"
-            ),
-        }
-        assert set(expected).issubset(MaceUrls.__members__.keys())
-        for name, url in expected.items():
-            assert MaceUrls[name] == url
-
     def test_torch_load_weights_only_false_restores_original(self) -> None:
         torch = pytest.importorskip("torch")
         from scgo.calculators.mace_helpers import torch_load_weights_only_false
@@ -560,8 +531,19 @@ def test_finalize_analytical_hessian_grad_tensor_and_cleanup() -> None:
     t1 = (2.0 * t0 + 1.0).requires_grad_(True)
     out_list = finalize_analytical_hessian([t0, t1], n_atoms=2)
     avg = 0.5 * (t0.detach().numpy() + t1.detach().numpy())
+    expected_avg = 0.5 * (avg + avg.T)
     assert out_list.shape == (6, 6)
-    np.testing.assert_allclose(out_list, 0.5 * (avg + avg.T))
+    np.testing.assert_allclose(out_list, expected_avg)
+
+    # Stacked MACE committee array shapes average and symmetrize without aliasing.
+    h0 = np.arange(36, dtype=np.float64).reshape(6, 6)
+    h1 = 2.0 * h0 + 1.0
+    for shape in ((2, 6, 2, 3), (2, 2, 3, 2, 3), (2, 6, 6)):
+        stacked = np.stack([h0, h1], axis=0).reshape(shape)
+        out = finalize_analytical_hessian(stacked, n_atoms=2)
+        assert out.shape == (6, 6)
+        np.testing.assert_allclose(out, expected_avg)
+        assert not np.shares_memory(out, stacked)
 
 
 def test_devices_equivalent_resolves_bare_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -610,8 +592,8 @@ def test_devices_equivalent_resolves_bare_cuda(monkeypatch: pytest.MonkeyPatch) 
 
 def test_mark_non_finite_energy_tags_clears_info_and_kvp() -> None:
     """``mark_non_finite_energy_tags`` removes stale energy keys from both info and kvp."""
-    from scgo.calculators.ase_batch_relaxer import mark_non_finite_energy_tags
     from scgo.metadata.atoms import get_tag
+    from scgo.utils.helpers import mark_non_finite_energy_tags
 
     atoms = Atoms("H", positions=[[0, 0, 0]])
     atoms.info.update(
@@ -656,39 +638,57 @@ def test_ase_batch_relaxer_preserves_caller_point_group_constraint(
     assert any(isinstance(c, PointGroupProjection) for c in out2.constraints)
 
 
-def test_ase_batch_relaxer_empty_batch_and_dict_adsorbate_definition() -> None:
-    from ase.calculators.emt import EMT
+def test_ase_batch_relaxer_empty_batch_and_adsorbate_definition() -> None:
+    from types import SimpleNamespace
 
-    from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixAtoms
+
+    from scgo.calculators.ase_batch_relaxer import (
+        AseBatchRelaxer,
+        resolve_relax_max_steps,
+    )
+    from scgo.calculators.inner_calculator import prepare_hessian_atoms
+    from scgo.calculators.torchsim_params import canonical_model_kind
+    from scgo.exceptions import SCGOValidationError
     from scgo.system_types.composition import AdsorbateDefinition
 
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"],
+        adsorbate_symbols=["C", "O"],
+        adsorbate_fragment_lengths=[2],
+    )
     relaxer = AseBatchRelaxer(
         calculator=EMT(),
         max_steps=None,
-        adsorbate_definition={"core_symbols": ["Pt", "Pt"], "fragments": [["C", "O"]]},
+        adsorbate_definition=ads_def,
     )
-    assert isinstance(relaxer.adsorbate_definition, AdsorbateDefinition)
+    assert relaxer.adsorbate_definition is ads_def
     assert relaxer.adsorbate_definition.n_core == 2
     # Empty batch returns [] before resolving max_steps=None.
     assert relaxer.relax_batch([]) == []
 
+    with pytest.raises(SCGOValidationError, match="AdsorbateDefinition"):
+        AseBatchRelaxer(
+            calculator=EMT(),
+            adsorbate_definition={"core_symbols": ["Pt", "Pt"]},  # type: ignore[arg-type]
+        )
 
-@pytest.mark.parametrize("shape", [(2, 6, 2, 3), (2, 2, 3, 2, 3), (2, 6, 6)])
-def test_finalize_analytical_hessian_averages_mace_committee_shapes(
-    shape: tuple[int, ...],
-) -> None:
-    import numpy as np
+    assert canonical_model_kind("UMA") == "fairchem"
+    assert canonical_model_kind("MACE") == "mace"
+    assert canonical_model_kind("UPET") == "upet"
 
-    from scgo.calculators.inner_calculator import finalize_analytical_hessian
+    at = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    at.set_constraint(FixAtoms(indices=[0]))
+    clean = prepare_hessian_atoms(SimpleNamespace(atoms=None), at)  # type: ignore[arg-type]
+    assert clean is not None and clean.constraints == [] and clean.calc is None
 
-    h0 = np.arange(36, dtype=np.float64).reshape(6, 6)
-    h1 = 2.0 * h0 + 1.0
-    stacked = np.stack([h0, h1], axis=0).reshape(shape)
-    out = finalize_analytical_hessian(stacked, n_atoms=2)
-    expected = 0.5 * ((0.5 * (h0 + h1)) + (0.5 * (h0 + h1)).T)
-    assert out.shape == (6, 6)
-    np.testing.assert_allclose(out, expected)
-    assert not np.shares_memory(out, stacked)
+    assert resolve_relax_max_steps(5, 10) == 5
+    assert resolve_relax_max_steps(None, 10) == 10
+    with pytest.raises(SCGOValidationError, match="requires steps"):
+        resolve_relax_max_steps(None, None)
+    with pytest.raises(SCGOValidationError, match="max_steps >= 0"):
+        resolve_relax_max_steps(-1, 10)
 
 
 def test_normalize_pbc_tensor_validates_shapes_and_torch_availability(

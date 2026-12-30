@@ -220,17 +220,3 @@ def test_package_version_at_least(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(importlib.metadata, "version", _missing)
     assert mlip_extras.package_version_at_least("torch-sim-atomistic", "0.7.0") is None
-
-    # Missing packaging dependency must return None instead of raising ModuleNotFoundError.
-    import builtins
-
-    real_import = builtins.__import__
-
-    def _no_packaging(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "packaging" or name.startswith("packaging."):
-            raise ModuleNotFoundError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(importlib.metadata, "version", _fake_ver("0.7.0"))
-    monkeypatch.setattr(builtins, "__import__", _no_packaging)
-    assert mlip_extras.package_version_at_least("torch-sim-atomistic", "0.7.0") is None

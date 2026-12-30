@@ -28,10 +28,7 @@ from scgo.ts_search.neb_interpolation import (
     neb_stage2_step_budget,
     validate_initial_neb_path,
 )
-from scgo.ts_search.parallel_neb import (
-    normalize_parallel_neb_band_cap,
-    run_parallel_neb_search,
-)
+from scgo.ts_search.parallel_neb import run_parallel_neb_search
 from tests.ts_search.neb_fixtures import (
     SIMULATED_OOM,
     StubNebRelaxer,
@@ -509,10 +506,27 @@ def test_neb_run_config_from_resolved_knobs_and_small_helpers() -> None:
     assert cfg.neb_surface_max_lattice_shift == 2 and cfg.min_saddle_prominence is None
     assert neb_stage2_step_budget(100, 10) == 90
     assert neb_stage2_step_budget(4, 10) == 1
-    assert normalize_parallel_neb_band_cap(None) is None
-    assert normalize_parallel_neb_band_cap(0) is None
-    assert normalize_parallel_neb_band_cap(-2) is None
-    assert normalize_parallel_neb_band_cap(4) == 4
+    assert (
+        resolve_ts_neb_knobs("gas_cluster", {"parallel_neb_max_bands": None})[
+            "parallel_neb_max_bands"
+        ]
+        is None
+    )
+    assert (
+        resolve_ts_neb_knobs("gas_cluster", {"parallel_neb_max_bands": "auto"})[
+            "parallel_neb_max_bands"
+        ]
+        is None
+    )
+    assert (
+        resolve_ts_neb_knobs("gas_cluster", {"parallel_neb_max_bands": 4})[
+            "parallel_neb_max_bands"
+        ]
+        == 4
+    )
+    for bad_cap in (0, -2, True, False):
+        with pytest.raises(SCGOValidationError, match="parallel_neb_max_bands"):
+            resolve_ts_neb_knobs("gas_cluster", {"parallel_neb_max_bands": bad_cap})
 
 
 @pytest.mark.parametrize(
@@ -677,11 +691,10 @@ def test_relax_neb_bands_nan_validation_unwrap_and_oom_recovery(
     # x wraps across Lx=4 (3.8 -> -0.2), while z jump of +6.2 > Lz/2 stays unwrapped at 8.2.
     assert unw_slab[-1].positions[1, 0] == pytest.approx(-0.2)
     assert unw_slab[-1].positions[1, 2] == pytest.approx(8.2)
-    # Matches ASE/surface _effective_mic_pbc displacement identically.
-    from scgo.ts_search.neb_surface import _effective_mic_pbc
-    from scgo.utils.geometry_math import find_mic_fast
+    # Matches ASE/surface effective_mic_pbc displacement identically.
+    from scgo.utils.geometry_math import effective_mic_pbc, find_mic_fast
 
-    eff_pbc = _effective_mic_pbc(slab_r, n_slab=1)
+    eff_pbc = effective_mic_pbc(slab_r, n_slab=1)
     dr_ase, _ = find_mic_fast(
         slab_p.positions - slab_r.positions, slab_r.cell.array, eff_pbc
     )

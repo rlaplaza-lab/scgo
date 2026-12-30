@@ -392,8 +392,8 @@ def test_supported_deposit_validation_ignores_3d_pbc_vacuum_wrap_and_exposes_ste
     None
 ):
     """3D-PBC slabs never wrap across vacuum; stepped vdW graphite exposes lower terrace."""
-    from scgo.surface.deposition import combine_slab_adsorbate
     from scgo.surface.validation import validate_supported_cluster_deposit
+    from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 
     # 1) Slab with pbc=(True, True, True) and atom floating near top of cell (within 1 A of
     #    bottom image via z-wrap) must NOT register as contacting/clashing with the slab.
@@ -407,7 +407,7 @@ def test_supported_deposit_validation_ignores_3d_pbc_vacuum_wrap_and_exposes_ste
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    combined = combine_slab_adsorbate(slab, floating)
+    combined = concatenate_inherit_cell_pbc(slab, floating)
     ok, msg = validate_supported_cluster_deposit(
         combined, len(slab), surface_normal_axis=2, use_mic=True
     )

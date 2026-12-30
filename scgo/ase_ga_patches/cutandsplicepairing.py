@@ -39,9 +39,10 @@ from scgo.ase_ga_patches.mutations._projection import (
     project_steric_and_connectivity,
     seat_positions_onto_slab,
 )
+from scgo.constants import MIN_ATOMIC_DISTANCE_WARNING
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import blmin_matrix
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
-from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType, slab_is_search_target, uses_surface
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
@@ -548,6 +549,9 @@ class CutAndSplicePairing(OffspringCreator):
                     unit_n,
                     self.blmin,
                     is_projectable=True,
+                    cell=cell_arr,
+                    pbc=prepared.pbc,
+                    use_mic=use_mic_seam,
                 )
                 if 0.0 < t_sep <= max_shift:
                     out = out.copy()
@@ -1014,48 +1018,38 @@ class CutAndSplicePairing(OffspringCreator):
         g_b: int,
     ) -> bool:
         """Return True if placed moieties ``(origin_a, g_a)`` and ``(origin_b, g_b)`` clash."""
-        c_a = prep.centers1[g_a] if origin_a == 0 else prep.centers2[g_a]
-        c_b = prep.centers1[g_b] if origin_b == 0 else prep.centers2[g_b]
-        c_delta = c_a - c_b
-        use_mic = prep.pbc is not None and bool(np.any(prep.pbc))
-        if use_mic:
-            _, c_dists = find_mic_fast(c_delta.reshape(1, 3), prep.cell, prep.pbc)
-            c_sep = float(c_dists[0])
-        else:
-            c_sep = float(np.linalg.norm(c_delta))
-
         atoms_a = prep.target_groups[g_a][1]
         atoms_b = prep.target_groups[g_b][1]
-        if prep.req_matrix is not None:
-            if len(atoms_a) == 1 and len(atoms_b) == 1:
-                min_sep = float(prep.req_matrix[atoms_a[0], atoms_b[0]])
-            else:
-                min_sep = float(
-                    max(
-                        np.max(prep.req_matrix[atoms_a, atoms_a]),
-                        np.max(prep.req_matrix[atoms_b, atoms_b]),
-                    )
-                )
-        else:
-            min_sep = 0.5
-        if c_sep < min_sep:
-            return True
+        use_mic = prep.pbc is not None and bool(np.any(prep.pbc))
 
-        if prep.req_matrix is not None and (len(atoms_a) > 1 or len(atoms_b) > 1):
-            pos_a = (prep.pos1 if origin_a == 0 else prep.pos2)[atoms_a]
-            pos_b = (prep.pos1 if origin_b == 0 else prep.pos2)[atoms_b]
-            deltas = pos_a[:, None, :] - pos_b[None, :, :]
+        if len(atoms_a) == 1 and len(atoms_b) == 1:
+            c_a = prep.centers1[g_a] if origin_a == 0 else prep.centers2[g_a]
+            c_b = prep.centers1[g_b] if origin_b == 0 else prep.centers2[g_b]
+            c_delta = c_a - c_b
             if use_mic:
-                _, flat_dists = find_mic_fast(
-                    deltas.reshape(-1, 3), prep.cell, prep.pbc
-                )
-                dists = flat_dists.reshape(len(atoms_a), len(atoms_b))
+                _, c_dists = find_mic_fast(c_delta.reshape(1, 3), prep.cell, prep.pbc)
+                c_sep = float(c_dists[0])
             else:
-                dists = np.linalg.norm(deltas, axis=-1)
+                c_sep = float(np.linalg.norm(c_delta))
+            min_sep = (
+                float(prep.req_matrix[atoms_a[0], atoms_b[0]])
+                if prep.req_matrix is not None
+                else MIN_ATOMIC_DISTANCE_WARNING
+            )
+            return c_sep < min_sep
+
+        pos_a = (prep.pos1 if origin_a == 0 else prep.pos2)[atoms_a]
+        pos_b = (prep.pos1 if origin_b == 0 else prep.pos2)[atoms_b]
+        deltas = pos_a[:, None, :] - pos_b[None, :, :]
+        if use_mic:
+            _, flat_dists = find_mic_fast(deltas.reshape(-1, 3), prep.cell, prep.pbc)
+            dists = flat_dists.reshape(len(atoms_a), len(atoms_b))
+        else:
+            dists = np.linalg.norm(deltas, axis=-1)
+        if prep.req_matrix is not None:
             req_sub = prep.req_matrix[np.ix_(atoms_a, atoms_b)]
-            if bool(np.any(dists < req_sub)):
-                return True
-        return False
+            return bool(np.any(dists < req_sub))
+        return bool(np.any(dists < MIN_ATOMIC_DISTANCE_WARNING))
 
     def _evaluate_cut_positions(
         self, prep: _PreparedCutParents, cutting_point: Any, cutting_normal: Any

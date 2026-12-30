@@ -329,9 +329,10 @@ def test_adaptive_layer_cluster_threshold_auto_handles_rumpled_slab() -> None:
 def test_surface_and_cluster_adsorbate_guards_and_helpers() -> None:
     """Cover prepare_atoms_for_local_relax surface_config=None guard, retry budget clamp, slab_layers=1, and deposit policy."""
     from scgo.cluster_adsorbate.hierarchical import _fixed_core_retry_budget
+    from scgo.cluster_adsorbate.sites import count_site_candidates
     from scgo.surface.deposition import outward_slab_site_candidates
     from scgo.surface.presets import make_graphite_surface_config
-    from scgo.surface.validation import effective_deposit_validation_policy
+    from scgo.surface.validation import _effective_deposit_validation_policy
     from scgo.system_types import StructureValidationPolicy
 
     slab = build_layered_slab()
@@ -350,12 +351,18 @@ def test_surface_and_cluster_adsorbate_guards_and_helpers() -> None:
     assert _fixed_core_retry_budget(200, 3) == 8
     assert _fixed_core_retry_budget(4, 3) == 4
 
-    pol = effective_deposit_validation_policy(
+    pol_single = _effective_deposit_validation_policy(
         StructureValidationPolicy(),
         n_core_mobile=0,
         adsorbate_fragment_lengths=[2],
     )
-    assert pol is not None
+    assert pol_single.allow_adsorbate_surface_detachment is False
+    pol_multi = _effective_deposit_validation_policy(
+        StructureValidationPolicy(),
+        n_core_mobile=0,
+        adsorbate_fragment_lengths=[2, 2],
+    )
+    assert pol_multi.allow_adsorbate_surface_detachment is True
 
     # slab_layers == 1 sets n_relax_top_slab_layers=None cleanly.
     g1 = make_graphite_surface_config(slab_layers=1, slab_repeat_xy=2)
@@ -369,4 +376,5 @@ def test_surface_and_cluster_adsorbate_guards_and_helpers() -> None:
         pbc=False,
     )
     sites = outward_slab_site_candidates(non_pbc_slab, axis=2)
-    assert sites is not None
+    assert count_site_candidates(sites) > 0
+    assert len(sites["facet"]) > 0

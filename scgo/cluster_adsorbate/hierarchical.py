@@ -16,6 +16,7 @@ from scgo.cluster_adsorbate.helpers import resolve_fragment_anchor_and_bond_axis
 from scgo.cluster_adsorbate.placement import place_fragments_on_core
 from scgo.cluster_adsorbate.sites import get_or_compute_surface_site_candidates
 from scgo.constants import (
+    DEFAULT_CLUSTER_INIT_VACUUM_A,
     DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
@@ -37,13 +38,10 @@ from scgo.initialization._batch_runner import (
 from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     resolve_adsorbate_fragments,
 )
-from scgo.utils.combine_atoms import (
-    concatenate_inherit_cell_pbc as combine_core_adsorbate,
-)
-from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc, copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.parallel_workers import resolve_n_jobs
 from scgo.utils.rng_helpers import create_child_rng
@@ -167,7 +165,7 @@ def _place_fragments_on_core(
         ),
         clash_atoms_for=lambda mobile: mobile,
         initial_mobile=core,
-        combine_mobile=combine_core_adsorbate,
+        combine_mobile=concatenate_inherit_cell_pbc,
         batch_site_counts=batch_site_counts,
     )
     if placed is None:
@@ -226,7 +224,7 @@ def _build_adsorbate_only_cluster(
             site_candidates=None,
             clash_atoms_for=lambda mob: mob,
             initial_mobile=base,
-            combine_mobile=combine_core_adsorbate,
+            combine_mobile=concatenate_inherit_cell_pbc,
             batch_site_counts=batch_site_counts,
             update_site_core=True,
             forbid_fragment_recombination=False,
@@ -265,10 +263,10 @@ def build_hierarchical_core_fragment_cluster(
     adsorbate_definition: AdsorbateDefinition,
     rng: Generator,
     previous_search_glob: str,
-    fragment_templates: AdsorbateFragmentInput | None,
+    fragment_templates: AdsorbatesInput | None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None,
     *,
-    cluster_init_vacuum: float = 8.0,
+    cluster_init_vacuum: float = DEFAULT_CLUSTER_INIT_VACUUM_A,
     init_mode: str = "smart",
     max_placement_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
     batch_site_counts: dict[str, int] | None = None,
@@ -375,10 +373,10 @@ def build_hierarchical_core_fragment_cluster_batch(
     adsorbate_definition: AdsorbateDefinition,
     rng: Generator,
     previous_search_glob: str,
-    fragment_templates: AdsorbateFragmentInput | None,
+    fragment_templates: AdsorbatesInput | None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None,
     *,
-    cluster_init_vacuum: float = 8.0,
+    cluster_init_vacuum: float = DEFAULT_CLUSTER_INIT_VACUUM_A,
     init_mode: str = "smart",
     n_structures: int = 1,
     max_placement_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,

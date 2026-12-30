@@ -50,6 +50,21 @@ def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
         mod: Any = importlib.import_module(mod_name)
     except ImportError:
         return
+    calc_cls = getattr(mod, "AllNeighborsCalculator", None)
+    if getattr(mod, "__file__", None) is not None and (
+        (
+            mod_name.startswith("metatomic_ase")
+            and package_version_at_least("metatomic-ase", "0.1.5") is True
+        )
+        or (
+            mod_name.startswith("metatomic_torchsim")
+            and package_version_at_least("metatomic-torchsim", "0.1.9") is True
+        )
+    ):
+        if calc_cls is not None:
+            calc_cls._scgo_mixed_pbc_compat = True
+        return
+
     compute_nvalchemi = getattr(mod, "_compute_requested_neighbors_nvalchemi", None)
     orig_nl = getattr(mod, "nvalchemi_neighbor_list", None)
     if (
@@ -88,30 +103,18 @@ def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
         mod.__dict__["nvalchemi_neighbor_list"] = _contiguous_nvalchemi_nl
         mod.__dict__["_scgo_contiguous_nvalchemi_compat"] = True
 
-    calc_cls = getattr(mod, "AllNeighborsCalculator", None)
     if calc_cls is None or getattr(calc_cls, "_scgo_mixed_pbc_compat", False):
         return
     orig_compute = getattr(calc_cls, "compute", None)
     if not callable(orig_compute):
         return
-    if getattr(mod, "__file__", None) is not None:
-        if (
-            mod_name.startswith("metatomic_ase")
-            and package_version_at_least("metatomic-ase", "0.1.5") is True
-        ):
-            calc_cls._scgo_mixed_pbc_compat = True
-            return
-        if (
-            mod_name.startswith("metatomic_torchsim")
-            and package_version_at_least("metatomic-torchsim", "0.1.9") is True
-        ):
-            calc_cls._scgo_mixed_pbc_compat = True
-            return
 
     has_nvalchemi = bool(getattr(mod, "HAS_NVALCHEMIOPS", False))
     compute_vesin = getattr(mod, "_compute_requested_neighbors_vesin", None)
     if not callable(compute_nvalchemi) or not callable(compute_vesin):
         return
+
+    import torch
 
     @functools.wraps(orig_compute)
     def _compat_compute(self: Any, systems: Any) -> Any:
@@ -119,12 +122,14 @@ def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
             system.device.type == "cuda" for system in systems
         )
         if can_use_nvalchemi and systems:
-            import torch
-
-            pbcs = torch.stack([system.pbc for system in systems], dim=0)
-            can_use_nvalchemi = bool(
-                (pbcs.all(dim=-1) | ~pbcs.any(dim=-1)).all().item()
-            )
+            if len(systems) == 1:
+                pbc = systems[0].pbc
+                can_use_nvalchemi = bool((pbc.all() | ~pbc.any()).item())
+            else:
+                pbcs = torch.stack([system.pbc for system in systems], dim=0)
+                can_use_nvalchemi = bool(
+                    (pbcs.all(dim=-1) | ~pbcs.any(dim=-1)).all().item()
+                )
         if can_use_nvalchemi:
             systems = compute_nvalchemi(
                 systems=systems,

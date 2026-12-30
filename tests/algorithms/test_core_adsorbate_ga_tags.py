@@ -73,7 +73,7 @@ def test_core_adsorbate_partition_details(
     ("helper_name", "bad_lengths"),
     [
         ("core_adsorbate_partition_details", [2]),
-        ("adsorbate_partition_metadata", [3]),
+        ("ga_run_metadata_extras", [3]),
     ],
 )
 def test_partition_helpers_reject_length_mismatch(
@@ -90,11 +90,20 @@ def test_partition_helpers_reject_length_mismatch(
     object.__setattr__(ads, "adsorbate_fragment_lengths", bad_lengths)
 
     with pytest.raises(SCGOValidationError, match="fragment_lengths"):
-        getattr(pm, helper_name)(
-            "gas_cluster_adsorbate",
-            ["Pt", "Pt", "O", "H", "O", "H"],
-            ads,
-        )
+        if helper_name == "ga_run_metadata_extras":
+            pm.ga_run_metadata_extras(
+                None,
+                0,
+                "gas_cluster_adsorbate",
+                ["Pt", "Pt", "O", "H", "O", "H"],
+                ads,
+            )
+        else:
+            pm.core_adsorbate_partition_details(
+                "gas_cluster_adsorbate",
+                ["Pt", "Pt", "O", "H", "O", "H"],
+                ads,
+            )
 
 
 @pytest.mark.parametrize(

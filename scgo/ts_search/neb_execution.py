@@ -11,13 +11,10 @@ import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
-from scgo.system_types import SystemType
 from scgo.ts_search.neb_checkpoint import (
     _UNEXPECTED_PAIR_ERRORS,
-    _UNSET,
     UnexpectedPairErrorTracker,
     _detach_result_calculators,
-    _Unset,
     attach_singlepoint_from_relax_output,
     make_ts_result_from_config,
     record_pair_result,
@@ -75,20 +72,8 @@ class PairExecutionSession:
             self.minima,
             i,
             j,
-            system_type=self.neb_cfg.system_type,
-            ts_target_mode=self.neb_cfg.ts_target_mode,
-            freeze_core_geometry=self.neb_cfg.freeze_core_geometry,
+            neb_cfg=self.neb_cfg,
             require_first_order_saddle=self.require_first_order_saddle,
-            neb_fmax=self.neb_cfg.neb_fmax,
-            neb_n_images=self.neb_cfg.neb_n_images,
-            neb_spring_constant=self.neb_cfg.neb_spring_constant,
-            neb_steps=self.neb_cfg.neb_steps,
-            neb_interpolation_method=self.neb_cfg.neb_interpolation_method,
-            neb_interpolation_mic=self.neb_cfg.neb_interpolation_mic,
-            neb_align_endpoints=self.neb_cfg.neb_align_endpoints,
-            neb_perturb_sigma=self.neb_cfg.neb_perturb_sigma,
-            neb_climb=self.neb_cfg.neb_climb,
-            neb_tangent_method=self.neb_cfg.neb_tangent_method,
             neb_backend="torchsim" if self.use_torchsim else "ase",
         )
         if resumed is not None:
@@ -365,7 +350,6 @@ def finalize_neb_band_result(
     unusable_reason: str | None = None,
     band_runtime_failure: bool = False,
     neb_cfg: NebRunConfig,
-    system_type: SystemType | None | _Unset = _UNSET,
     force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None,
     hessian_fn: Callable[[Atoms], np.ndarray | None] | None,
     require_first_order_saddle: bool,
@@ -431,15 +415,11 @@ def finalize_neb_band_result(
         )
 
     try:
-        eff_system_type = (
-            neb_cfg.system_type if isinstance(system_type, _Unset) else system_type
-        )
         _finalize_neb_result(
             result,
             final_images,
             logger=active_log,
             neb_cfg=neb_cfg,
-            system_type=eff_system_type,
             force_fn=force_fn,
             hessian_fn=hessian_fn,
             require_first_order_saddle=require_first_order_saddle,
@@ -483,7 +463,6 @@ def apply_torchsim_band_output(
     out: Any,
     *,
     neb_cfg: NebRunConfig,
-    system_type: SystemType | None | _Unset = _UNSET,
     force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None,
     hessian_fn: Callable[[Atoms], np.ndarray | None] | None,
     require_first_order_saddle: bool,
@@ -508,7 +487,6 @@ def apply_torchsim_band_output(
         unusable_reason=unusable_reason,
         band_runtime_failure=is_runtime_failure,
         neb_cfg=neb_cfg,
-        system_type=system_type,
         force_fn=force_fn,
         hessian_fn=hessian_fn,
         require_first_order_saddle=require_first_order_saddle,

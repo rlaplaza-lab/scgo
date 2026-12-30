@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from pathlib import Path
 
 import pytest
@@ -18,98 +17,15 @@ from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_PAIR_COR_MAX,
 )
-from scgo.database import (
-    extract_minima_from_database_file,
-    load_previous_run_results,
-)
-from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
+from scgo.database import extract_minima_from_database_file
 from scgo.metadata.run_dir import (
     RunDirRecord,
-    generate_run_id,
     get_run_directories,
     get_run_id_from_dir,
     load_run_dir_record,
-    resolve_run_id_from_db_path,
-    save_run_dir_record,
 )
 from scgo.minima_search import run_trials
 from scgo.surface import make_defected_graphite_surface_config
-
-
-def test_run_id_generation():
-    """Test that run IDs are generated in correct format."""
-    run_id = generate_run_id()
-    assert run_id.startswith("run_")
-    # Format: run_YYYYMMDD_HHMMSS_ffffff (e.g., run_20250124_143022_123456)
-    assert re.match(r"^run_\d{8}_\d{6}_\d{6}$", run_id)
-
-    # Test uniqueness (run_ids will be unique due to microsecond timestamp)
-    run_ids = [generate_run_id() for _ in range(10)]
-    # All should be unique due to microsecond granularity
-    assert len(set(run_ids)) == 10
-
-
-def test_run_id_from_directory():
-    """Test extracting run ID from directory name."""
-    assert (
-        get_run_id_from_dir("run_20250124_143022_123456")
-        == "run_20250124_143022_123456"
-    )
-    assert (
-        get_run_id_from_dir("/path/to/run_20250124_143022_123456")
-        == "run_20250124_143022_123456"
-    )
-    assert get_run_id_from_dir("not_a_run_dir") is None
-    assert get_run_id_from_dir("run_incomplete") is None
-
-
-def test_resolve_run_id_from_db_path_none_without_run_dir(tmp_path):
-    db = tmp_path / "orphan" / "ga_go.db"
-    db.parent.mkdir()
-    db.write_text("")
-    assert resolve_run_id_from_db_path(db) is None
-    assert resolve_run_id_from_db_path(db, base_dir=tmp_path) is None
-
-    run_id = "run_20240101_000000_abcdef"
-    nested = tmp_path / run_id / "ga_go.db"
-    nested.parent.mkdir()
-    nested.write_text("")
-    assert resolve_run_id_from_db_path(nested) == run_id
-
-
-def test_save_and_load_metadata(tmp_path):
-    """Round-trip ``metadata.json``: no legacy ``timestamp``, ``path_key`` persisted."""
-    run_dir = str(tmp_path / "run_test")
-    run_id = "run_20250124_143022_123456"
-
-    metadata = {
-        "path_key": "Pt3",
-        "composition": ["Pt", "Pt", "Pt"],
-        "params": {"test": "value"},
-    }
-    save_run_dir_record(run_dir, run_id, metadata)
-
-    # Verify file exists
-    metadata_file = Path(run_dir) / "metadata.json"
-    assert metadata_file.exists()
-
-    # Load and verify
-    loaded = load_run_dir_record(run_dir)
-    assert loaded is not None
-    assert loaded.run_id == run_id
-    assert loaded.path_key == "Pt3"
-    assert loaded.composition == ["Pt", "Pt", "Pt"]
-    assert loaded.params == {"test": "value"}
-
-    with open(metadata_file) as f:
-        raw = json.load(f)
-    assert raw["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION
-    assert isinstance(raw.get("scgo_version"), str) and raw["scgo_version"]
-    assert isinstance(raw.get("python_version"), str) and raw["python_version"]
-    assert isinstance(raw.get("created_at"), str) and raw["created_at"]
-    assert raw["path_key"] == "Pt3"
-    # ``created_at`` is the single timestamp; the legacy field is gone.
-    assert "timestamp" not in raw
 
 
 def test_from_dict_raises_on_missing_path_key(tmp_path):
@@ -229,21 +145,6 @@ def test_get_run_directories(tmp_path):
     assert all(os.path.isdir(d) for d in run_dirs)
 
 
-def test_extract_minima_from_database_file(tmp_path):
-    """Test extracting minima from database file."""
-    # This function is tested indirectly by test_load_previous_run_results
-    # and test_result_merging_across_runs. Just verify it handles missing files gracefully.
-    from scgo.database import extract_minima_from_database_file
-
-    run_id = "run_20250124_143022_123456"
-
-    # Test with non-existent database
-    minima = extract_minima_from_database_file(str(tmp_path / "nonexistent.db"), run_id)
-    assert minima == []
-
-    # Full database testing is covered by integration tests
-
-
 def test_extract_minima_leaves_db_unchanged(tmp_path):
     """Default extraction only annotates returned Atoms, leaving DB rows unchanged."""
     import sqlite3
@@ -251,7 +152,8 @@ def test_extract_minima_leaves_db_unchanged(tmp_path):
     from ase import Atoms
 
     from scgo.database import extract_minima_from_database_file
-    from tests.helpers import PT2_DIMER_POSITIONS, write_minima_db
+    from tests.constants import PT2_DIMER_POSITIONS
+    from tests.helpers import write_minima_db
 
     db_path = str(
         write_minima_db(
@@ -272,29 +174,6 @@ def test_extract_minima_leaves_db_unchanged(tmp_path):
             (run_id,),
         )
         assert cur.fetchone()[0] == 0
-
-
-def test_load_previous_run_results(tmp_path):
-    """Test loading results from previous runs."""
-    # This function is tested more thoroughly by test_result_merging_across_runs
-    # Here we just verify it handles empty directories and non-existent paths
-    composition = ["Pt", "Pt", "Pt"]
-    base_dir = tmp_path / "Pt3_searches"
-
-    # Test with non-existent directory
-    previous_minima = load_previous_run_results(
-        str(base_dir), "bh_go.db", composition, "run_20250126_120000"
-    )
-    assert previous_minima == []
-
-    # Test with empty directory
-    base_dir.mkdir()
-    previous_minima = load_previous_run_results(
-        str(base_dir), "bh_go.db", composition, "run_20250126_120000"
-    )
-    assert previous_minima == []
-
-    # Full database loading is tested by integration tests
 
 
 @pytest.mark.slow

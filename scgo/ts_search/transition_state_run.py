@@ -35,16 +35,17 @@ from scgo.surface.constraints import (
     surface_slab_constraint_summary,
 )
 from scgo.system_types import (
+    AdsorbateDefinition,
     ClusterAdsorbateTargetMode,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
     SystemType,
-    as_adsorbate_definition,
     effective_cluster_adsorbate_target_mode,
+    extract_adsorbate_definition_from_params,
     get_system_policy,
     resolve_connectivity_factor,
-    resolve_neb_mic,
+    uses_surface,
     validate_cluster_adsorbate_targeting,
     validate_minimum_structure,
     validate_system_type_settings,
@@ -57,7 +58,7 @@ from scgo.utils.comparators import (
     get_shared_mobile_atom_indices,
 )
 from scgo.utils.cuda import release_gpu_memory
-from scgo.utils.geometry_math import find_mic_fast
+from scgo.utils.geometry_math import effective_mic_pbc, find_mic_fast
 from scgo.utils.helpers import (
     filter_unique_minima,
     get_cluster_formula,
@@ -118,7 +119,6 @@ from .neb_interpolation import (
     validate_initial_neb_energy_profile,
     validate_initial_neb_path,
 )
-from .neb_surface import _effective_mic_pbc
 from .parallel_neb import run_parallel_neb_search
 from .transition_state import find_transition_state
 from .transition_state_io import (
@@ -242,7 +242,7 @@ def _reposition_hop_bucket(
         disp, _ = find_mic_fast(
             ads_1 - ads_0,
             band_imgs[0].cell,
-            _effective_mic_pbc(band_imgs[0], n_slab=n_s),
+            effective_mic_pbc(band_imgs[0], n_slab=n_s),
         )
         centroid_hop = float(np.linalg.norm(np.mean(disp, axis=0)))
     else:
@@ -654,10 +654,6 @@ def _block_dedupe_kwargs(
     }
 
 
-def _unset_to_none(val: Any) -> Any:
-    return None if isinstance(val, _Unset) else val
-
-
 def _prepare_ts_minima_and_geometry(
     minima_dir: Path,
     comp_spec: tuple[list[str], list[str], str],
@@ -801,7 +797,7 @@ def _prepare_ts_minima_and_geometry(
                 minima_energy_tolerance, fmax=eff_fmax, n_mobile=max(1, dedupe_n_top)
             ),
             n_top=dedupe_n_top,
-            mic=resolve_neb_mic(system_type),
+            mic=uses_surface(system_type),
             **_block_dedupe_kwargs(ts_minima_geo),
             comparator_tol=geo_s.comparator_tol if geo_s else DEFAULT_COMPARATOR_TOL,
             comparator_pair_cor_max=geo_s.comparator_pair_cor_max if geo_s else "auto",
@@ -869,20 +865,7 @@ def _collect_resumed_pairs(
             minima,
             i_p,
             j_p,
-            system_type=neb_cfg.system_type,
-            ts_target_mode=neb_cfg.ts_target_mode,
-            freeze_core_geometry=neb_cfg.freeze_core_geometry,
-            require_first_order_saddle=bool(neb_cfg.require_first_order_saddle),
-            neb_fmax=neb_cfg.neb_fmax,
-            neb_n_images=neb_cfg.neb_n_images,
-            neb_spring_constant=neb_cfg.neb_spring_constant,
-            neb_steps=neb_cfg.neb_steps,
-            neb_interpolation_method=neb_cfg.neb_interpolation_method,
-            neb_interpolation_mic=neb_cfg.neb_interpolation_mic,
-            neb_align_endpoints=neb_cfg.neb_align_endpoints,
-            neb_perturb_sigma=neb_cfg.neb_perturb_sigma,
-            neb_climb=neb_cfg.neb_climb,
-            neb_tangent_method=neb_cfg.neb_tangent_method,
+            neb_cfg=neb_cfg,
             neb_backend=neb_backend,
         )
         if resumed is not None:
@@ -1209,7 +1192,7 @@ def run_transition_state_search(
     neb_interpolation_bond_tolerance_a: float | None | _Unset = _UNSET,
     use_torchsim: bool = False,
     use_parallel_neb: bool | None = None,
-    parallel_neb_max_bands: int | None = None,
+    parallel_neb_max_bands: int | str | None = None,
     parallel_neb_max_batch_atoms: int | str | None = None,
     torchsim_params: dict | None = None,
     # Post-processing controls
@@ -1249,7 +1232,13 @@ def run_transition_state_search(
     """
     configure_logging(verbosity)
     release_gpu_memory(logger=logger)
-    adsorbate_definition = as_adsorbate_definition(adsorbate_definition)
+    if adsorbate_definition is not None and not isinstance(
+        adsorbate_definition, AdsorbateDefinition
+    ):
+        raise SCGOValidationError(
+            "adsorbate_definition must be an AdsorbateDefinition or None, "
+            f"got {type(adsorbate_definition).__name__}."
+        )
     hessian_max_mobile = resolve_hessian_max_mobile(hessian_max_mobile)
     connectivity_factor = resolve_connectivity_factor(
         connectivity_factor,
@@ -1266,6 +1255,7 @@ def run_transition_state_search(
             "neb_fmax": neb_fmax,
             "neb_steps": neb_steps,
             "max_endpoint_mismatch": max_endpoint_mismatch,
+            "parallel_neb_max_bands": parallel_neb_max_bands,
             "parallel_neb_max_batch_atoms": parallel_neb_max_batch_atoms,
             "neb_climb": neb_climb,
             "neb_interpolation_method": neb_interpolation_method,
@@ -1284,6 +1274,7 @@ def run_transition_state_search(
         },
         unset_token=_UNSET,
     )
+    parallel_neb_max_bands = resolved_knobs["parallel_neb_max_bands"]
     eff_fmax = float(resolved_knobs["neb_fmax"])
     resolved_max_endpoint_mismatch = resolved_knobs["max_endpoint_mismatch"]
     eff_mic = bool(resolved_knobs["neb_interpolation_mic"]) or bool(
@@ -1333,7 +1324,7 @@ def run_transition_state_search(
         if not surface_config.comparator_use_mic:
             logger.warning(
                 "comparator_use_mic=False affects GO comparators only; TS "
-                "dedupe/pairing/NEB force MIC for surface types (resolve_neb_mic)."
+                "dedupe/pairing/NEB force MIC for surface types (uses_surface)."
             )
         neb_n_slab = len(surface_config.slab)
         if system_policy.slab_is_search_target:
@@ -1396,6 +1387,32 @@ def run_transition_state_search(
         return []
     minima, neb_n_core_m, ts_minima_geo, eff_spring_k, resolved_steps_default = prepared
 
+    pair_gate_defaults = _psd.pair_selection_param_defaults(
+        adsorbate_aware=bool(system_policy.has_adsorbate),
+        target_mode=resolved_ts_target_mode,
+        freeze_core_geometry=bool(freeze_core_geometry),
+    )
+    eff_pair_core_rms_min = (
+        pair_gate_defaults.get("pair_core_rms_min")
+        if isinstance(pair_core_rms_min, _Unset)
+        else pair_core_rms_min
+    )
+    eff_pair_core_rms_max = (
+        pair_gate_defaults.get("pair_core_rms_max")
+        if isinstance(pair_core_rms_max, _Unset)
+        else pair_core_rms_max
+    )
+    eff_pair_ads_hop_min = (
+        pair_gate_defaults.get("pair_ads_hop_min")
+        if isinstance(pair_ads_hop_min, _Unset)
+        else pair_ads_hop_min
+    )
+    eff_pair_ads_hop_max = (
+        pair_gate_defaults.get("pair_ads_hop_max")
+        if isinstance(pair_ads_hop_max, _Unset)
+        else pair_ads_hop_max
+    )
+
     pairs = select_structure_pairs(
         minima,
         max_pairs=resolve_ts_pair_select_cap(
@@ -1405,7 +1422,7 @@ def run_transition_state_search(
         similarity_tolerance=similarity_tolerance,
         similarity_pair_cor_max=similarity_pair_cor_max,
         surface_aware=bool(system_policy.uses_surface),
-        use_mic=resolve_neb_mic(system_type),
+        use_mic=uses_surface(system_type),
         n_slab=neb_n_slab if neb_n_slab > 0 else None,
         max_endpoint_mismatch=resolved_max_endpoint_mismatch,
         adsorbate_aware=bool(system_policy.has_adsorbate),
@@ -1414,10 +1431,10 @@ def run_transition_state_search(
         ts_target_mode=resolved_ts_target_mode,
         freeze_core_geometry=bool(freeze_core_geometry),
         system_type=system_type,
-        pair_core_rms_min=pair_core_rms_min,
-        pair_core_rms_max=pair_core_rms_max,
-        pair_ads_hop_min=pair_ads_hop_min,
-        pair_ads_hop_max=pair_ads_hop_max,
+        pair_core_rms_min=eff_pair_core_rms_min,
+        pair_core_rms_max=eff_pair_core_rms_max,
+        pair_ads_hop_min=eff_pair_ads_hop_min,
+        pair_ads_hop_max=eff_pair_ads_hop_max,
         pair_score_gap_center=pair_score_gap_center,
         pair_score_gap_width=pair_score_gap_width,
         pair_score_cum_scale=pair_score_cum_scale,
@@ -1451,10 +1468,10 @@ def run_transition_state_search(
         cluster_adsorbate_config=cluster_adsorbate_config,
         ts_target_mode=resolved_ts_target_mode,
         freeze_core_geometry=bool(freeze_core_geometry),
-        pair_core_rms_min=_unset_to_none(pair_core_rms_min),
-        pair_core_rms_max=_unset_to_none(pair_core_rms_max),
-        pair_ads_hop_min=_unset_to_none(pair_ads_hop_min),
-        pair_ads_hop_max=_unset_to_none(pair_ads_hop_max),
+        pair_core_rms_min=eff_pair_core_rms_min,
+        pair_core_rms_max=eff_pair_core_rms_max,
+        pair_ads_hop_min=eff_pair_ads_hop_min,
+        pair_ads_hop_max=eff_pair_ads_hop_max,
         require_first_order_saddle=bool(require_first_order_saddle),
         hessian_max_mobile=hessian_max_mobile,
         neb_spring_constant=eff_spring_k,
@@ -1466,7 +1483,7 @@ def run_transition_state_search(
         neb_steps_resolved=resolved_steps_default,
         use_torchsim=use_torchsim,
         use_parallel_neb=use_parallel_neb,
-        parallel_neb_max_bands=parallel_neb_max_bands,
+        parallel_neb_max_bands=resolved_knobs["parallel_neb_max_bands"],
     )
     if surface_config is not None:
         run_context["surface_slab_constraints"] = surface_slab_constraint_summary(
@@ -1622,7 +1639,7 @@ def run_transition_state_campaign(
     if params is None:
         params = ts_kwargs_params
     campaign_results: dict[str, list[dict[str, Any]]] = {}
-    ads_def = as_adsorbate_definition(ts_kwargs.get("adsorbate_definition"))
+    ads_def = extract_adsorbate_definition_from_params(ts_kwargs)
     if ads_def is not None:
         ts_kwargs["adsorbate_definition"] = ads_def
     raw_surf = ts_kwargs.get("surface_config")

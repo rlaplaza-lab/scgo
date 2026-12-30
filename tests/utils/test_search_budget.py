@@ -302,10 +302,40 @@ class TestResolver:
             composition
         )
 
-    def test_local_relaxation_and_neb_curves_are_unchanged(self):
-        assert auto_niter_local_relaxation(["Pt"]) == 84
-        assert auto_niter_ts(["Pt"]) == 174
-        assert _moving_atom_count(10) == 86
+
+class TestAutoNiterCurves:
+    """Pinned scaling, monotonicity, and clamping for local relaxation and TS step budgets."""
+
+    @pytest.mark.parametrize(
+        ("n_atoms", "expected_local", "expected_ts"),
+        [
+            (1, 84, 174),
+            (2, 104, 247),
+            (5, 139, 372),
+            (6, 147, 400),
+            (10, 169, 481),
+            (20, 202, 598),
+            (50, 246, 757),
+        ],
+    )
+    def test_pinned_scaling(
+        self, n_atoms: int, expected_local: int, expected_ts: int
+    ) -> None:
+        comp = ["Pt"] * n_atoms
+        assert auto_niter_local_relaxation(comp) == expected_local
+        assert auto_niter_ts(comp) == expected_ts
+
+    def test_monotonic_and_clamped(self) -> None:
+        local_vals = [
+            auto_niter_local_relaxation(["Pt"] * k) for k in (1, 2, 5, 10, 20, 50)
+        ]
+        ts_vals = [auto_niter_ts(["Pt"] * k) for k in (1, 6, 10, 20)]
+        assert local_vals == sorted(local_vals)
+        assert all(a < b for a, b in zip(ts_vals[:-1], ts_vals[1:], strict=True))
+        assert auto_niter_local_relaxation(["Pt"], min_steps=120) == 120
+        assert auto_niter_local_relaxation(["Pt"] * 10, max_steps=100) == 100
+        assert auto_niter_ts(["Pt"], min_steps=200) == 200
+        assert auto_niter_ts(["Pt"] * 10, max_steps=300) == 300
 
 
 def test_bh_auto_budget_handles_huge_log_sites_without_overflow(monkeypatch):

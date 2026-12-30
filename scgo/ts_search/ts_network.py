@@ -383,14 +383,8 @@ def _existing_canonical_ts_entries(
     Reads through :func:`database_retry` with :data:`PRESET_HPC` and fails
     closed on unrecoverable errors so callers never write duplicates blind.
     """
-    select_fn = getattr(getattr(da, "c", None), "select", None)
-    fetch_rows = (
-        (lambda: list(select_fn(relaxed=1, final_unique_ts=True)))
-        if callable(select_fn)
-        else da.get_all_relaxed_candidates
-    )
     rows = database_retry(
-        fetch_rows,
+        lambda: list(da.c.select(relaxed=1, final_unique_ts=True)),
         config=PRESET_HPC,
         operation_name="read existing canonical TS entries",
         exception_types=(sqlite3.OperationalError, OSError),

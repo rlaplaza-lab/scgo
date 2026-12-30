@@ -310,7 +310,7 @@ def select_symmetric_parent_pair(
     diverse = [entry for entry in scored if entry[2] > float(rmsd_max)]
     pool = diverse if diverse else scored
     raw_fitness = np.asarray(
-        population.__get_fitness__(range(len(population.pop)), with_history=False),
+        population.get_fitness(range(len(population.pop)), with_history=False),
         dtype=float,
     )
     fitness = np.clip(

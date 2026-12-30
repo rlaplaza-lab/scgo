@@ -14,26 +14,12 @@ Preset Functions
 
    * - ``get_testing_params()``
      - Fast EMT-based parameters for testing (``calculator="EMT"``, small ``niter`` / ``population_size`` everywhere)
-   * - ``get_default_params()``
-     - Canonical MACE production defaults (baseline for GO merge)
-   * - ``get_minimal_ga_params(seed, model_name)``
-     - Compact GA parameters derived from ``get_default_params()`` (sequential ``n_jobs=1`` by default; easier to debug)
-   * - ``get_torchsim_ga_params(*, system_type, surface_config, seed, model_name)``
-     - Declarative MACE GA stack (``ga["relaxer"] = None``, ``ga["torchsim_params"] = {"autobatcher": True}``; ``ga_go`` lazily builds a single weight-sharing ``TorchSimBatchRelaxer``). Requires ``scgo[mace]``. For surface types stamps top-level ``surface_config`` only.
-   * - ``get_low_effort_torchsim_ga_params(*, system_type, surface_config, seed, model_name)``
-     - Reduced-budget (~25%) variant of ``get_torchsim_ga_params`` for demos and CI. Same declarative calculator and lazy TorchSim config; ~25% GA budget; sequential; no early stopping or timing JSON. ``gas_cluster_adsorbate`` sets local relaxation to 200 steps; surface types explicitly set local relaxation to 400 steps (``SURFACE_GA_MIN_LOCAL_RELAX_STEPS``).
-   * - ``get_low_effort_upet_ga_params(*, system_type, surface_config, seed, model_name, version)``
-     - Reduced-budget (~25%) UPET GO. Declarative ``ga["relaxer"] = None`` + ``ga["torchsim_params"] = {"autobatcher": True}`` so ``ga_go`` lazily builds a single weight-sharing UPET ``TorchSimBatchRelaxer`` matching ``model_name`` / ``version``; sequential; same 400-step surface local relaxation budget.
-   * - ``get_low_effort_uma_ga_params(*, system_type, surface_config, seed, model_name, uma_task)``
-     - Reduced-budget (~25%) UMA GO. Declarative ``ga["relaxer"] = None`` + ``ga["torchsim_params"] = {"autobatcher": True}`` so ``ga_go`` lazily builds a single weight-sharing FairChem ``TorchSimBatchRelaxer`` matching ``model_name`` / ``uma_task``; sequential; same 400-step surface local relaxation budget. (UMA is omitted from Kaggle and scheduled Modal GPU CI runs; opt in via ``include_uma=true`` on manual Modal dispatch.)
-   * - ``get_default_uma_params()``
-     - Default UMA (fairchem) parameters with auto local-step budget
-   * - ``get_uma_ga_benchmark_params(seed, *, model_name, uma_task)``
-     - Declarative UMA + TorchSim autobatcher parameters for benchmarking campaigns (``ga["relaxer"] = None``, ``ga["torchsim_params"] = {"autobatcher": True}``)
-   * - ``get_default_upet_params()``
-     - Default UPET (metatomic) parameters. Requires ``scgo[upet]``.
-   * - ``get_upet_ga_benchmark_params(seed, *, model_name, version)``
-     - Declarative UPET + TorchSim autobatcher parameters for benchmarking campaigns (``ga["relaxer"] = None``, ``ga["torchsim_params"] = {"autobatcher": True}``)
+   * - ``get_default_params(calculator, calculator_kwargs, *, seed)``
+     - Canonical GO defaults (baseline for GO merge). Defaults to ``calculator="MACE"``; also configures ``"UMA"``, ``"UPET"``, and ``"EMT"`` uniformly via ``calculator`` / ``calculator_kwargs``.
+   * - ``get_torchsim_ga_params(calculator, calculator_kwargs, *, system_type, surface_config, seed, model_name, effort)``
+     - Declarative TorchSim GA stack for MACE, UMA, or UPET (``ga["relaxer"] = None``, ``ga["torchsim_params"] = {"autobatcher": True}``; ``ga_go`` lazily builds a single weight-sharing ``TorchSimBatchRelaxer``). ``effort="auto"`` (default) scales GA budgets to the system; ``effort="benchmark"`` uses the fixed ``50×10×200`` benchmark budget. Requires the matching extra (``scgo[mace]``, ``scgo[uma]``, or ``scgo[upet]``). For surface types stamps top-level ``surface_config`` only.
+   * - ``get_low_effort_torchsim_ga_params(calculator, calculator_kwargs, *, system_type, surface_config, seed, model_name)``
+     - Reduced-budget (~25%) variant of ``get_torchsim_ga_params`` for demos and CI across MACE, UMA, and UPET uniformly. Same declarative calculator and lazy TorchSim config; ~25% GA budget; sequential (``n_jobs=1``); no early stopping or timing JSON. Bare gas sets local relaxation to 70 steps; ``gas_cluster_adsorbate`` sets 200 steps; surface types explicitly set 400 steps (``SURFACE_GA_MIN_LOCAL_RELAX_STEPS``). (UMA is omitted from Kaggle and scheduled Modal GPU CI runs; opt in via ``include_uma=true`` on manual Modal dispatch.)
    * - ``get_diversity_params(reference_db_glob, max_references, update_interval)``
      - Bias exploration toward diverse structures (``fitness_strategy="diversity"``)
    * - ``get_high_energy_params()``
@@ -157,29 +143,39 @@ and the Kaggle / Modal GPU CI suites use, so the two cannot drift apart.
    # max_pairs defaults to 6 in get_low_effort_ts_search_params (override here or via max_pairs=...).
    ts_params["max_pairs"] = 6
 
-``get_low_effort_ts_search_params`` already covers MACE, UMA, and UPET uniformly
-via its ``calculator`` / ``calculator_kwargs`` arguments. There is no separate
-per-calculator TS wrapper.
+``get_torchsim_ga_params``, ``get_low_effort_torchsim_ga_params``,
+``get_ts_search_params``, and ``get_low_effort_ts_search_params`` all cover
+MACE, UMA, and UPET uniformly via their ``calculator`` / ``calculator_kwargs``
+arguments. There are no separate per-calculator preset wrappers.
 
-**Low-effort UPET GO:**
+**Low-effort UPET GO (and UMA / benchmark tiers):**
 
 .. code-block:: python
 
    from scgo import (
-       get_low_effort_upet_ga_params,
-       get_low_effort_ts_search_params,
+       get_low_effort_torchsim_ga_params,
+       get_torchsim_ga_params,
        make_graphite_surface_config,
    )
    from scgo.constants import DEFAULT_UPET_MODEL, DEFAULT_UPET_VERSION
 
    surface_config = make_graphite_surface_config()
 
-   go_params = get_low_effort_upet_ga_params(
+   go_params = get_low_effort_torchsim_ga_params(
+       calculator="UPET",
+       calculator_kwargs={"version": DEFAULT_UPET_VERSION},
        system_type="surface_cluster",
        surface_config=surface_config,
        seed=42,
        model_name=DEFAULT_UPET_MODEL,
-       version=DEFAULT_UPET_VERSION,
+   )
+
+   # Fixed 50x10x200 benchmark budget for MACE, UMA, or UPET:
+   bench_params = get_torchsim_ga_params(
+       calculator="UMA",
+       system_type="gas_cluster",
+       seed=42,
+       effort="benchmark",
    )
 
 See :doc:`/quickstart` for complete workflow examples and :doc:`/parameters` for the full parameter list.

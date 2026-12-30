@@ -31,6 +31,9 @@ _ADAPTIVE_FALLBACK_GAP_TRIGGER_A = 0.75
 _ADAPTIVE_FALLBACK_GAP_SCALE = 0.45
 _ADAPTIVE_FALLBACK_CLIP_A = (0.30, 1.50)
 _EXPOSED_OCCLUSION_NN_FRACTION = 0.72
+_EXPOSED_DEEP_OCCLUSION_NN_FACTOR = (
+    1.15  # lateral shadow radius (in d_nn) under a partial upper vdW terrace
+)
 _EXPOSED_OCCLUSION_DZ_A = -0.30
 _EXPOSED_MAX_DEPTH_NN_FACTOR = 1.25
 _EXPOSED_DEFAULT_NN_A = 2.5
@@ -420,7 +423,8 @@ def _exposed_surface_atom_indices(
         if interlayer_gap > max_depth:
             max_depth = _EXPOSED_MAX_DEPTH_NN_FACTOR * interlayer_gap
             deep_occ = np.any(
-                (dz < -0.5 * interlayer_gap) & (d_xy_sq < (1.15 * d_nn) ** 2),
+                (dz < -0.5 * interlayer_gap)
+                & (d_xy_sq < (_EXPOSED_DEEP_OCCLUSION_NN_FACTOR * d_nn) ** 2),
                 axis=1,
             )
             occluded = occluded | deep_occ

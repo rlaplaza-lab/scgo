@@ -15,6 +15,7 @@ from scgo.initialization.initializers import compute_cell_side
 from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.assembly import build_symmetric_cluster
 from scgo.symmetry.policy import contains_required_point_group
+from scgo.utils.geometry_math import kabsch_rotation
 from scgo.utils.helpers import get_cluster_formula
 from tests.helpers import write_minima_db
 
@@ -207,13 +208,7 @@ def kabsch_rmsd(positions_a: np.ndarray, positions_b: np.ndarray) -> float:
         )
     a0 = a - a.mean(axis=0)
     b0 = b - b.mean(axis=0)
-    corr = a0.T @ b0
-    u, _s, vt = np.linalg.svd(corr)
-    rot = vt.T @ u.T
-    if np.linalg.det(rot) < 0.0:
-        vt = vt.copy()
-        vt[-1, :] *= -1.0
-        rot = vt.T @ u.T
+    rot = kabsch_rotation(b0, a0)
     diff = a0 @ rot.T - b0
     return float(np.sqrt(float(np.sum(diff * diff)) / float(len(a))))
 

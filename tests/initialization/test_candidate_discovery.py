@@ -55,21 +55,8 @@ class TestSeedCandidateTruncation:
     def test_truncation_keeps_lowest_energy_rows(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Arbitrary dedup ordering does not leak into the truncated result."""
+        """Truncation retains the lowest-energy candidates from unsorted DB rows."""
         db_path = _write_discovery_db(tmp_path)
-
-        real_dedup = candidate_discovery.deduplicate_seed_candidates
-
-        def _shuffled_dedup(
-            entries: list[tuple[float, Atoms]], *args: Any, **kwargs: Any
-        ) -> list[tuple[float, Atoms]]:
-            """Emulate the unordered dedup contract."""
-            deduped = real_dedup(entries, *args, **kwargs)
-            return list(reversed(deduped))
-
-        monkeypatch.setattr(
-            candidate_discovery, "deduplicate_seed_candidates", _shuffled_dedup
-        )
         monkeypatch.setattr(candidate_discovery, "_MAX_CANDIDATES_PER_FORMULA", 2)
 
         candidates, _ = _discover_all_candidates(

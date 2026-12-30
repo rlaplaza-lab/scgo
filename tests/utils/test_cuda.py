@@ -238,27 +238,6 @@ def test_release_gpu_memory_survives_a_failing_snapshot(monkeypatch):
     assert report == "cuda memory stats unavailable -> cuda memory stats unavailable"
 
 
-def test_release_gpu_memory_runs_gc_before_pool_and_torch_release(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import scgo.utils.cuda as cuda_mod
-
-    order: list[str] = []
-
-    def _fake_gc() -> int:
-        order.append("gc")
-        return 0
-
-    monkeypatch.setattr(cuda_mod.gc, "collect", _fake_gc)
-    monkeypatch.setattr(cuda_mod, "_release_warp_mempool", lambda: order.append("warp"))
-    monkeypatch.setattr(
-        cuda_mod, "_release_torch_cache", lambda _logger: order.append("torch")
-    )
-
-    release_gpu_memory()
-    assert order == ["gc", "warp", "torch"]
-
-
 def test_release_gpu_memory_handles_missing_torch_and_warp_attribute_error(
     monkeypatch,
 ):
@@ -278,8 +257,8 @@ def test_parse_cuda_device_accepts_int_and_guards_broken_torch(
 ) -> None:
     import scgo.utils.cuda as cuda_mod
 
-    assert cuda_mod._parse_cuda_device(0) == (True, 0)
-    assert cuda_mod._parse_cuda_device(True) == (False, None)
+    assert cuda_mod.parse_cuda_device(0) == (True, 0)
+    assert cuda_mod.parse_cuda_device(True) == (False, None)
 
     class _BrokenTorch:
         class cuda:
@@ -343,14 +322,14 @@ def test_release_gpu_memory_strict_cuda_allowlist_skips_non_cuda_devices(
     _install_warp(monkeypatch, warp)
     calls = _patch_torch_cuda(monkeypatch)
 
-    assert cuda_mod._parse_cuda_device(bad_device)[0] is False
+    assert cuda_mod.parse_cuda_device(bad_device)[0] is False
     report = release_gpu_memory(device=bad_device, include_snapshot=True)
     assert report == "cuda memory stats unavailable -> cuda memory stats unavailable"
     assert calls == {"synchronize": 0, "empty_cache": 0}
     assert warp.synced == 0
 
-    assert cuda_mod._parse_cuda_device(torch.device("cpu")) == (False, None)
-    assert cuda_mod._parse_cuda_device(torch.device("meta")) == (False, None)
-    assert cuda_mod._parse_cuda_device(torch.device("cuda")) == (True, None)
-    assert cuda_mod._parse_cuda_device(torch.device("cuda", 0)) == (True, 0)
-    assert cuda_mod._parse_cuda_device("CUDA:2") == (True, 2)
+    assert cuda_mod.parse_cuda_device(torch.device("cpu")) == (False, None)
+    assert cuda_mod.parse_cuda_device(torch.device("meta")) == (False, None)
+    assert cuda_mod.parse_cuda_device(torch.device("cuda")) == (True, None)
+    assert cuda_mod.parse_cuda_device(torch.device("cuda", 0)) == (True, 0)
+    assert cuda_mod.parse_cuda_device("CUDA:2") == (True, 2)

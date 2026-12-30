@@ -16,7 +16,6 @@ from scgo.database.constants import (
     _SCGO_TX_DEPTH_ATTR,
     DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
     DEFAULT_SQLITE_CACHE_SIZE_MB,
-    DEFAULT_SQLITE_TIMEOUT_S,
     DEFAULT_SQLITE_WAL_AUTOCHECKPOINT,
 )
 from scgo.database.sync import (
@@ -490,22 +489,3 @@ def close_data_connection(
         # second commit and redundant close attempts on the same handle.
         _force_close_ase_connection(conn)
         backend.connection = None
-
-
-def run_sqlite(
-    db_path: str | Path,
-    callback,
-    *,
-    create: bool = True,
-) -> None:
-    """Run *callback(conn)* on a short-lived SQLite connection, commit, and close."""
-    if create:
-        conn = sqlite3.connect(str(db_path), timeout=DEFAULT_SQLITE_TIMEOUT_S)
-    else:
-        uri = f"{Path(db_path).resolve().as_uri()}?mode=rw"
-        conn = sqlite3.connect(uri, uri=True, timeout=DEFAULT_SQLITE_TIMEOUT_S)
-    try:
-        callback(conn)
-        conn.commit()
-    finally:
-        _force_close_ase_connection(conn)

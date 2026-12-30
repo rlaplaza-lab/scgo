@@ -1,4 +1,4 @@
-"""Shared test helpers; re-exports selected names from tests.constants."""
+"""Shared test helpers."""
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import chdir, contextmanager
@@ -15,32 +15,6 @@ from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import is_scgo_db
 from scgo.metadata.run_dir import get_run_directories, load_run_dir_record
 from scgo.system_types import SystemType
-
-# Re-exported for `from tests.helpers import ...` (single source: _tc).
-REPRODUCIBILITY_RTOL = _tc.REPRODUCIBILITY_RTOL
-REPRODUCIBILITY_ATOL = _tc.REPRODUCIBILITY_ATOL
-REPRODUCIBILITY_SEEDS = _tc.REPRODUCIBILITY_SEEDS
-SMALL_SIZES = _tc.SMALL_SIZES
-MEDIUM_SIZES = _tc.MEDIUM_SIZES
-LARGE_SIZES = _tc.LARGE_SIZES
-MIXED_COMPOSITIONS = _tc.MIXED_COMPOSITIONS
-BATCH_TEST_SAMPLES = _tc.BATCH_TEST_SAMPLES
-BATCH_TEST_SAMPLES_SLOW = _tc.BATCH_TEST_SAMPLES_SLOW
-UNIQUENESS_THRESHOLD = _tc.UNIQUENESS_THRESHOLD
-RNG_SEED_RANGE = _tc.RNG_SEED_RANGE
-DIVERSITY_TEST_SAMPLES_MEDIUM = _tc.DIVERSITY_TEST_SAMPLES_MEDIUM
-DIVERSITY_TEST_SAMPLES_LARGE = _tc.DIVERSITY_TEST_SAMPLES_LARGE
-DIVERSITY_THRESHOLD_MIN = _tc.DIVERSITY_THRESHOLD_MIN
-DIVERSITY_THRESHOLD_DEFAULT = _tc.DIVERSITY_THRESHOLD_DEFAULT
-EMT_PT2_BOND_ANG = _tc.EMT_PT2_BOND_ANG
-EMT_H2_BARRIER_EV = _tc.EMT_H2_BARRIER_EV
-NN_DISTANCE_BAND = _tc.NN_DISTANCE_BAND
-TS_FMAX_CONVERGED = _tc.TS_FMAX_CONVERGED
-ADSORPTION_HEIGHT_TOLERANCE_ANG = _tc.ADSORPTION_HEIGHT_TOLERANCE_ANG
-TEST_VACUUM_GAS = _tc.TEST_VACUUM_GAS
-TEST_VACUUM_SLAB = _tc.TEST_VACUUM_SLAB
-PT2_DIMER_POSITIONS = _tc.PT2_DIMER_POSITIONS
-PT3_TRIANGLE_POSITIONS = _tc.PT3_TRIANGLE_POSITIONS
 
 
 def oh_template() -> Atoms:
@@ -71,7 +45,7 @@ def build_pt111_slab(
 ):
     """Build a Pt(111) fcc slab for tests."""
     if vacuum is None:
-        vacuum = TEST_VACUUM_SLAB
+        vacuum = _tc.TEST_VACUUM_SLAB
     slab = fcc111("Pt", size=size, vacuum=vacuum, orthogonal=orthogonal)
     slab.pbc = pbc
     return slab
@@ -162,9 +136,9 @@ def disconnected_gas_cluster() -> Atoms:
 
 def blmin_for_atoms(atoms: Atoms, ratio: float = 0.7) -> dict[tuple[int, int], float]:
     """Build a GA ``blmin`` dict for ``atoms`` at the given covalent-radius ratio."""
-    from scgo.initialization.atomic_radii import build_blmin
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
 
-    return build_blmin(atoms.get_chemical_symbols(), ratio=ratio)
+    return build_blmin_from_zs(atoms.get_atomic_numbers(), ratio=ratio)
 
 
 def write_minima_db(
@@ -210,7 +184,7 @@ def gas_fixture_atoms(
 ):
     """Centered gas-phase Atoms, optionally with EMT attached."""
     if vacuum is None:
-        vacuum = TEST_VACUUM_GAS
+        vacuum = _tc.TEST_VACUUM_GAS
     atoms = Atoms(symbols, positions=positions)
     atoms.center(vacuum=vacuum)
     if attach_emt:
@@ -227,9 +201,6 @@ def adsorbates_oh(*, n: int = 1) -> list[Atoms]:
         )
         for i in range(n)
     ]
-
-
-PT_O_DISTANCE_ANG = _tc.PT_O_DISTANCE_ANG
 
 
 class MockRelaxer:
@@ -259,8 +230,8 @@ def assert_serial_parallel_offspring_equal(
     *,
     seed: int,
     ga_kwargs: dict[str, Any],
-    rtol: float = REPRODUCIBILITY_RTOL,
-    atol: float = REPRODUCIBILITY_ATOL,
+    rtol: float = _tc.REPRODUCIBILITY_RTOL,
+    atol: float = _tc.REPRODUCIBILITY_ATOL,
     n_jobs_parallel: int = 2,
     output_suffix_serial: str = "offspring_serial",
     output_suffix_parallel: str = "offspring_parallel",
@@ -326,8 +297,8 @@ def assert_batch_init_reproducible(
         np.testing.assert_allclose(
             a_single.get_positions(),
             a_multi.get_positions(),
-            rtol=REPRODUCIBILITY_RTOL,
-            atol=REPRODUCIBILITY_ATOL,
+            rtol=_tc.REPRODUCIBILITY_RTOL,
+            atol=_tc.REPRODUCIBILITY_ATOL,
         )
         assert a_single.get_chemical_symbols() == a_multi.get_chemical_symbols()
 
@@ -363,8 +334,8 @@ def seeded_globals(seed: int) -> Iterator[None]:
 def compare_minima_lists(
     minima1,
     minima2,
-    rtol=REPRODUCIBILITY_RTOL,
-    atol=REPRODUCIBILITY_ATOL,
+    rtol=_tc.REPRODUCIBILITY_RTOL,
+    atol=_tc.REPRODUCIBILITY_ATOL,
     *,
     allow_empty: bool = False,
 ):
@@ -724,7 +695,7 @@ def _assert_adsorbate_internal_geometry_preserved(
 def assert_ts_result_valid(
     result: dict[str, Any],
     *,
-    barrier_range: tuple[float, float] = EMT_H2_BARRIER_EV,
+    barrier_range: tuple[float, float] = _tc.EMT_H2_BARRIER_EV,
     require_interior_ts: bool = True,
     require_saddle_verified: bool = False,
     expected_n_atoms: int | None = None,
@@ -794,8 +765,8 @@ def assert_ts_result_valid(
         assert final_fmax is not None and np.isfinite(float(final_fmax)), (
             f"Missing/non-finite final_fmax on converged TS: {final_fmax!r}"
         )
-        assert float(final_fmax) < TS_FMAX_CONVERGED, (
-            f"final_fmax {final_fmax} >= {TS_FMAX_CONVERGED} despite neb_converged"
+        assert float(final_fmax) < _tc.TS_FMAX_CONVERGED, (
+            f"final_fmax {final_fmax} >= {_tc.TS_FMAX_CONVERGED} despite neb_converged"
         )
         ts_idx = result.get("ts_image_index")
         n_images = result.get("n_images")
@@ -811,8 +782,8 @@ def assert_ts_result_valid(
     elif result.get("neb_converged"):
         final_fmax = result.get("final_fmax")
         assert final_fmax is not None
-        assert float(final_fmax) < TS_FMAX_CONVERGED, (
-            f"final_fmax {final_fmax} >= {TS_FMAX_CONVERGED} despite neb_converged"
+        assert float(final_fmax) < _tc.TS_FMAX_CONVERGED, (
+            f"final_fmax {final_fmax} >= {_tc.TS_FMAX_CONVERGED} despite neb_converged"
         )
 
     if require_saddle_verified:
@@ -880,7 +851,7 @@ def assert_ts_result_valid(
 def assert_nn_distances_in_band(
     atoms: Atoms,
     *,
-    band: tuple[float, float] = NN_DISTANCE_BAND,
+    band: tuple[float, float] = _tc.NN_DISTANCE_BAND,
 ) -> None:
     """Assert each atom's nearest-neighbor distance is within a covalent-radii band."""
     from scgo.initialization.atomic_radii import get_covalent_radius
@@ -920,7 +891,7 @@ def assert_deposition_height_in_bounds(
     *,
     n_slab: int,
     axis: int = 2,
-    tolerance: float = ADSORPTION_HEIGHT_TOLERANCE_ANG,
+    tolerance: float = _tc.ADSORPTION_HEIGHT_TOLERANCE_ANG,
     mobile_slice: slice | None = None,
 ) -> None:
     """Assert the deposited cluster's bottom gap lies in ``[h_min, h_max]``.
@@ -1018,8 +989,8 @@ def assert_pt_o_distance_reasonable(
     pt_idx: int,
     o_idx: int,
     *,
-    lo: float = PT_O_DISTANCE_ANG[0],
-    hi: float = PT_O_DISTANCE_ANG[1],
+    lo: float = _tc.PT_O_DISTANCE_ANG[0],
+    hi: float = _tc.PT_O_DISTANCE_ANG[1],
 ) -> None:
     """Assert Pt-O separation is within a chemically reasonable window."""
     d = atoms.get_distance(pt_idx, o_idx, mic=True)
@@ -1288,7 +1259,7 @@ def ts_band_is_barrierless_endpoint(result: dict[str, Any]) -> bool:
         return False
     final_fmax = result.get("final_fmax")
     if final_fmax is None or not (
-        np.isfinite(float(final_fmax)) and float(final_fmax) < TS_FMAX_CONVERGED
+        np.isfinite(float(final_fmax)) and float(final_fmax) < _tc.TS_FMAX_CONVERGED
     ):
         return False
     ts_idx = result.get("ts_image_index")
@@ -1479,8 +1450,8 @@ def run_batch_connectivity_test(
     n_atoms: int,
     rng: np.random.Generator,
     create_atoms_func: Callable[[list[str], str, np.random.Generator], Atoms],
-    n_samples: int = BATCH_TEST_SAMPLES,
-    uniqueness_threshold: float = UNIQUENESS_THRESHOLD,
+    n_samples: int = _tc.BATCH_TEST_SAMPLES,
+    uniqueness_threshold: float = _tc.UNIQUENESS_THRESHOLD,
     connectivity_factor: float | None = None,
     composition_label: str = "",
 ) -> None:
@@ -1497,7 +1468,7 @@ def run_batch_connectivity_test(
     if connectivity_factor is None:
         connectivity_factor = CONNECTIVITY_FACTOR
 
-    seeds = [int(rng.integers(*RNG_SEED_RANGE)) for _ in range(n_samples)]
+    seeds = [int(rng.integers(*_tc.RNG_SEED_RANGE)) for _ in range(n_samples)]
 
     failures = []
     signatures = []
@@ -1559,7 +1530,7 @@ def _pt3_with_calc() -> tuple[Atoms, Any]:
     """Return a Pt3 cluster with an attached EMT calculator."""
     atoms = Atoms(
         "Pt3",
-        positions=PT3_TRIANGLE_POSITIONS,
+        positions=_tc.PT3_TRIANGLE_POSITIONS,
         cell=[20.0, 20.0, 20.0],
         pbc=False,
     )

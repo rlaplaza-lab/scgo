@@ -142,6 +142,9 @@ class MirrorMutation(MutationOperator):
                         dir_vec,
                         self.blmin,
                         is_projectable=stat_projectable,
+                        cell=cell,
+                        pbc=pbc,
+                        use_mic=ctx.use_mic,
                     )
                     new_pos = pos.copy()
                     new_pos[target_mask] = mirrored + t_shift * dir_vec
@@ -149,7 +152,16 @@ class MirrorMutation(MutationOperator):
                         new_pos, parent_pos=pos, movable_mask=target_mask, mode="lift"
                     )
                     if abs(t_shift) > 1e-6:
-                        deferred_shifted.append((abs(t_shift), new_pos))
+                        shift_mag = abs(t_shift)
+                        if len(deferred_shifted) < max_main:
+                            deferred_shifted.append((shift_mag, new_pos))
+                        else:
+                            worst_idx = max(
+                                range(len(deferred_shifted)),
+                                key=lambda k: deferred_shifted[k][0],
+                            )
+                            if shift_mag < deferred_shifted[worst_idx][0]:
+                                deferred_shifted[worst_idx] = (shift_mag, new_pos)
                         continue
                     if (accepted_offspring := _try_pose(new_pos)) is not None:
                         return accepted_offspring
@@ -162,7 +174,6 @@ class MirrorMutation(MutationOperator):
                 return accepted_offspring
 
         if failed_trials:
-            self.last_attempt_count += 1
             rescued = _rescue_best_candidate(
                 ctx,
                 failed_trials,

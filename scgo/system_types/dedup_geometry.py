@@ -29,7 +29,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
@@ -41,7 +40,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.layers import support_registry_layer_indices
 from scgo.surface.partition import SlabSearchPartition, resolve_slab_search_partition
-from scgo.system_types.composition import as_adsorbate_definition
+from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.policy import SystemType, get_system_policy
 from scgo.utils.comparators import (
     ComparatorBlock,
@@ -138,7 +137,7 @@ def _infer_active_symbols(
     n_atoms: int,
     symbols: Sequence[str] | None,
     surface_config: SurfaceSystemConfig | None,
-    adsorbate_definition: Any,
+    adsorbate_definition: AdsorbateDefinition | None,
     ranges: list[tuple[str, tuple[int, ...]]],
     slab_partition: SlabSearchPartition | None = None,
 ) -> list[str] | None:
@@ -157,7 +156,6 @@ def _infer_active_symbols(
         if sym_list:
             return sym_list
 
-    ads_def = as_adsorbate_definition(adsorbate_definition)
     policy = get_system_policy(system_type)
     if policy.slab_is_search_target and surface_config is not None:
         part = (
@@ -166,15 +164,15 @@ def _infer_active_symbols(
             else resolve_slab_search_partition(surface_config)
         )
         out = [str(s) for s in part.mobile_slab_symbols]
-        if ads_def is not None:
-            out.extend(str(s) for s in ads_def.adsorbate_symbols)
+        if adsorbate_definition is not None:
+            out.extend(str(s) for s in adsorbate_definition.adsorbate_symbols)
         return out or None
-    if ads_def is not None:
+    if adsorbate_definition is not None:
         n_deposit = sum(len(idx) for role, idx in ranges if role == "deposit")
-        core_syms = [str(s) for s in ads_def.core_symbols]
+        core_syms = [str(s) for s in adsorbate_definition.core_symbols]
         if n_deposit > 0 and not core_syms:
             return None
-        out = core_syms + [str(s) for s in ads_def.adsorbate_symbols]
+        out = core_syms + [str(s) for s in adsorbate_definition.adsorbate_symbols]
         if out:
             return out
     return None
@@ -185,7 +183,7 @@ def resolve_uniqueness_geometry(
     system_type: SystemType,
     n_atoms: int,
     surface_config: SurfaceSystemConfig | None = None,
-    adsorbate_definition: Any = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
     counts: tuple[int, int] | None = None,
     settings: UniquenessSettings | None = None,
     symbols: Sequence[str] | None = None,
@@ -317,7 +315,7 @@ def _slab_target_ranges(
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
-    adsorbate_definition: Any,
+    adsorbate_definition: AdsorbateDefinition | None,
     counts: tuple[int, int] | None,
     n_atoms: int,
 ) -> tuple[list[tuple[str, tuple[int, ...]]], SlabSearchPartition]:
@@ -353,7 +351,7 @@ def _supported_ranges(
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
-    adsorbate_definition: Any,
+    adsorbate_definition: AdsorbateDefinition | None,
     counts: tuple[int, int] | None,
     n_atoms: int,
 ) -> tuple[list[tuple[str, tuple[int, ...]]], dict[str, float]]:
@@ -403,7 +401,7 @@ def _supported_ranges(
 def _gas_ranges(
     *,
     system_type: SystemType,
-    adsorbate_definition: Any,
+    adsorbate_definition: AdsorbateDefinition | None,
     counts: tuple[int, int] | None,
     n_atoms: int,
 ) -> list[tuple[str, tuple[int, ...]]]:
@@ -429,17 +427,16 @@ def _gas_ranges(
 
 def _adsorbate_count(
     system_type: SystemType,
-    adsorbate_definition: Any,
+    adsorbate_definition: AdsorbateDefinition | None,
     counts: tuple[int, int] | None,
 ) -> int:
     if counts is not None:
         return int(counts[1])
     if not get_system_policy(system_type).has_adsorbate:
         return 0
-    ads_def = as_adsorbate_definition(adsorbate_definition)
-    if ads_def is None:
+    if adsorbate_definition is None:
         raise SCGOValidationError(
             "Adsorbate system types require adsorbate_definition (or explicit "
             "counts) to resolve the uniqueness geometry."
         )
-    return len(list(ads_def.adsorbate_symbols))
+    return len(list(adsorbate_definition.adsorbate_symbols))

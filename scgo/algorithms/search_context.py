@@ -40,7 +40,6 @@ from scgo.system_types import (
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.comparators import (
-    ComparatorBlocks,
     PureInteratomicDistanceComparator,
     UniquenessSettings,
     create_geometry_comparator,
@@ -276,7 +275,6 @@ def resolve_auto_relax_budget(
     fmax: float,
     surface_config: SurfaceSystemConfig | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    min_surface_steps: int | None = None,
 ) -> int:
     """Resolve ``'auto'`` and validate ``niter_local_relaxation`` as a positive int."""
     if is_auto_sentinel(niter_local_relaxation, include_none=False):
@@ -298,15 +296,12 @@ def resolve_auto_relax_budget(
             )
             else comp_list
         )
-        resolved = auto_niter_local_relaxation(
+        niter_local_relaxation = auto_niter_local_relaxation(
             mob_comp,
             system_type=system_type,
             fmax=float(fmax),
             adsorbate_definition=adsorbate_definition,
         )
-        if min_surface_steps is not None and policy.uses_surface:
-            resolved = max(int(min_surface_steps), resolved)
-        niter_local_relaxation = resolved
     return validate_int_bounds(
         "niter_local_relaxation", niter_local_relaxation, min_val=1
     )
@@ -323,7 +318,6 @@ def resolve_auto_search_budgets(
     surface_config: SurfaceSystemConfig | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
     population_size: int | str | None = None,
-    min_surface_steps: int | None = None,
     n_slab: int = 0,
 ) -> tuple[int, int, int]:
     """Resolve ``'auto'`` iteration, population, and local-relaxation budgets."""
@@ -381,7 +375,6 @@ def resolve_auto_search_budgets(
         fmax=float(fmax),
         surface_config=surface_config,
         adsorbate_definition=adsorbate_definition,
-        min_surface_steps=min_surface_steps,
     )
     return niter_int, relax_int, pop_out
 
@@ -462,13 +455,9 @@ def collect_run_minima(
     da: typing.Any,
     *,
     run_id: str | None = None,
-    ga_eligible_default: bool = True,
     operation_name: str | None = None,
 ) -> list[tuple[float, Atoms]]:
-    """Load relaxed candidates, filter by ``run_id`` / ``ga_eligible``, return minima.
-
-    GA uses ``ga_eligible_default=False``; BH/simple use ``True`` for legacy rows.
-    """
+    """Load relaxed candidates, filter by ``run_id`` / ``ga_eligible``, return minima."""
     kwargs: dict[str, typing.Any] = {"config": PRESET_HPC}
     if operation_name is not None:
         kwargs["operation_name"] = operation_name
@@ -477,9 +466,7 @@ def collect_run_minima(
     if run_id is not None:
         candidates = filter_by_tags(candidates, run_id=run_id)
     candidates = [
-        c
-        for c in candidates
-        if bool(get_tag(c, "ga_eligible", default=ga_eligible_default))
+        c for c in candidates if bool(get_tag(c, "ga_eligible", default=False))
     ]
     return extract_minima_from_database(candidates)
 
@@ -565,59 +552,6 @@ def bootstrap_unrelaxed_seed_candidate(
     return candidate
 
 
-def resolve_run_uniqueness_comparator(
-    *,
-    system_type: SystemType,
-    n_atoms: int,
-    surface_config: SurfaceSystemConfig | None,
-    adsorbate_definition: AdsorbateDefinition | None,
-    comparator_tol: float,
-    comparator_pair_cor_max: float | str | None,
-    comparator_component_weights: dict[str, float] | None,
-    comparator_cross_weight: float,
-    comparator_n_top: int | None,
-    effective_n_top: int,
-    mic: bool,
-    symbols: Sequence[str] | None = None,
-) -> tuple[
-    PureInteratomicDistanceComparator, UniquenessSettings, ComparatorBlocks | None
-]:
-    """Build the uniqueness comparator shared by BH and GA."""
-    user_geometry = UniquenessSettings(
-        comparator_tol=comparator_tol,
-        comparator_pair_cor_max=comparator_pair_cor_max,
-        component_weights=comparator_component_weights,
-        cross_weight=comparator_cross_weight,
-    )
-    if comparator_n_top is None:
-        resolved_geo = resolve_uniqueness_geometry(
-            system_type=system_type,
-            n_atoms=n_atoms,
-            surface_config=surface_config,
-            adsorbate_definition=adsorbate_definition,
-            settings=user_geometry,
-            symbols=symbols,
-        )
-        return (
-            resolved_geo.build_comparator(n_top=effective_n_top, mic=mic),
-            resolved_geo.settings,
-            resolved_geo.blocks,
-        )
-    comparator = create_geometry_comparator(
-        n_top=effective_n_top,
-        mic=mic,
-        settings=user_geometry,
-        symbols=symbols,
-    )
-    resolved_legacy = UniquenessSettings(
-        comparator_tol=user_geometry.comparator_tol,
-        comparator_pair_cor_max=comparator.pair_cor_max,
-        component_weights=user_geometry.component_weights,
-        cross_weight=user_geometry.cross_weight,
-    )
-    return comparator, resolved_legacy, None
-
-
 def update_early_stopping_state_unified(
     population: Population,
     fitness_strategy: str | FitnessStrategy,
@@ -694,51 +628,33 @@ def build_comparator_and_diversity(
     effective_n_top = (
         int(comparator_n_top) if comparator_n_top is not None else n_top_default
     )
-    comparator, _, _ = resolve_run_uniqueness_comparator(
-        system_type=system_type,
-        n_atoms=len(atoms),
-        surface_config=surface_config,
-        adsorbate_definition=adsorbate_definition,
+    user_geometry = UniquenessSettings(
         comparator_tol=comparator_tol,
         comparator_pair_cor_max=comparator_pair_cor_max,
-        comparator_component_weights=comparator_component_weights,
-        comparator_cross_weight=comparator_cross_weight,
-        comparator_n_top=comparator_n_top,
-        effective_n_top=effective_n_top,
-        mic=comp_mic,
-        symbols=mobile_composition,
+        component_weights=comparator_component_weights,
+        cross_weight=comparator_cross_weight,
     )
-    diversity_scorer = setup_diversity_scorer(
-        fitness_strategy=fitness_strategy,
-        diversity_reference_db=diversity_reference_db,
-        composition=mobile_composition,
-        diversity_max_references=diversity_max_references,
-        logger=logger,
-        base_dir=output_dir,
-        verbosity=verbosity,
-        db_composition=list(atoms.get_chemical_symbols()),
-        comparator=comparator,
-    )
-    return comparator, diversity_scorer
+    if comparator_n_top is None:
+        resolved_geo = resolve_uniqueness_geometry(
+            system_type=system_type,
+            n_atoms=len(atoms),
+            surface_config=surface_config,
+            adsorbate_definition=adsorbate_definition,
+            settings=user_geometry,
+            symbols=mobile_composition,
+        )
+        comparator = resolved_geo.build_comparator(n_top=effective_n_top, mic=comp_mic)
+    else:
+        comparator = create_geometry_comparator(
+            n_top=effective_n_top,
+            mic=comp_mic,
+            settings=user_geometry,
+            symbols=mobile_composition,
+        )
 
-
-def setup_diversity_scorer(
-    fitness_strategy: str | FitnessStrategy,
-    diversity_reference_db: str | None,
-    composition: list[str],
-    diversity_max_references: int,
-    logger: typing.Any,
-    *,
-    base_dir: str,
-    comparator: PureInteratomicDistanceComparator,
-    verbosity: int = 1,
-    db_composition: list[str] | None = None,
-) -> DiversityScorer | None:
-    """Setup DiversityScorer for diversity fitness strategy."""
-    fitness_strategy = resolve_fitness_strategy(fitness_strategy, allow_none=False)
-
-    if fitness_strategy != FitnessStrategy.DIVERSITY:
-        return None
+    resolved_strategy = resolve_fitness_strategy(fitness_strategy, allow_none=False)
+    if resolved_strategy != FitnessStrategy.DIVERSITY:
+        return comparator, None
 
     if diversity_reference_db is None:
         raise SCGOValidationError(
@@ -752,9 +668,9 @@ def setup_diversity_scorer(
         verbosity=verbosity,
     )
     reference_structures: list[Atoms] = load_reference_structures_cached(
-        base_dir=base_dir,
+        base_dir=output_dir,
         db_glob_pattern=diversity_reference_db,
-        composition=db_composition if db_composition is not None else composition,
+        composition=list(atoms.get_chemical_symbols()),
         max_structures=diversity_max_references,
     )
     log_info_v(
@@ -763,14 +679,13 @@ def setup_diversity_scorer(
         len(reference_structures),
         verbosity=verbosity,
     )
-
     if not reference_structures:
         raise SCGOValidationError(
             f"No reference structures found for diversity strategy "
-            f"(pattern={diversity_reference_db!r} under {base_dir!r})"
+            f"(pattern={diversity_reference_db!r} under {output_dir!r})"
         )
 
-    return DiversityScorer(reference_structures, comparator)
+    return comparator, DiversityScorer(reference_structures, comparator)
 
 
 def sort_minima_by_fitness(

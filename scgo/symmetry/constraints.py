@@ -36,6 +36,7 @@ from scgo.symmetry.analyze import (
 )
 from scgo.symmetry.policy import (
     INFINITE_POINT_GROUPS,
+    allow_linear_supergroup,
     contains_required_point_group,
     normalize_point_group,
 )
@@ -218,9 +219,8 @@ def build_point_group_representation(
         return None
 
     detected = normalize_point_group(str(analysis.point_group))
-    allow_linear_supergroup = n == 2 or pg in INFINITE_POINT_GROUPS
     if detected in INFINITE_POINT_GROUPS and contains_required_point_group(
-        detected, pg, use_known_higher_groups=allow_linear_supergroup
+        detected, pg, use_known_higher_groups=allow_linear_supergroup(n, pg)
     ):
         target_lin = pg if pg in INFINITE_POINT_GROUPS else detected
         if target_lin != pg:

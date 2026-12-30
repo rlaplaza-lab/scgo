@@ -29,8 +29,7 @@ from scgo.ts_search.neb_surface import (
 from scgo.ts_search.transition_state_io import select_structure_pairs
 from scgo.ts_search.transition_state_run import _prioritize_adsorbate_pairs_by_idpp
 from scgo.utils.helpers import is_true_minimum
-from scgo.utils.ts_runner_kwargs import NebRunConfig
-from tests.ts_search.neb_fixtures import pt_slab
+from tests.ts_search.neb_fixtures import _gas_neb_cfg, pt_slab
 
 
 class _TriatomicValenceCalc(Calculator):
@@ -381,20 +380,12 @@ def test_prioritize_adsorbate_pairs_backfills_tier1_behind_tier2_and_auto_energy
     ts_defs = get_ts_search_params(
         calculator="EMT", system_type="gas_cluster_adsorbate"
     )
-    neb_cfg = NebRunConfig(
+    neb_cfg = _gas_neb_cfg(
         neb_n_images=1,
-        neb_spring_constant=0.1,
-        neb_fmax=0.05,
         neb_steps=20,
         neb_climb=True,
         neb_interpolation_method="linear",
         neb_align_endpoints=True,
-        neb_perturb_sigma=0.0,
-        neb_interpolation_mic=False,
-        neb_tangent_method="improvedtangent",
-        neb_surface_cell_remap=False,
-        neb_surface_max_lattice_shift=1,
-        n_slab=0,
         n_core_mobile=2,
         n_adsorbate_mobile=1,
         adsorbate_fragment_lengths=[1],
@@ -402,16 +393,8 @@ def test_prioritize_adsorbate_pairs_backfills_tier1_behind_tier2_and_auto_energy
         neb_prescreen_clash_distance=float(ts_defs["neb_prescreen_clash_distance"]),
         min_saddle_prominence=0.05,
         neb_max_spurious_barrier=8.0,
-        layer_cluster_threshold_ang="auto",
-        neb_interpolation_bond_tolerance_a=None,
-        adsorbate_definition=None,
         connectivity_factor=1.5,
-        allow_cluster_fragmentation=False,
-        allow_adsorbate_surface_detachment=False,
-        enforce_adsorbate_subgraph_integrity=True,
         system_type="gas_cluster_adsorbate",
-        surface_config=None,
-        torchsim_params=None,
     )
 
     kept = _prioritize_adsorbate_pairs_by_idpp(
@@ -464,7 +447,7 @@ def test_run_go_ts_campaign_end_to_end_emt_without_monkeypatching(
     for key in ("Cu3", "Cu4"):
         assert results[key]["formula"] == key
         assert len(results[key]["minima_by_formula"][key]) >= 1
-        assert isinstance(results[key]["ts_results"], list)
+        assert len(results[key]["ts_results"]) >= 1
         assert (
             tmp_path / "emt_campaign" / f"{key}_searches" / "results_summary.json"
         ).is_file()

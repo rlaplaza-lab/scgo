@@ -44,6 +44,7 @@ from scgo.symmetry.child_geometry import child_geometry_ok
 from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import (
     INFINITE_POINT_GROUPS,
+    allow_linear_supergroup,
     contains_required_point_group,
     group_order_hint,
     normalize_point_group,
@@ -363,86 +364,6 @@ def _write_core_positions(
     return out
 
 
-def mutate_core_representatives(
-    atoms: Atoms,
-    mutate_fn: Callable[[Atoms], Atoms | None],
-    *,
-    n_slab: int = 0,
-    n_core: int | None = None,
-    adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = DEFAULT_SYMMETRY_TOL,
-    point_group: str | None = None,
-) -> Atoms | None:
-    """Extract representative atoms, run ``mutate_fn``, then reconstruct.
-
-    ``mutate_fn`` receives a temporary ``Atoms`` containing only the
-    representative sites (same order as ``fragmentation().representatives``)
-    and must return mutated representatives or ``None``. When free axes are
-    available they are attached as ``rep_atoms.info["symmetry_free_axes"]``.
-    """
-    analysis, start, end = molsymm_analysis_for_core(
-        atoms,
-        n_slab=n_slab,
-        n_core=n_core,
-        adsorbate_definition=adsorbate_definition,
-        tol=tol,
-    )
-    _select_point_group_on_analysis(analysis, point_group)
-    target_pg = normalize_point_group(point_group)
-    detected_pg = normalize_point_group(str(analysis.point_group)) or str(
-        analysis.point_group
-    )
-
-    # Infinite / trivial groups cannot use molsymm fragmentation. With a target,
-    # never fall through to an unconstrained 3D rattle (axial moves go through
-    # displace_core_representatives_along_free_axes). Without a target, keep the
-    # historical full-core mutate_fn path for C1 / order <= 1 only.
-    if (
-        int(analysis.order) <= 1
-        or detected_pg in INFINITE_POINT_GROUPS
-        or detected_pg == "C1"
-    ):
-        if target_pg is not None and target_pg != "C1":
-            return None
-        core = atoms[start:end].copy()
-        mutated = mutate_fn(core)
-        if mutated is None:
-            return None
-        return _write_core_positions(atoms, start, end, mutated.get_positions())
-
-    try:
-        frag = analysis.fragmentation()
-    except RuntimeError as exc:
-        logger.debug("molsymm fragmentation failed for %s: %s", target_pg, exc)
-        return None
-
-    core_pos = np.asarray(atoms.get_positions()[start:end], dtype=np.float64)
-    rep_idx = [int(i) for i in frag.representatives]
-    rep_atoms = atoms[start:end][rep_idx].copy()
-    rep_atoms.info["symmetry_free_axes"] = list(frag.free_axes)
-    # Keep the transient nanobind callback outside info: ASE 3.30 deep-copies it.
-    setattr(rep_atoms, "_symmetry_reconstruct_fn", frag.reconstruct)  # noqa: B010
-    mutated_reps = mutate_fn(rep_atoms)
-    if mutated_reps is None:
-        return None
-    if len(mutated_reps) != len(rep_idx):
-        raise SCGOValidationError(
-            "Representative mutation changed atom count "
-            f"({len(mutated_reps)} != {len(rep_idx)})."
-        )
-    try:
-        full = np.asarray(
-            frag.reconstruct(mutated_reps.get_positions()), dtype=np.float64
-        )
-    except RuntimeError as exc:
-        raise SCGOValidationError(f"Symmetry reconstruct failed: {exc}") from exc
-    if full.shape[0] != core_pos.shape[0]:
-        raise SCGOValidationError(
-            f"Reconstructed core size {full.shape[0]} != {core_pos.shape[0]}."
-        )
-    return _write_core_positions(atoms, start, end, full)
-
-
 def displace_core_representatives_along_free_axes(
     atoms: Atoms,
     rng: Generator,
@@ -483,48 +404,66 @@ def displace_core_representatives_along_free_axes(
             return None
         return _write_core_positions(atoms, start, end, new_pos)
 
-    def _mutate(rep_atoms: Atoms) -> Atoms | None:
-        axes = rep_atoms.info.get("symmetry_free_axes")
-        if axes is None:
-            # Unconstrained path only when no target group was requested.
-            pos = np.asarray(rep_atoms.get_positions(), dtype=np.float64).copy()
-            n = len(pos)
-            if n == 0:
-                return rep_atoms
-            n_move = max(1, round(n * float(move_frac)))
-            idxs = list(rng.choice(n, size=min(n_move, n), replace=False))
-            pos[idxs] += rng.uniform(-strength, strength, size=(len(idxs), 3))
-            out = rep_atoms.copy()
-            out.set_positions(pos)
-            return out
-        new_pos = _displace_along_free_axes(
-            rep_atoms.get_positions(),
-            axes,
-            rng,
-            strength=float(strength),
-            move_frac=float(move_frac),
-            reconstruct_fn=(
-                getattr(rep_atoms, "_symmetry_reconstruct_fn", None)
-                if int(n_slab) == 0
-                else None
-            ),
-        )
-        if np.allclose(new_pos, rep_atoms.get_positions()):
-            return None
-        out = rep_atoms.copy()
-        out.set_positions(new_pos)
-        return out
-
     try:
-        return mutate_core_representatives(
+        analysis, start, end = molsymm_analysis_for_core(
             atoms,
-            _mutate,
             n_slab=n_slab,
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
             tol=tol,
-            point_group=point_group,
         )
+        _select_point_group_on_analysis(analysis, point_group)
+        detected_pg = normalize_point_group(str(analysis.point_group)) or str(
+            analysis.point_group
+        )
+
+        # Infinite / trivial groups cannot use molsymm fragmentation. With a target,
+        # never fall through to an unconstrained 3D rattle (axial moves go through
+        # the infinite-group branch above). Without a target, keep unconstrained
+        # full-core displacement for C1 / order <= 1 only.
+        if (
+            int(analysis.order) <= 1
+            or detected_pg in INFINITE_POINT_GROUPS
+            or detected_pg == "C1"
+        ):
+            if target_pg is not None and target_pg != "C1":
+                return None
+            pos = np.asarray(atoms.get_positions()[start:end], dtype=np.float64).copy()
+            n = len(pos)
+            if n > 0:
+                n_move = max(1, round(n * float(move_frac)))
+                idxs = list(rng.choice(n, size=min(n_move, n), replace=False))
+                pos[idxs] += rng.uniform(-strength, strength, size=(len(idxs), 3))
+            return _write_core_positions(atoms, start, end, pos)
+
+        try:
+            frag = analysis.fragmentation()
+        except RuntimeError as exc:
+            logger.debug("molsymm fragmentation failed for %s: %s", target_pg, exc)
+            return None
+
+        core_pos = np.asarray(atoms.get_positions()[start:end], dtype=np.float64)
+        rep_idx = [int(i) for i in frag.representatives]
+        rep_pos = core_pos[rep_idx]
+        new_rep_pos = _displace_along_free_axes(
+            rep_pos,
+            list(frag.free_axes),
+            rng,
+            strength=float(strength),
+            move_frac=float(move_frac),
+            reconstruct_fn=frag.reconstruct if int(n_slab) == 0 else None,
+        )
+        if np.allclose(new_rep_pos, rep_pos):
+            return None
+        try:
+            full = np.asarray(frag.reconstruct(new_rep_pos), dtype=np.float64)
+        except RuntimeError as exc:
+            raise SCGOValidationError(f"Symmetry reconstruct failed: {exc}") from exc
+        if full.shape[0] != core_pos.shape[0]:
+            raise SCGOValidationError(
+                f"Reconstructed core size {full.shape[0]} != {core_pos.shape[0]}."
+            )
+        return _write_core_positions(atoms, start, end, full)
     except SCGOValidationError as exc:
         logger.debug(
             "Representative displacement rejected for %s: %s", point_group, exc
@@ -1805,12 +1744,13 @@ def symmetrize_cluster_core(
         try:
             analysis = molsymm.analyze(zs, f_pos, primary=cand_tol)
             detected = normalize_point_group(str(analysis.point_group))
-            allow_linear_supergroup = len(zs) == 2 or pg in INFINITE_POINT_GROUPS
             linear_supergroup = (
                 pg is not None
                 and detected in INFINITE_POINT_GROUPS
                 and contains_required_point_group(
-                    detected, pg, use_known_higher_groups=allow_linear_supergroup
+                    detected,
+                    pg,
+                    use_known_higher_groups=allow_linear_supergroup(len(zs), pg),
                 )
             )
             if not linear_supergroup:
@@ -1879,7 +1819,10 @@ def symmetrize_cluster_core(
 
         if pg is not None and (
             not contains_required_point_group(
-                sym.point_group, pg, detected_subgroups=sym.subgroups
+                sym.point_group,
+                pg,
+                detected_subgroups=sym.subgroups,
+                use_known_higher_groups=allow_linear_supergroup(len(zs), pg),
             )
             or (
                 expected_order is not None

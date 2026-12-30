@@ -86,7 +86,7 @@ from scgo.system_types import (
     StructureValidationPolicy,
     SystemPolicy,
     SystemType,
-    as_adsorbate_definition,
+    extract_adsorbate_definition_from_params,
     get_system_policy,
     resolve_mobile_composition,
     resolve_structure_mic,
@@ -335,7 +335,7 @@ def _create_surface_initialized_atoms(
     composition: list[str],
     surface_config: SurfaceSystemConfig,
     rng: np.random.Generator,
-    adsorbate_definition: Any = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
     adsorbate_fragment_template: Atoms | None = None,
     cluster_adsorbate_config: Any = None,
     system_type: SystemType | None = None,
@@ -367,9 +367,17 @@ def _create_surface_initialized_atoms(
                 rng=rng,
             )
         # Adsorbate-only deposit onto the reordered slab.
-        ads_def = as_adsorbate_definition(adsorbate_definition)
+        if adsorbate_definition is not None and not isinstance(
+            adsorbate_definition, AdsorbateDefinition
+        ):
+            raise SCGOValidationError(
+                "adsorbate_definition must be an AdsorbateDefinition or None, "
+                f"got {type(adsorbate_definition).__name__}."
+            )
         deposit_composition = (
-            list(ads_def.adsorbate_symbols) if ads_def is not None else []
+            list(adsorbate_definition.adsorbate_symbols)
+            if adsorbate_definition is not None
+            else []
         )
     else:
         deposit_composition = list(composition)
@@ -499,9 +507,7 @@ def _resolve_n_core_mobile_for_alignment(
             if n_core >= 0:
                 return n_core
 
-    ads_def = as_adsorbate_definition(
-        global_optimizer_kwargs.get("adsorbate_definition")
-    )
+    ads_def = extract_adsorbate_definition_from_params(global_optimizer_kwargs)
     if ads_def is not None:
         return int(ads_def.n_core)
     return None
@@ -562,11 +568,8 @@ _GA_EXCLUDED_OPTIMIZER_KWARGS = frozenset(
 # Allowlist of kwargs accepted by ``simple_go`` (derived from SIMPLE_GO_ACCEPTED_KWARGS).
 _SIMPLE_GO_CALL_KWARGS = (SIMPLE_GO_ACCEPTED_KWARGS - {"niter"}) | frozenset(
     {
-        "surface_config",
         "adsorbate_definition",
-        "n_slab",
         "cluster_adsorbate_config",
-        "allow_adsorbate_surface_detachment",
         "enforce_adsorbate_subgraph_integrity",
         "logfile",
         "trajectory",
@@ -761,7 +764,7 @@ def _prepare_run_inputs(
         prepared_surface_cfg, slab_partition = prepare_slab_search_surface_config(
             surface_cfg
         )
-    ads_def = as_adsorbate_definition(optimizer_kwargs.get("adsorbate_definition"))
+    ads_def = extract_adsorbate_definition_from_params(optimizer_kwargs)
     resolved_composition = list(composition)
     if ads_def is not None and policy.has_adsorbate:
         resolved_composition, ads_def = resolve_mobile_composition(
@@ -838,12 +841,17 @@ def _gate_structurally_valid_candidates(
             global_optimizer_kwargs.get("symmetry_rmsd_max", DEFAULT_SYMMETRY_RMSD_MAX)
         ),
     )
+    if adsorbate_definition is not None and not isinstance(
+        adsorbate_definition, AdsorbateDefinition
+    ):
+        raise SCGOValidationError(
+            "adsorbate_definition must be an AdsorbateDefinition or None, "
+            f"got {type(adsorbate_definition).__name__}."
+        )
     coerced_ads_def = (
         adsorbate_definition
         if adsorbate_definition is not None
-        else as_adsorbate_definition(
-            global_optimizer_kwargs.get("adsorbate_definition")
-        )
+        else extract_adsorbate_definition_from_params(global_optimizer_kwargs)
     )
     for energy, atoms in candidates:
         resolved_n_slab = (

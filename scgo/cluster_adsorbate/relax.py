@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Any
 
+import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.optimize import LBFGS
@@ -26,10 +27,10 @@ from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.geometry_helpers import validate_cluster_structure
 from scgo.metadata.provenance import output_json_provenance
 from scgo.utils.combine_atoms import (
-    concatenate_inherit_cell_pbc as combine_core_adsorbate,
+    concatenate_inherit_cell_pbc,
+    expand_cubic_cell_to_fit,
 )
-from scgo.utils.combine_atoms import expand_cubic_cell_to_fit
-from scgo.utils.geometry_math import atoms_has_periodic_cell
+from scgo.utils.geometry_math import atoms_has_periodic_cell, effective_pbc_mask
 from scgo.utils.rng_helpers import ensure_rng_or_create
 
 
@@ -98,6 +99,20 @@ def relax_metal_cluster_with_adsorbate(
         frag = preplaced.copy()
     else:
         rng = ensure_rng_or_create(rng)
+        n_periodic_axes = int(
+            np.count_nonzero(
+                effective_pbc_mask(core_work.get_cell(), core_work.get_pbc())
+            )
+        )
+        is_slab_2d = n_periodic_axes == 2
+        unwrapped_core: Atoms | None = None
+        if n_periodic_axes == 3:
+            from scgo.surface.deposition import unwrap_core_for_hull_sites
+
+            unwrapped_core = unwrap_core_for_hull_sites(
+                core_work,
+                connectivity_factor=config.structure_connectivity_factor,
+            )
         frag = place_fragment_on_cluster(
             core_work,
             fragment_template,
@@ -105,7 +120,9 @@ def relax_metal_cluster_with_adsorbate(
             config,
             anchor_index=anchor_index,
             bond_axis=bond_axis,
-            uses_surface=atoms_has_periodic_cell(core_work),
+            site_core=unwrapped_core,
+            clash_atoms=unwrapped_core,
+            uses_surface=is_slab_2d,
         )
         if frag is None:
             raise SCGORuntimeError(
@@ -113,7 +130,7 @@ def relax_metal_cluster_with_adsorbate(
                 "or adjust height range"
             )
 
-    combined = combine_core_adsorbate(core_work, frag)
+    combined = concatenate_inherit_cell_pbc(core_work, frag)
     # Only gas-phase (non-periodic) systems get a cubic bounding box; a periodic
     # core keeps its own cell/pbc.
     if not atoms_has_periodic_cell(combined):

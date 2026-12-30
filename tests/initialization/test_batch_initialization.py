@@ -272,15 +272,17 @@ def test_create_initial_cluster_batch_rejects_invalid_numeric_params(
         )
 
 
-def test_batch_diagnostics_open_resets_on_success_and_exception(
+def test_batch_diagnostics_scope_resets_on_success_and_exception(
     rng, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """_BATCH_DIAGNOSTICS_OPEN must return to False after emit_diagnostics=True calls."""
-    init_mod._BATCH_DIAGNOSTICS_OPEN.set(False)
+    """_ACTIVE_INIT_DIAGNOSTICS must reset to None after batch calls (success or failure)."""
+    from scgo.utils.phase_logging import _ACTIVE_INIT_DIAGNOSTICS
+
+    assert _ACTIVE_INIT_DIAGNOSTICS.get() is None
     create_initial_cluster_batch(
         ["Pt", "Pt"], n_structures=2, rng=rng, mode="random_spherical", n_jobs=1
     )
-    assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is False
+    assert _ACTIVE_INIT_DIAGNOSTICS.get() is None
 
     def _boom(*_args, **_kwargs):
         raise RuntimeError("injected batch failure")
@@ -290,7 +292,7 @@ def test_batch_diagnostics_open_resets_on_success_and_exception(
         create_initial_cluster_batch(
             ["Pt", "Pt"], n_structures=2, rng=rng, mode="random_spherical", n_jobs=1
         )
-    assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is False
+    assert _ACTIVE_INIT_DIAGNOSTICS.get() is None
 
 
 def test_empty_templates_allocation_raises_validation_error(rng) -> None:
@@ -372,18 +374,86 @@ def test_public_min_distance_factor_below_blmin_ratio_warns_and_honors_escape_ha
     assert not any("blmin_ratio" in r.getMessage() for r in caplog.records)
 
 
-def test_batch_init_diagnostics_scope_resets_on_exception() -> None:
-    """batch_init_diagnostics_scope restores _BATCH_DIAGNOSTICS_OPEN even when body raises."""
-    from scgo.initialization import initializers as init_mod
+def test_batch_init_diagnostics_scope_isolates_and_resets_on_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """batch_init_diagnostics_scope isolates seed failures and restores ContextVar on error."""
+    import logging
 
-    assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is False
+    from scgo.utils.phase_logging import (
+        _ACTIVE_INIT_DIAGNOSTICS,
+        InitDiagnosticsCollector,
+    )
+
+    test_logger = logging.getLogger("test.batch_init_diag")
+    caplog.set_level(logging.INFO, logger=test_logger.name)
+    InitDiagnosticsCollector.reset()
+    assert _ACTIVE_INIT_DIAGNOSTICS.get() is None
+
     with (
         pytest.raises(RuntimeError, match="boom"),
         init_mod.batch_init_diagnostics_scope(),
     ):
-        assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is True
+        scoped = _ACTIVE_INIT_DIAGNOSTICS.get()
+        assert isinstance(scoped, InitDiagnosticsCollector)
+        InitDiagnosticsCollector.record_seed_failure("Pt5", "linear geometry")
+        InitDiagnosticsCollector.record_seed_failure("Pt5", "linear geometry")
+        InitDiagnosticsCollector.emit_seed_failures(test_logger)
         raise RuntimeError("boom")
-    assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is False
+
+    assert _ACTIVE_INIT_DIAGNOSTICS.get() is None
+    assert "Seed sampling: 2 attempt(s) fell back (linear geometryx2)" in caplog.text
+
+    caplog.clear()
+    InitDiagnosticsCollector.emit_seed_failures(test_logger)
+    assert caplog.text == ""
+
+
+def test_plan_batch_initialization_smart_respects_template_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """plan_batch_initialization(..., mode='smart') favors higher-weighted template types."""
+    import numpy as np
+    from ase import Atoms
+
+    from scgo.initialization import strategy_allocation as sa_mod
+
+    def _mk_tpl(ttype: str, dx: float) -> Atoms:
+        a = Atoms("Pt6", positions=[[dx * i, 0.0, 0.0] for i in range(6)])
+        a.info["template_type"] = ttype
+        return a
+
+    # 6 templates with n_structures=6 -> 1 template slot drawn per plan.
+    pool = [_mk_tpl("heavy_tpl", 2.5)] + [
+        _mk_tpl("light_tpl", 2.6 + 0.05 * i) for i in range(5)
+    ]
+    monkeypatch.setitem(sa_mod.TEMPLATE_BASE_WEIGHTS, "heavy_tpl", 100.0)
+    monkeypatch.setitem(sa_mod.TEMPLATE_BASE_WEIGHTS, "light_tpl", 0.01)
+    monkeypatch.setattr(
+        init_mod,
+        "_prepare_template_candidates",
+        lambda *_a, **_kw: [t.copy() for t in pool],
+    )
+
+    heavy_hits = 0
+    light_hits = 0
+    for seed in range(30):
+        plan = plan_batch_initialization(
+            ["Pt"] * 6,
+            n_structures=6,
+            rng=np.random.default_rng(seed),
+            mode="smart",
+            previous_search_glob="/nonexistent/*.db",
+            verbosity=0,
+        )
+        chosen = [idx for strat, idx in plan.allocations if strat == "template"]
+        assert len(chosen) == 1
+        if chosen[0] == 0:
+            heavy_hits += 1
+        else:
+            light_hits += 1
+    assert heavy_hits >= 25
+    assert heavy_hits > light_hits
 
 
 def test_seed_growth_forwards_blmin_ratio_none(

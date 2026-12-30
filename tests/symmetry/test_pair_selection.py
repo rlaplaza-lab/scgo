@@ -70,9 +70,7 @@ class _Pop:
         }
         return None
 
-    def __get_fitness__(
-        self, indices: list[int], with_history: bool = True
-    ) -> list[float]:
+    def get_fitness(self, indices: Any, with_history: bool = True) -> list[float]:
         assert with_history is False
         if self._fitness is not None:
             return [self._fitness[i] for i in indices]

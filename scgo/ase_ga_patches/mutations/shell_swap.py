@@ -14,7 +14,6 @@ from scgo.ase_ga_patches.mutations._context import (
 )
 from scgo.ase_ga_patches.mutations._geometry import (
     IDENTITY_ATOL,
-    _get_slab_top_layer,
     swap_tag_group_centroids,
 )
 from scgo.ase_ga_patches.mutations._operator_base import (
@@ -63,8 +62,8 @@ class ShellSwapMutation(MutationOperator):
             slab,
             top,
             orig_tags,
-            group_tags,
-            unique_tags,
+            _group_tags,
+            _unique_tags,
             group_indices,
             group_symbols,
         ) = prepared
@@ -83,7 +82,7 @@ class ShellSwapMutation(MutationOperator):
         if len(slab) > 0 or self._policy.slab_is_search_target:
             # Coordination-shell coordinate on surfaces: buried/interface high-CN
             # atoms are inner, under-coordinated exposed shell atoms are outer.
-            top_layer_info = _get_slab_top_layer(slab, self.surface_normal_axis)
+            top_layer_info = ctx.top_slab_layer(self.surface_normal_axis)
             top_bond = ctx.top_slab_bond_thresh(self.surface_normal_axis)
             if top_layer_info is not None and top_bond is not None:
                 env_pos = np.vstack([positions, top_layer_info[0]])
@@ -159,8 +158,12 @@ class ShellSwapMutation(MutationOperator):
             self.last_attempt_count += 1
             _, left, right = candidate_pairs[pair_idx]
             new_positions = positions.copy()
-            left_indices, right_indices, shift1, _shift2 = swap_tag_group_centroids(
-                new_positions, group_tags, unique_tags, int(left), int(right)
+            left_indices, right_indices = (
+                group_indices[int(left)],
+                group_indices[int(right)],
+            )
+            shift1, _shift2 = swap_tag_group_centroids(
+                new_positions, left_indices, right_indices
             )
             # Coincident centers translate nothing. Try the next pair.
             if float(np.linalg.norm(shift1)) <= IDENTITY_ATOL:

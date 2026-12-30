@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
+from scgo.utils.cuda import parse_cuda_device
 
 torch: Any
 try:
@@ -24,15 +25,6 @@ def _require_torch(label: str | None = None) -> Any:
             "'scgo[uma]', or 'scgo[upet]')."
         )
     return torch
-
-
-def _is_cuda_str(device_str: str) -> bool:
-    if device_str == "cuda":
-        return True
-    if not device_str.startswith("cuda:"):
-        return False
-    suffix = device_str[5:]
-    return suffix.isascii() and suffix.isdigit()
 
 
 def _mps_available() -> bool:
@@ -61,14 +53,7 @@ def _coerce_device_str(device: object, *, label: str = "torch") -> str:
 
 def is_cuda_device(device: object | None) -> bool:
     """Return True if ``device`` refers to a CUDA device (case-insensitive)."""
-    if device is None or isinstance(device, bool):
-        return False
-    if isinstance(device, int):
-        return device >= 0
-    dev_type = getattr(device, "type", None)
-    if isinstance(dev_type, str):
-        return dev_type.lower() == "cuda"
-    return _is_cuda_str(str(device).strip().lower())
+    return device is not None and parse_cuda_device(device)[0]
 
 
 def _unsupported_device_error(
@@ -116,16 +101,16 @@ def resolve_torch_device(
                 "but MPS is not available."
             )
         return selected
-    if _is_cuda_str(selected):
+    is_cuda, cuda_idx = parse_cuda_device(selected)
+    if is_cuda and not any(ch.isspace() for ch in selected):
         if not torch.cuda.is_available():
             raise SCGOConfigurationError(
                 f"{backend_name}: requested device {selected!r}, "
                 "but CUDA is not available."
             )
-        if selected.startswith("cuda:"):
-            idx = int(selected.split(":", 1)[1])
+        if cuda_idx is not None:
             count = int(torch.cuda.device_count())
-            if idx >= count:
+            if cuda_idx >= count:
                 raise SCGOConfigurationError(
                     f"{backend_name}: requested device {selected!r}, "
                     f"but only {count} CUDA device(s) available."

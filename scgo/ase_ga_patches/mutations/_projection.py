@@ -18,12 +18,14 @@ from scgo.ase_ga_patches.mutations._geometry import (
     bond_threshold_for_zs,
     is_blmin_projectable,
 )
-from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
+from scgo.initialization.atomic_radii import (
+    blmin_matrix,
+    mean_covalent_bond_length_from_zs,
+)
 from scgo.initialization.initialization_config import (
     BOND_REPAIR_INSET,
     CONNECTIVITY_FACTOR,
 )
-from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -141,6 +143,7 @@ def seat_positions_onto_slab(
     surface_normal_axis: int = 2,
     movable_mask: np.ndarray | None = None,
     margin: float = _CLEARANCE_MARGIN_A,
+    top_layer_info: tuple[np.ndarray, list[str], np.ndarray] | None = None,
     top_bond_thresh: np.ndarray | None = None,
     slab_req_matrix: np.ndarray | None = None,
     is_projectable: bool | None = None,
@@ -159,7 +162,8 @@ def seat_positions_onto_slab(
     if not bool(np.any(mask)):
         return out
 
-    top_layer_info = _get_slab_top_layer(slab, axis)
+    if top_layer_info is None:
+        top_layer_info = _get_slab_top_layer(slab, axis)
     if top_layer_info is not None:
         top_pos, top_syms, r_top = top_layer_info
         if top_bond_thresh is not None:

@@ -68,18 +68,19 @@ from .geometry_helpers import (
 )
 from .initialization_config import (
     BLMIN_RATIO_DEFAULT,
+    BOND_LENGTH_SCALE,
     BOND_REPAIR_INSET,
     CONNECTIVITY_FACTOR,
     KDTREE_THRESHOLD,
     MASS_FIRST_PLACEMENT_PROB,
     MAX_CONNECTIVITY_RETRIES,
     MAX_PLACEMENT_ATTEMPTS_PER_ATOM,
-    MIN_DISTANCE_FACTOR_DEFAULT,
-    PLACEMENT_RADIUS_SCALING_DEFAULT,
     SURFACE_ANCHOR_COORDINATION_FACTOR,
 )
 
 logger = get_logger(__name__)
+
+_MAX_HULL_BATCH_SLICE = 100
 
 
 def _connectivity_kdtree(positions: np.ndarray) -> KDTree | None:
@@ -454,8 +455,8 @@ def random_spherical(
     composition: list[str],
     cell_side: float,
     rng: np.random.Generator,
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
-    min_distance_factor: float = MIN_DISTANCE_FACTOR_DEFAULT,
+    placement_radius_scaling: float = BOND_LENGTH_SCALE,
+    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     max_connectivity_retries: int = MAX_CONNECTIVITY_RETRIES,
@@ -466,16 +467,17 @@ def random_spherical(
 ) -> Atoms:
     """Place atoms randomly within a compact sphere, ensuring minimum distances.
 
-    Atoms are added iteratively (via convex-hull and surface-anchored growth,
-    with a soft-sphere packing fallback) under covalent-radii-based clash
-    checks and connectivity enforcement. Placement order is sampled on each
-    retry attempt (mass-biased by default, exploratory otherwise); see
+    Each retry attempt first tries fast soft-sphere packing and falls back to
+    iterative convex-hull and surface-anchored growth under covalent-radii-based
+    clash checks and connectivity enforcement. Placement order is sampled on
+    each retry attempt (mass-biased by default, exploratory otherwise); see
     :mod:`scgo.initialization.initialization_config`.
 
     When ``blmin_ratio`` is set (default: ``BLMIN_RATIO_DEFAULT``), placement
     and final validation enforce the same steric floor used by GA operators
-    (``ratio_of_covalent_radii`` / ``build_blmin``). Pass ``blmin_ratio=None``
-    to disable the GA floor and rely only on ``min_distance_factor``.
+    (``ratio_of_covalent_radii`` / ``build_blmin_from_zs``). Pass
+    ``blmin_ratio=None`` to disable the GA floor and rely only on
+    ``min_distance_factor``.
 
     Args:
         composition: List of element symbols for the atoms.
@@ -600,7 +602,7 @@ def random_spherical(
                     composition=composition,
                     n_atoms=n_atoms,
                     placement_radius_scaling=placement_radius_scaling,
-                    min_distance_factor=min_distance_factor,
+                    min_distance_factor=steric_floor,
                     connectivity_factor=connectivity_factor,
                     cell_side=cell_side,
                     additional_info=(
@@ -645,7 +647,7 @@ def grow_from_seed(
     placement_radius_scaling: float,
     cell_side: float,
     rng: np.random.Generator,
-    min_distance_factor: float = MIN_DISTANCE_FACTOR_DEFAULT,
+    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
@@ -1106,7 +1108,7 @@ def _add_atoms_single_mode(
                 composition=None,
                 n_atoms=None,
                 placement_radius_scaling=placement_radius_scaling,
-                min_distance_factor=min_distance_factor,
+                min_distance_factor=effective_min_distance,
                 connectivity_factor=cf,
                 diagnostics=diagnostics,
                 additional_info=additional_info,
@@ -1162,7 +1164,7 @@ def _add_atoms_batch_mode(
 
         lead_symbol = atoms_to_add[0]
         n_lead = 0
-        for sym in atoms_to_add[:100]:
+        for sym in atoms_to_add[:_MAX_HULL_BATCH_SLICE]:
             if sym != lead_symbol:
                 break
             n_lead += 1

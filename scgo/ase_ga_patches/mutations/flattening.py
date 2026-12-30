@@ -25,7 +25,7 @@ from scgo.ase_ga_patches.mutations._operator_base import (
     _MutationOperatorKwargs,
     _prepare_mobile_target,
 )
-from scgo.initialization.steric_scoring import blmin_matrix
+from scgo.initialization.atomic_radii import blmin_matrix
 from scgo.system_types import SystemType
 from scgo.utils.geometry_math import random_unit_vector as _random_unit_vector
 
@@ -155,9 +155,9 @@ class FlatteningMutation(MutationOperator):
             return None
         rigid_moiety_groups, target_pos, target_numbers, cm = rigid_targets
 
-        avg_blmin = float(np.mean(list(self.blmin.values())))
-        desired_thickness = max(0.05 * avg_blmin, avg_blmin * self.thickness_factor)
         req_base = blmin_matrix(target_numbers, self.blmin)
+        avg_blmin = float(np.mean(req_base)) if req_base.size else 1.0
+        desired_thickness = max(0.05 * avg_blmin, avg_blmin * self.thickness_factor)
 
         def _apply_normal(normal: np.ndarray) -> np.ndarray:
             flattened = self._build_flatten_candidate(
@@ -183,7 +183,6 @@ class FlatteningMutation(MutationOperator):
         seed_normals = _geometry_candidate_directions(
             target_pos, cm, slab, self.rng, max_attempts, fill_random=False
         )
-        self.last_attempt_count = 0
         ctx = _MutationContext.from_operator(self, slab, top)
         already_gathered = bool(np.any(pbc))
         use_mic_pin = bool(ctx.use_mic) and already_gathered

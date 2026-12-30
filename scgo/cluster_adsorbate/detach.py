@@ -17,7 +17,6 @@ from scgo.cluster_adsorbate.sites import (
 from scgo.initialization.atomic_radii import covalent_radii_array, get_covalent_radius
 from scgo.initialization.geometry_helpers import find_connected_components
 from scgo.surface.deposition import (
-    combine_slab_adsorbate,
     outward_slab_site_candidates,
     slab_surface_layer,
 )
@@ -28,9 +27,7 @@ from scgo.system_types.connectivity_factor import (
     max_pair_bond_threshold,
     normalize_connectivity_factor,
 )
-from scgo.utils.combine_atoms import (
-    concatenate_inherit_cell_pbc as combine_core_adsorbate,
-)
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 from scgo.utils.geometry_math import (
     in_plane_pbc_mask,
 )
@@ -225,7 +222,7 @@ class FragmentDetachMutation(_FragmentMutation):
         ):
             return False
         if combined is None:
-            combined = combine_slab_adsorbate(slab, new_mobile)
+            combined = concatenate_inherit_cell_pbc(slab, new_mobile)
         stacking_cutoff = self._resolve_stacking_cutoff(
             slab, connectivity_factor=connectivity_factor, use_mic=use_mic
         )
@@ -282,7 +279,7 @@ class FragmentDetachMutation(_FragmentMutation):
             return None
 
         clash_mobile = mobile[~sel.ads_mask]
-        clash_target = combine_core_adsorbate(slab, clash_mobile)
+        clash_target = concatenate_inherit_cell_pbc(slab, clash_mobile)
         cfg = self._placement_config(
             structure_check_connectivity=False,
             connectivity_factor=sel.connectivity_factor,
@@ -307,7 +304,7 @@ class FragmentDetachMutation(_FragmentMutation):
             return None
         new_mobile = mobile.copy()
         new_mobile.positions[sel.ads_mask] = placed.get_positions()
-        combined = combine_slab_adsorbate(slab, new_mobile)
+        combined = concatenate_inherit_cell_pbc(slab, new_mobile)
         if self._accepts(
             slab,
             new_mobile,

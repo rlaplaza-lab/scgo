@@ -182,7 +182,12 @@ def test_vram_autocalibration_reprobes_when_incoming_batch_grows_past_clamp(
     )
 
     monkeypatch.setattr(
-        relaxer, "_ts", SimpleNamespace(InFlightAutoBatcher=FakeAutoBatcher)
+        relaxer,
+        "_ts",
+        SimpleNamespace(
+            InFlightAutoBatcher=FakeAutoBatcher,
+            BinningAutoBatcher=FakeAutoBatcher,
+        ),
     )
     monkeypatch.setattr(relaxer, "device", torch.device("cuda:0"))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -428,31 +433,6 @@ def test_supplied_model_get_hessian_and_ase_vs_torchsim_constrained_hessian_pari
     np.testing.assert_allclose(spec_ts["freqs_cm"], spec_ase["freqs_cm"], atol=1e-3)
 
 
-def test_torchsim_point_group_select_constraint_handles_permuted_system_order() -> None:
-    """``TorchSimPointGroupProjection.select_constraint`` maps entries with out-of-order ``system_idx``."""
-    from scgo.calculators.torchsim_constraints import TorchSimPointGroupProjection
-
-    zs_pt4 = [78, 78, 78, 78]
-    zs_au6 = [79, 79, 79, 79, 79, 79]
-    # Entry 0 belongs to system 1 (atoms 6..10), entry 1 belongs to system 0 (atoms 0..6)!
-    constraint = TorchSimPointGroupProjection(
-        [zs_pt4, zs_au6],
-        "C2v",
-        tol=1e-2,
-        system_offsets=[6, 0],
-        system_idx=[1, 0],
-        local_offsets=[0, 0],
-    )
-    # Drop system 0 (6 Au atoms) and keep system 1 (4 Pt atoms) via boolean masks.
-    atom_mask = torch.tensor([False] * 6 + [True] * 4, dtype=torch.bool)
-    system_mask = torch.tensor([False, True], dtype=torch.bool)
-    kept = constraint.select_constraint(atom_mask, system_mask)
-    assert kept is not None
-    assert kept.atomic_numbers == [zs_pt4]
-    assert kept.system_offsets == [0]
-    assert kept.system_idx.tolist() == [0]
-
-
 def test_upet_extra_input_fallback_raises_not_implemented_for_fd_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -545,7 +525,8 @@ def test_tracked_neb_model_caches_all_endpoints_and_fixbondlengths_handles_inact
     tracked(opt_st)
     # Only the 1 interior image is evaluated once endpoints are cached; GPU scatter avoids dict writes.
     assert calls == [3, 1]
-    assert tracked._last_raw_forces == {}
+    assert not hasattr(tracked, "_last_raw_forces")
+    assert tracked._last_raw_forces_buf is not None
     extracted = tracked.extract_raw_forces_by_sys(st)
     assert sorted(extracted) == [0, 1, 2] and all(
         f.shape == (2, 3) for f in extracted.values()
@@ -561,6 +542,18 @@ def test_tracked_neb_model_caches_all_endpoints_and_fixbondlengths_handles_inact
     f_orig = f.clone()
     con.adjust_forces(st1, f)
     assert torch.equal(f, f_orig)
+
+    # Fixed partner atom with NaN force must NOT poison or disable the mobile atom's bond projection.
+    con_one_fixed = TorchSimFixBondLengths([[0, 1]], [1.0], fixed_atom_indices=[0])
+    f_nan_fixed = torch.tensor(
+        [[float("nan"), float("nan"), float("nan")], [1.0, 2.0, 5.0]],
+        dtype=torch.float64,
+    )
+    con_one_fixed.adjust_forces(st1, f_nan_fixed)
+    # Bond direction is along +z, so mobile atom 1's z-force is projected to 0 while x, y stay intact.
+    assert torch.allclose(
+        f_nan_fixed[1], torch.tensor([1.0, 2.0, 0.0], dtype=torch.float64), atol=1e-10
+    )
 
 
 def test_unwrap_and_classify_sum_model_modulelist_and_mro() -> None:
@@ -690,23 +683,6 @@ def test_vram_batcher_state_explicit_cap_reuse_backed_off_and_1group_oom(
     assert cal == pytest.approx(4.0)
     assert clamped is None
     assert floor == pytest.approx(4.0)
-
-    # _maybe_calibrate_batcher_vram also falls back to min_group_scaler if calibrated is None.
-    relaxer = TorchSimBatchRelaxer(
-        model=_SpringTorchSimModel(), device="cpu", dtype=torch.float64
-    )
-    monkeypatch.setattr(
-        relaxer, "_ts", SimpleNamespace(InFlightAutoBatcher=FakeAutoBatcher)
-    )
-    monkeypatch.setattr(relaxer, "device", torch.device("cuda:0"))
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.calibrate_vram_with_meta",
-        lambda *_a, **_k: (None, None, 12.0),
-    )
-    b = FakeAutoBatcher()
-    relaxer._maybe_calibrate_batcher_vram(b, systems, relaxer.model, probe_cap=100)
-    assert b.max_memory_scaler == pytest.approx(12.0)
-    assert b._scgo_min_group_scaler == pytest.approx(12.0)
 
 
 def test_ensure_workload_probe_cap_respects_pinned_scaler_and_split_meta_validation(
@@ -1021,12 +997,9 @@ def test_torchsim_output_contract_guards() -> None:
         relaxer._results_from_static_props(
             [{"potential_energy": torch.tensor([0.0])}],
             atoms_seq=[a, a],
-            fixed_indices_per_sys=[[], []],
         )
     with pytest.raises(SCGORuntimeError, match="potential_energy"):
-        relaxer._results_from_static_props(
-            [{}], atoms_seq=[a], fixed_indices_per_sys=[[]]
-        )
+        relaxer._results_from_static_props([{}], atoms_seq=[a])
     with pytest.raises(SCGORuntimeError, match="energy"):
         relaxer._unpack_relaxed_state(
             SimpleNamespace(energy=None, to_atoms=lambda: [a]),

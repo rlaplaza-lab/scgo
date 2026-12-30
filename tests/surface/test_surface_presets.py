@@ -23,10 +23,10 @@ from scgo.surface import (
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.layers import top_slab_layer_indices
 from scgo.surface.presets import (
+    DEFAULT_GRAPHENE_CELL_HEIGHT,
+    DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
+    DEFAULT_GRAPHITE_SLAB_VACUUM,
     GRAPHITE_INTERLAYER_DISTANCE,
-    HOPG_5X5_CELL_HEIGHT_ANGSTROM,
-    HOPG_5X5_REPEAT_XY,
-    HOPG_5X5_VACUUM,
     _central_atom_index,
     _classify_graphite_top_sublattice,
     make_n_doped_graphite_surface_config,
@@ -151,18 +151,22 @@ def test_graphite_vacuum_is_total_padding() -> None:
 def test_hopg_5x5_benchmark_slab_size() -> None:
     slab = build_graphite_slab()
     assert len(slab) == 150
-    assert slab.cell[2, 2] == pytest.approx(HOPG_5X5_CELL_HEIGHT_ANGSTROM, abs=1e-9)
+    assert slab.cell[2, 2] == pytest.approx(DEFAULT_GRAPHENE_CELL_HEIGHT, abs=1e-9)
     assert slab.cell[2, 2] == pytest.approx(
-        HOPG_5X5_VACUUM + 2 * GRAPHITE_INTERLAYER_DISTANCE, abs=1e-9
+        DEFAULT_GRAPHITE_SLAB_VACUUM + 2 * GRAPHITE_INTERLAYER_DISTANCE, abs=1e-9
     )
     in_plane = np.linalg.norm(np.asarray(slab.cell)[:2], axis=1)
     assert in_plane[0] == pytest.approx(in_plane[1], abs=1e-9)
-    assert in_plane[0] == pytest.approx(HOPG_5X5_REPEAT_XY * 2.46, abs=1e-9)
+    assert in_plane[0] == pytest.approx(
+        DEFAULT_GRAPHITE_SLAB_REPEAT_XY * 2.46, abs=1e-9
+    )
     positions = slab.get_positions()
     z_min = float(positions[:, 2].min())
     z_top_clearance = float(slab.cell[2, 2] - positions[:, 2].max())
-    assert z_min == pytest.approx(HOPG_5X5_VACUUM / 2.0, abs=1e-9)
-    assert z_top_clearance == pytest.approx(HOPG_5X5_VACUUM / 2.0, abs=1e-9)
+    assert z_min == pytest.approx(DEFAULT_GRAPHITE_SLAB_VACUUM / 2.0, abs=1e-9)
+    assert z_top_clearance == pytest.approx(
+        DEFAULT_GRAPHITE_SLAB_VACUUM / 2.0, abs=1e-9
+    )
 
     default_graphite = make_graphite_surface_config()
     assert len(default_graphite.slab) == len(slab)
@@ -170,7 +174,7 @@ def test_hopg_5x5_benchmark_slab_size() -> None:
 
     default_graphene = make_graphene_surface_config()
     assert default_graphene.slab.cell[2, 2] == pytest.approx(
-        HOPG_5X5_CELL_HEIGHT_ANGSTROM
+        DEFAULT_GRAPHENE_CELL_HEIGHT
     )
 
     default_defected = make_defected_graphite_surface_config(n_vacancies=1, seed=0)

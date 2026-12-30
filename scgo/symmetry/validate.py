@@ -7,6 +7,7 @@ from ase import Atoms
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import (
+    allow_linear_supergroup,
     contains_required_point_group,
     enforce_exact_symmetry,
     point_group_applies,
@@ -74,7 +75,10 @@ def apply_point_group_validation(
         return atoms
 
     ok = contains_required_point_group(
-        sym.point_group, target, detected_subgroups=sym.subgroups
+        sym.point_group,
+        target,
+        detected_subgroups=sym.subgroups,
+        use_known_higher_groups=allow_linear_supergroup(sym.n_core, target),
     )
     exact = enforce_exact_symmetry(system_type)
 

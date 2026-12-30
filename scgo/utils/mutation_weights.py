@@ -82,6 +82,17 @@ def _renormalize_weights(weights: Mapping[str, float]) -> dict[str, float]:
     return {k: v / total for k, v in non_negative.items()}
 
 
+def normalize_weight_vector(
+    weights: Sequence[float] | np.ndarray,
+) -> np.ndarray:
+    """Return a non-negative probability vector summing to 1 (or zeros if non-positive)."""
+    arr = np.clip(np.asarray(weights, dtype=float), 0.0, None)
+    total = float(np.sum(arr))
+    if arr.size == 0 or not math.isfinite(total) or total <= 0.0:
+        return np.zeros_like(arr, dtype=float)
+    return arr / total
+
+
 def dof_partition_fractions(
     adsorbate_definition: AdsorbateDefinition | None,
 ) -> tuple[float, float]:

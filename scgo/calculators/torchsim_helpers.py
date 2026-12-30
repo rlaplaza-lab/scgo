@@ -17,7 +17,7 @@ import contextlib
 import dataclasses
 import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -25,10 +25,7 @@ import numpy as np
 from ase import Atoms
 from ase.constraints import FixBondLengths as ASEFixBondLengths
 
-from scgo.calculators.ase_batch_relaxer import (
-    _finalize_torchsim_atoms,
-    resolve_relax_max_steps,
-)
+from scgo.calculators.ase_batch_relaxer import resolve_relax_max_steps
 from scgo.calculators.dispersion import (
     DISPERSION_UNSET,
     MATPES_R2SCAN_MODEL,
@@ -51,11 +48,8 @@ from scgo.calculators.torchsim_autobatch import (
     DEFAULT_TARGET_VRAM_FRACTION,
     MIN_TARGET_VRAM_FRACTION,
     OOM_SCALER_BACKOFF_FACTOR,
-    OOM_SCALER_BACKOFF_MAX_FACTOR,
-    OOM_SCALER_BACKOFF_MIN_FACTOR,
     OOM_SCALER_BACKOFF_STEPS,
     VramBatcherState,
-    build_autobatcher,
     calibrate_vram_with_meta,
     call_torchsim_quiet,
     clear_batcher_scaler,
@@ -79,6 +73,7 @@ from scgo.calculators.torchsim_neb import (
     relax_neb_bands_for_relaxer,
 )
 from scgo.calculators.torchsim_params import (
+    _finalize_torchsim_atoms,
     build_torchsim_params,
     canonical_model_kind,
 )
@@ -94,10 +89,9 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.utils.combine_atoms import copy_atoms
-from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
+from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import infer_model_name_from_calculator
-from scgo.utils.validation import extract_fixatoms_indices
 
 logger = get_logger(__name__)
 
@@ -190,7 +184,10 @@ def build_torchsim_relaxer(
         model_name = infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
         calc_kwargs: dict[str, Any] = {
             "model_name": model_name,
-            "task_name": getattr(calculator, "task_name", None),
+            "task_name": (
+                getattr(calculator, "task_name", None)
+                or validated_params.get("fairchem_task_name")
+            ),
         }
         shared_model = try_extract_torchsim_model_from_uma_calculator(
             calculator, model_name=model_name
@@ -213,7 +210,10 @@ def build_torchsim_relaxer(
         calc_kwargs = {
             "model_name": model_name,
             "version": getattr(calculator, "version", None),
-            "checkpoint_path": getattr(calculator, "checkpoint_path", None),
+            "checkpoint_path": (
+                getattr(calculator, "checkpoint_path", None)
+                or validated_params.get("upet_checkpoint_path")
+            ),
             "non_conservative": getattr(calculator, "non_conservative", False),
         }
         shared_model = try_extract_torchsim_model_from_upet_calculator(calculator)
@@ -325,7 +325,6 @@ class TorchSimBatchRelaxer:
     init_kwargs: dict | None = None
     optimizer_kwargs: dict | None = None
     runner_kwargs: dict | None = None
-    seed: int | None = None
     dispersion_xc: DispersionXC = DISPERSION_UNSET
     target_point_group: str | None = None
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL
@@ -347,10 +346,17 @@ class TorchSimBatchRelaxer:
         self._static_batcher: Any = None
         self._neb_vram_state: VramBatcherState = VramBatcherState()
         self._announced_autobatcher_kinds: set[str] = set()
+        self._resolved_model_kind: str | None = None
         self.last_batch_relax_steps: list[int] = []
         self.last_batch_converged: list[bool] = []
-        self._captured_custom_convergence: list[bool | None] | None = None
-        self._last_custom_convergence_energy: Any = None
+        if self.adsorbate_definition is not None:
+            from scgo.system_types.composition import AdsorbateDefinition
+
+            if not isinstance(self.adsorbate_definition, AdsorbateDefinition):
+                raise SCGOValidationError(
+                    "adsorbate_definition must be an AdsorbateDefinition or None, "
+                    f"got {type(self.adsorbate_definition).__name__}."
+                )
         vram_frac = float(self.target_vram_fraction)
         if not (
             math.isfinite(vram_frac) and MIN_TARGET_VRAM_FRACTION <= vram_frac <= 1.0
@@ -374,12 +380,6 @@ class TorchSimBatchRelaxer:
             )
         else:
             self.dtype = resolve_torch_dtype(self.dtype, label="TorchSim")
-
-        if self.seed is not None:
-            logger.debug(
-                "TorchSimBatchRelaxer.seed=%r noted; global torch RNG is left untouched.",
-                self.seed,
-            )
 
         if isinstance(self.optimizer_name, str):
             try:
@@ -481,12 +481,8 @@ class TorchSimBatchRelaxer:
                     "max_atoms_to_try": cap,
                     "max_memory_padding": self.max_memory_padding,
                 }
-                self._optimize_batcher = build_autobatcher(
-                    self._ts.InFlightAutoBatcher, **kw
-                )
-                self._static_batcher = build_autobatcher(
-                    self._ts.BinningAutoBatcher, **kw
-                )
+                self._optimize_batcher = self._ts.InFlightAutoBatcher(**kw)
+                self._static_batcher = self._ts.BinningAutoBatcher(**kw)
                 self._runner_kwargs["autobatcher"] = self._optimize_batcher
             else:
                 self._runner_kwargs["autobatcher"] = False
@@ -497,16 +493,14 @@ class TorchSimBatchRelaxer:
             for key, value in self.optimizer_kwargs.items():
                 self._runner_kwargs.setdefault(key, value)
         self._custom_convergence_fn = "convergence_fn" in self._runner_kwargs
-        self._cached_force_tol = None
-        if self.force_tol is not None and not self._custom_convergence_fn:
-            self._runner_kwargs["convergence_fn"] = ts.generate_force_convergence_fn(
-                force_tol=self.force_tol,
-                include_cell_forces=False,
-            )
-            self._cached_force_tol = self.force_tol
+        self._cached_force_tol: float | None = None
+        self._sync_force_convergence_fn()
         runner_max_steps = self._runner_kwargs.pop("max_steps", None)
         if runner_max_steps is not None:
             self.max_steps = runner_max_steps
+        self._resolved_model_kind = classify_torchsim_model(
+            self.model
+        ) or canonical_model_kind(self.model_kind or "mace")
 
     def get_hessian(self, atoms: Atoms) -> np.ndarray | None:
         """Return analytical ``(3N, 3N)`` Hessian in eV/Å² for MACE, UMA, UPET, or custom models."""
@@ -549,40 +543,11 @@ class TorchSimBatchRelaxer:
         self._evict_hessian_caches()
         return self._release_device_vram()
 
-    def _run_items_recovering_oom[ItemT, ResultT, SplitMetaT](
-        self,
-        items: list[ItemT],
-        *,
-        run_once_fn: Callable[[list[ItemT]], list[ResultT]],
-        item_noun: str,
-        same_batch_retry: bool = True,
-        scaler_backoff_steps: int = 0,
-        scaler_kind: str | None = None,
-        on_single_item_oom: Callable[[ItemT, str, str], list[ResultT]],
-        snapshot_split_meta: Callable[[int], SplitMetaT] | None = None,
-        on_split_merge: Callable[[SplitMetaT, SplitMetaT], None] | None = None,
-    ) -> list[ResultT]:
-        return run_items_recovering_oom(
-            items,
-            run_once_fn=run_once_fn,
-            evict_and_release_vram=self._evict_and_release_vram,
-            backoff_scalers=lambda factor: self._backoff_batcher_scalers(
-                factor, kind=scaler_kind
-            ),
-            item_noun=item_noun,
-            same_batch_retry=same_batch_retry,
-            scaler_backoff_steps=scaler_backoff_steps,
-            on_single_item_oom=on_single_item_oom,
-            snapshot_split_meta=snapshot_split_meta,
-            on_split_merge=on_split_merge,
-            is_oom_fn=is_cuda_oom_error,
-        )
-
     def _relax_batch_recovering(
         self,
         atoms_list: list[Atoms],
         *,
-        steps: int | None,
+        steps: int,
         same_batch_retry: bool,
         scaler_backoff_steps: int = 0,
     ) -> list[tuple[float, Atoms]]:
@@ -626,15 +591,17 @@ class TorchSimBatchRelaxer:
             else:
                 self.last_batch_converged = []
 
-        eff_steps = steps if steps is not None else self.max_steps
-        active_kind = "static" if eff_steps == 0 else "relax"
-        return self._run_items_recovering_oom(
+        active_kind = "static" if steps == 0 else "relax"
+        return run_items_recovering_oom(
             atoms_list,
             run_once_fn=lambda batch: self._relax_batch_once(batch, steps=steps),
+            evict_and_release_vram=self._evict_and_release_vram,
+            backoff_scalers=lambda factor: self._backoff_batcher_scalers(
+                factor, kind=active_kind
+            ),
             item_noun="structures",
             same_batch_retry=same_batch_retry,
             scaler_backoff_steps=scaler_backoff_steps,
-            scaler_kind=active_kind,
             on_single_item_oom=_raise_single_structure,
             snapshot_split_meta=_snapshot_meta,
             on_split_merge=_merge_meta,
@@ -683,24 +650,17 @@ class TorchSimBatchRelaxer:
         has_bond_constraints = include_constraints and any(
             isinstance(c, ASEFixBondLengths) for a in atoms_seq for c in a.constraints
         )
-        ts_bond = None
         ts_pg = None
-        if has_bond_constraints or use_pg:
+        ts_bond = None
+        if use_pg or has_bond_constraints:
             from scgo.calculators.torchsim_constraints import (
                 build_torchsim_fixbondlengths_from_ase_batch,
                 build_torchsim_point_group_from_ase_batch,
             )
 
-            if has_bond_constraints:
-                fixed_indices = (
-                    getattr(ts_fix, "atom_idx", None) if ts_fix is not None else None
-                )
-                ts_bond = build_torchsim_fixbondlengths_from_ase_batch(
-                    atoms_seq, dev, fixed_atom_indices=fixed_indices
-                )
+            # Snap geometries onto the point-group manifold before measuring
+            # FixBondLengths target distances from the current positions.
             if use_pg:
-                from scgo.system_types.composition import as_adsorbate_definition
-
                 ts_pg = build_torchsim_point_group_from_ase_batch(
                     atoms_seq,
                     self.target_point_group,
@@ -708,9 +668,14 @@ class TorchSimBatchRelaxer:
                     device=dev,
                     dtype=dt,
                     n_slab=int(self.n_slab),
-                    adsorbate_definition=as_adsorbate_definition(
-                        self.adsorbate_definition
-                    ),
+                    adsorbate_definition=self.adsorbate_definition,
+                )
+            if has_bond_constraints:
+                fixed_indices = (
+                    getattr(ts_fix, "atom_idx", None) if ts_fix is not None else None
+                )
+                ts_bond = build_torchsim_fixbondlengths_from_ase_batch(
+                    atoms_seq, dev, fixed_atom_indices=fixed_indices
                 )
         batch_constraints: list[Any] = [
             c for c in (ts_fix, ts_bond, ts_pg) if c is not None
@@ -734,7 +699,6 @@ class TorchSimBatchRelaxer:
         props: Sequence[dict[str, Any]],
         *,
         atoms_seq: Sequence[Atoms],
-        fixed_indices_per_sys: Sequence[Sequence[int]],
     ) -> list[tuple[float, Atoms]]:
         """Map ``ts.static`` property dicts onto ASE ``(energy, atoms)`` results."""
         if len(props) != len(atoms_seq):
@@ -759,27 +723,12 @@ class TorchSimBatchRelaxer:
                 if forces_t is not None
                 else None
             )
-            final_fmax: float | None = None
-            if forces is not None:
-                fixed_idx = fixed_indices_per_sys[idx]
-                if len(forces) > 0 and fixed_idx:
-                    mobile_mask = np.ones(len(forces), dtype=bool)
-                    mobile_mask[list(fixed_idx)] = False
-                    mobile_forces = forces[mobile_mask]
-                else:
-                    mobile_forces = forces
-                final_fmax = (
-                    float(np.linalg.norm(mobile_forces, axis=1).max())
-                    if len(mobile_forces) > 0
-                    else 0.0
-                )
             _finalize_torchsim_atoms(
                 out,
                 atoms_seq[idx],
                 energy,
                 forces=forces,
                 relaxation_steps=0,
-                final_fmax=final_fmax,
             )
             results.append((energy, out))
         return results
@@ -793,7 +742,6 @@ class TorchSimBatchRelaxer:
         atoms_seq, system_in = self._prepare_batch_atoms(
             atoms_list, always_state=False, include_constraints=False
         )
-        fixed_indices_per_sys = [sorted(extract_fixatoms_indices(a)) for a in atoms_seq]
         logger.debug("Running TorchSim single-point evaluation via static()")
 
         def _static_once(state_arg: Any = system_in):
@@ -820,7 +768,6 @@ class TorchSimBatchRelaxer:
             return self._results_from_static_props(
                 props,
                 atoms_seq=atoms_seq,
-                fixed_indices_per_sys=fixed_indices_per_sys,
             )
         finally:
             evict_batcher_cached_states(
@@ -896,11 +843,11 @@ class TorchSimBatchRelaxer:
         if self.max_memory_scaler is not None:
             return False
         backed_off = False
-        f_val = float(
-            np.clip(
-                factor, OOM_SCALER_BACKOFF_MIN_FACTOR, OOM_SCALER_BACKOFF_MAX_FACTOR
+        f_val = float(factor)
+        if not (0.0 < f_val < 1.0):
+            raise SCGOValidationError(
+                f"OOM backoff factor must be in (0, 1), got {factor!r}"
             )
-        )
         if kind in (None, "neb") and self._neb_vram_state.step_down(f_val):
             backed_off = True
 
@@ -940,15 +887,9 @@ class TorchSimBatchRelaxer:
             return
         if not is_cuda_device(self.device) or not torch.cuda.is_available():
             return
-        batcher_types = tuple(
-            t
-            for t in (
-                getattr(self._ts, "InFlightAutoBatcher", None),
-                getattr(self._ts, "BinningAutoBatcher", None),
-            )
-            if isinstance(t, type)
-        )
-        if not batcher_types or not isinstance(batcher, batcher_types):
+        if not isinstance(
+            batcher, (self._ts.InFlightAutoBatcher, self._ts.BinningAutoBatcher)
+        ):
             return
         mem_scales = str(
             getattr(batcher, "memory_scales_with", self.memory_scales_with)
@@ -983,6 +924,12 @@ class TorchSimBatchRelaxer:
             if not needs_reprobe:
                 return
             cast(Any, batcher).max_memory_scaler = None
+            if batcher is self._optimize_batcher:
+                self._announced_autobatcher_kinds.discard("relax")
+            elif batcher is self._static_batcher:
+                self._announced_autobatcher_kinds.discard("single-point")
+            else:
+                self._announced_autobatcher_kinds.clear()
         cal_target = prebuilt_state if prebuilt_state is not None else system_in
         calibrated, clamped_at, min_group_scaler = calibrate_vram_with_meta(
             self._ts,
@@ -1000,10 +947,6 @@ class TorchSimBatchRelaxer:
             cast(Any, batcher).max_memory_scaler = float(calibrated)
             cast(Any, batcher)._scgo_vram_clamped_groups = clamped_at
             cast(Any, batcher)._scgo_min_group_scaler = min_group_scaler
-        elif min_group_scaler is not None and min_group_scaler > 0:
-            cast(Any, batcher).max_memory_scaler = float(min_group_scaler)
-            cast(Any, batcher)._scgo_vram_clamped_groups = None
-            cast(Any, batcher)._scgo_min_group_scaler = float(min_group_scaler)
 
     def _maybe_announce_autobatcher(
         self,
@@ -1060,7 +1003,7 @@ class TorchSimBatchRelaxer:
         atoms_seq: list[Atoms],
         system_in: Any,
         runner_kwargs: dict[str, Any],
-    ) -> Any:
+    ) -> tuple[Any, list[bool | None] | None, Any]:
         """Run ``ts.optimize`` with per-system step counting and max-metric retry."""
         optimizer_arg: Any = self.optimizer
         prebuilt_state: Any | None = (
@@ -1091,12 +1034,15 @@ class TorchSimBatchRelaxer:
 
             optimizer_arg = (init_fn, _counted_step)
 
+        captured_conv: list[bool | None] | None = None
+        last_conv_energy: Any = None
         effective_runner_kwargs = dict(runner_kwargs)
         raw_conv_fn = effective_runner_kwargs.get("convergence_fn")
         if self._custom_convergence_fn and callable(raw_conv_fn):
             orig_conv_fn = raw_conv_fn
 
             def _capturing_conv(*args: Any, **kw: Any) -> Any:
+                nonlocal captured_conv, last_conv_energy
                 res = orig_conv_fn(*args, **kw)
                 vals = (
                     res.detach().cpu().reshape(-1).tolist()
@@ -1108,10 +1054,7 @@ class TorchSimBatchRelaxer:
                 orig_idx = (
                     extras.get("scgo_orig_idx") if isinstance(extras, dict) else None
                 )
-                if (
-                    orig_idx is not None
-                    and self._captured_custom_convergence is not None
-                ):
+                if orig_idx is not None and captured_conv is not None:
                     idxs = (
                         orig_idx.detach().cpu().reshape(-1).tolist()
                         if hasattr(orig_idx, "detach")
@@ -1120,24 +1063,25 @@ class TorchSimBatchRelaxer:
                     if len(idxs) == len(vals):
                         for idx_i, flag in zip(idxs, vals, strict=True):
                             pos = int(idx_i)
-                            if 0 <= pos < len(self._captured_custom_convergence):
-                                self._captured_custom_convergence[pos] = bool(flag)
+                            if 0 <= pos < len(captured_conv):
+                                captured_conv[pos] = bool(flag)
                 elif len(vals) == len(atoms_seq):
-                    self._captured_custom_convergence = [bool(v) for v in vals]
+                    captured_conv = [bool(v) for v in vals]
                 if len(vals) == len(atoms_seq):
                     if len(args) >= 2:
-                        self._last_custom_convergence_energy = args[1]
+                        last_conv_energy = args[1]
                     elif "last_energy" in kw:
-                        self._last_custom_convergence_energy = kw["last_energy"]
+                        last_conv_energy = kw["last_energy"]
                 return res
 
             effective_runner_kwargs["convergence_fn"] = _capturing_conv
 
         def _optimize_once(state_arg: Any = system_in) -> Any:
-            self._captured_custom_convergence = (
+            nonlocal captured_conv, last_conv_energy
+            captured_conv = (
                 [None] * len(atoms_seq) if self._custom_convergence_fn else None
             )
-            self._last_custom_convergence_energy = None
+            last_conv_energy = None
             if hasattr(state_arg, "system_extras"):
                 if can_count_steps:
                     state_arg.system_extras["scgo_relax_steps"] = torch.zeros(
@@ -1163,7 +1107,7 @@ class TorchSimBatchRelaxer:
 
         custom_batcher = runner_kwargs.get("autobatcher")
         try:
-            return self._run_with_max_metric_retry(
+            state = self._run_with_max_metric_retry(
                 "relax",
                 _optimize_once,
                 max_metric_warning=(
@@ -1174,6 +1118,7 @@ class TorchSimBatchRelaxer:
                     None if isinstance(custom_batcher, bool) else custom_batcher
                 ),
             )
+            return state, captured_conv, last_conv_energy
         finally:
             evict_batcher_cached_states(
                 self._optimize_batcher, self._static_batcher, custom_batcher
@@ -1186,6 +1131,9 @@ class TorchSimBatchRelaxer:
         energies: Sequence[float],
         fmax_list: Sequence[float | None],
         runner_kwargs: dict[str, Any],
+        *,
+        captured_custom_convergence: list[bool | None] | None = None,
+        last_custom_convergence_energy: Any = None,
     ) -> list[bool | None]:
         """Compute per-system convergence flags, rejecting non-finite states."""
         converged: list[bool | None] = [None] * len(relaxed_atoms)
@@ -1198,18 +1146,15 @@ class TorchSimBatchRelaxer:
         elif self._custom_convergence_fn and callable(
             conv_fn := runner_kwargs.get("convergence_fn")
         ):
-            captured = getattr(self, "_captured_custom_convergence", None)
             if (
-                captured is not None
-                and len(captured) == len(relaxed_atoms)
-                and None not in captured
+                captured_custom_convergence is not None
+                and len(captured_custom_convergence) == len(relaxed_atoms)
+                and None not in captured_custom_convergence
             ):
-                converged = [bool(v) for v in captured]
+                converged = [bool(v) for v in captured_custom_convergence]
             else:
                 try:
-                    raw_conv = conv_fn(
-                        state, getattr(self, "_last_custom_convergence_energy", None)
-                    )
+                    raw_conv = conv_fn(state, last_custom_convergence_energy)
                     vals = (
                         raw_conv.detach().cpu().reshape(-1).tolist()
                         if hasattr(raw_conv, "detach")
@@ -1242,6 +1187,8 @@ class TorchSimBatchRelaxer:
         *,
         runner_kwargs: dict[str, Any],
         max_steps_now: int,
+        captured_custom_convergence: list[bool | None] | None = None,
+        last_custom_convergence_energy: Any = None,
     ) -> list[tuple[float, Atoms]]:
         """Unpack energies, forces, convergence, and finalized Atoms from a state."""
         steps_per_sys = _per_system_steps_from_optimize_state(state, len(atoms_seq))
@@ -1286,7 +1233,13 @@ class TorchSimBatchRelaxer:
             else [None] * len(relaxed_atoms)
         )
         converged_list = self._evaluate_batch_convergence(
-            state, relaxed_atoms, energies, fmax_list, runner_kwargs
+            state,
+            relaxed_atoms,
+            energies,
+            fmax_list,
+            runner_kwargs,
+            captured_custom_convergence=captured_custom_convergence,
+            last_custom_convergence_energy=last_custom_convergence_energy,
         )
         self.last_batch_converged = (
             [bool(c) for c in converged_list]
@@ -1347,30 +1300,35 @@ class TorchSimBatchRelaxer:
             )
         ]
 
+    def _sync_force_convergence_fn(self) -> None:
+        """Keep ``_runner_kwargs['convergence_fn']`` in sync with ``self.force_tol``."""
+        if self._custom_convergence_fn:
+            return
+        if self.force_tol is None:
+            self._runner_kwargs.pop("convergence_fn", None)
+            self._cached_force_tol = None
+            return
+        if (
+            self.force_tol != self._cached_force_tol
+            or "convergence_fn" not in self._runner_kwargs
+        ):
+            self._runner_kwargs["convergence_fn"] = (
+                self._ts.generate_force_convergence_fn(
+                    force_tol=self.force_tol,
+                    include_cell_forces=False,
+                )
+            )
+            self._cached_force_tol = self.force_tol
+
     def _relax_batch_once(
         self,
         atoms_list: Sequence[Atoms],
         *,
-        steps: int | None,
+        steps: int,
     ) -> list[tuple[float, Atoms]]:
+        self._sync_force_convergence_fn()
         runner_kwargs = self._runner_kwargs.copy()
-        if not self._custom_convergence_fn:
-            if self.force_tol is not None:
-                if (
-                    self.force_tol != self._cached_force_tol
-                    or "convergence_fn" not in self._runner_kwargs
-                ):
-                    self._runner_kwargs["convergence_fn"] = (
-                        self._ts.generate_force_convergence_fn(
-                            force_tol=self.force_tol,
-                            include_cell_forces=False,
-                        )
-                    )
-                    self._cached_force_tol = self.force_tol
-                runner_kwargs["convergence_fn"] = self._runner_kwargs["convergence_fn"]
-            else:
-                runner_kwargs.pop("convergence_fn", None)
-        max_steps_now = resolve_relax_max_steps(steps, self.max_steps)
+        max_steps_now = int(steps)
         runner_kwargs["max_steps"] = max_steps_now
         if max_steps_now == 0:
             return self._single_point_batch(atoms_list)
@@ -1383,11 +1341,16 @@ class TorchSimBatchRelaxer:
             )
 
         atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
-        state = self._run_optimize_with_step_counting(
+        state, captured_conv, last_conv_energy = self._run_optimize_with_step_counting(
             atoms_seq, system_in, runner_kwargs
         )
         return self._unpack_relaxed_state(
-            state, atoms_seq, runner_kwargs=runner_kwargs, max_steps_now=max_steps_now
+            state,
+            atoms_seq,
+            runner_kwargs=runner_kwargs,
+            max_steps_now=max_steps_now,
+            captured_custom_convergence=captured_conv,
+            last_custom_convergence_energy=last_conv_energy,
         )
 
     def relax_neb_bands(
@@ -1418,10 +1381,12 @@ class TorchSimBatchRelaxer:
         )
 
     def _is_model_kind(self, kind: str) -> bool:
-        detected = classify_torchsim_model(self.model)
-        if detected is not None:
-            return detected == kind
-        return canonical_model_kind(self.model_kind or "mace") == kind
+        resolved = getattr(self, "_resolved_model_kind", None)
+        if resolved is None:
+            resolved = classify_torchsim_model(self.model) or canonical_model_kind(
+                self.model_kind or "mace"
+            )
+        return resolved == kind
 
     def _build_fairchem_charge_spin_extras(
         self, atoms_seq: Sequence[Atoms]

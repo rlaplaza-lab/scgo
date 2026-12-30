@@ -20,7 +20,7 @@ Current pins (see ``pyproject.toml``):
 - ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.7.0``,
   ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``, ``torch>=2.8.0,<2.16``,
   ``nvidia-nccl-cu12>=2.28`` (Linux only)
-- ``[uma]``: ``fairchem-core>=2.26.0``, ``torch-sim-atomistic[fairchem]==0.7.0``
+- ``[uma]``: ``fairchem-core>=2.27.0``, ``torch-sim-atomistic[fairchem]==0.7.0``
 - ``[upet]``: ``upet>=0.3.1``, ``metatomic-ase>=0.1.4``,
   ``metatomic-torchsim>=0.1.7``, ``torch-sim-atomistic==0.7.0``
 

@@ -107,6 +107,7 @@ def run_go(
             calculator_for_global_optimization=context.calculator_for_global_optimization,
             _user_params=context.user_params,
             _has_user_params=True,
+            _params_prepared=True,
         )
         if log_summary:
             _log_completion(
@@ -179,6 +180,7 @@ def run_go_campaign(
             composition_adsorbate=context.composition_adsorbate,
             _user_params=context.user_params,
             _has_user_params=True,
+            _params_prepared=True,
         )
         if log_summary:
             _log_completion(

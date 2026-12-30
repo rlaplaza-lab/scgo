@@ -407,7 +407,6 @@ _PROVENANCE_KEYS = (
     "system_type",
     "ts_target_mode",
     "freeze_core_geometry",
-    "use_torchsim",
     "use_parallel_neb",
     "climb",
     "align_endpoints",
@@ -500,14 +499,51 @@ def load_completed_neb_result(
     except (OSError, ValueError, UnknownFileTypeError):
         return None
 
-    use_torchsim = metadata.get("neb_backend") == "torchsim" or bool(
-        metadata.get("use_torchsim", False)
-    )
+    raw_backend = metadata.get("neb_backend")
+    if not isinstance(raw_backend, str) or raw_backend.strip().lower() not in {
+        "torchsim",
+        "ase",
+    }:
+        logger.warning(
+            "Corrupt or missing neb_backend (%r) in %s for pair %s; ignoring cached result",
+            raw_backend,
+            metadata_path,
+            pair_id,
+        )
+        return None
+    neb_backend = raw_backend.strip().lower()
+    use_torchsim = neb_backend == "torchsim"
+
+    raw_n_images = metadata.get("n_images")
+    if (
+        isinstance(raw_n_images, bool)
+        or not isinstance(raw_n_images, (int, np.integer))
+        or int(raw_n_images) < 1
+    ):
+        logger.warning(
+            "Corrupt or missing n_images (%r) in %s for pair %s; ignoring cached result",
+            raw_n_images,
+            metadata_path,
+            pair_id,
+        )
+        return None
+    n_images_val = int(raw_n_images)
+
+    spring_k_val = _finite_float_or_none(metadata.get("spring_constant"))
+    if spring_k_val is None or spring_k_val <= 0.0:
+        logger.warning(
+            "Corrupt or missing spring_constant (%r) in %s for pair %s; ignoring cached result",
+            metadata.get("spring_constant"),
+            metadata_path,
+            pair_id,
+        )
+        return None
+
     try:
         result = make_ts_result(
             pair_id=str(metadata.get("pair_id", pair_id)),
-            n_images=int(metadata.get("n_images") or 0),
-            spring_constant=float(metadata.get("spring_constant") or 0.0),
+            n_images=n_images_val,
+            spring_constant=spring_k_val,
             use_torchsim=use_torchsim,
             fmax=float(metadata.get("fmax") or 0.0),
             neb_steps=metadata.get("neb_steps"),
@@ -532,6 +568,8 @@ def load_completed_neb_result(
             exc,
         )
         return None
+
+    result["neb_backend"] = neb_backend
 
     result["status"] = "success"
     result["neb_converged"] = True
@@ -671,9 +709,7 @@ def save_neb_result(
                 os.unlink(xyz_path)
 
     extra = {key: result[key] for key in _PROVENANCE_KEYS if key in result}
-    extra["neb_backend"] = (
-        "torchsim" if result.get("use_torchsim") else result.get("neb_backend", "ase")
-    )
+    extra["neb_backend"] = "torchsim" if result.get("use_torchsim") else "ase"
     metadata = output_json_provenance(extra=extra)
     metadata.update(serialize_neb_result_fields(result))
     metadata.update(
@@ -763,10 +799,12 @@ def _band_definition_matches(
         ):
             return False
     if neb_backend is not None:
-        saved_backend = (
-            "torchsim" if bool(resumed.get("use_torchsim", False)) else "ase"
-        )
-        if saved_backend != str(neb_backend).strip().lower():
+        saved_backend = resumed.get("neb_backend")
+        if saved_backend is None:
+            saved_backend = (
+                "torchsim" if bool(resumed.get("use_torchsim", False)) else "ase"
+            )
+        if str(saved_backend).strip().lower() != str(neb_backend).strip().lower():
             return False
     return True
 
@@ -778,48 +816,83 @@ def resume_completed_pair(
     i: int,
     j: int,
     *,
-    system_type: SystemType,
-    ts_target_mode: str | None = "any",
-    freeze_core_geometry: bool = False,
-    require_first_order_saddle: bool = True,
-    neb_fmax: float | None = None,
-    neb_n_images: int | str | None = None,
-    neb_spring_constant: float | str | None = None,
-    neb_steps: int | str | None = None,
-    neb_interpolation_method: str | None = None,
-    neb_interpolation_mic: bool | None = None,
-    neb_align_endpoints: bool | None = None,
-    neb_perturb_sigma: float | None = None,
-    neb_climb: bool | None = None,
-    neb_tangent_method: str | None = None,
+    neb_cfg: NebRunConfig | None = None,
+    system_type: SystemType | None = None,
+    ts_target_mode: str | None | _Unset = _UNSET,
+    freeze_core_geometry: bool | None = None,
+    require_first_order_saddle: bool | None = None,
+    neb_fmax: float | None | _Unset = _UNSET,
+    neb_n_images: int | str | None | _Unset = _UNSET,
+    neb_spring_constant: float | str | None | _Unset = _UNSET,
+    neb_steps: int | str | None | _Unset = _UNSET,
+    neb_interpolation_method: str | None | _Unset = _UNSET,
+    neb_interpolation_mic: bool | None | _Unset = _UNSET,
+    neb_align_endpoints: bool | None | _Unset = _UNSET,
+    neb_perturb_sigma: float | None | _Unset = _UNSET,
+    neb_climb: bool | None | _Unset = _UNSET,
+    neb_tangent_method: str | None | _Unset = _UNSET,
     neb_backend: str | None = None,
 ) -> dict[str, Any] | None:
     """Load a completed pair result (or ``None``) and stamp ``system_type`` / traceability."""
+    eff_system_type = (
+        system_type
+        if system_type is not None
+        else (neb_cfg.system_type if neb_cfg is not None else None)
+    )
+    if eff_system_type is None:
+        raise SCGOValidationError(
+            "resume_completed_pair requires either neb_cfg or system_type"
+        )
+
+    def _pick(raw: Any, attr: str, default: Any = None) -> Any:
+        if not isinstance(raw, _Unset):
+            return raw
+        return getattr(neb_cfg, attr) if neb_cfg is not None else default
+
+    eff_target_mode = _pick(ts_target_mode, "ts_target_mode", "any")
+    eff_freeze_core = (
+        bool(neb_cfg.freeze_core_geometry)
+        if (freeze_core_geometry is None and neb_cfg is not None)
+        else bool(freeze_core_geometry or False)
+    )
+    eff_require_saddle = (
+        bool(neb_cfg.require_first_order_saddle)
+        if (require_first_order_saddle is None and neb_cfg is not None)
+        else (
+            True
+            if require_first_order_saddle is None
+            else bool(require_first_order_saddle)
+        )
+    )
+    eff_fmax = _pick(neb_fmax, "neb_fmax")
+
     resumed = load_completed_neb_result(pair_dir, pair_id)
     if resumed is None:
         return None
     saved_system_type = resumed.get("system_type")
-    if saved_system_type is not None and str(saved_system_type) != str(system_type):
+    if saved_system_type is None or str(saved_system_type) != str(eff_system_type):
         return None
-    if neb_fmax is not None:
+    if eff_fmax is not None:
         saved_fmax = _finite_float_or_none(resumed.get("fmax"))
         if (
             saved_fmax is None
             or saved_fmax <= 0.0
-            or saved_fmax > float(neb_fmax) * (1.0 + 1e-6)
+            or saved_fmax > float(eff_fmax) * (1.0 + 1e-6)
         ):
             return None
     if not _band_definition_matches(
         resumed,
-        neb_n_images=neb_n_images,
-        neb_spring_constant=neb_spring_constant,
-        neb_steps=neb_steps,
-        neb_interpolation_method=neb_interpolation_method,
-        neb_interpolation_mic=neb_interpolation_mic,
-        neb_align_endpoints=neb_align_endpoints,
-        neb_perturb_sigma=neb_perturb_sigma,
-        neb_climb=neb_climb,
-        neb_tangent_method=neb_tangent_method,
+        neb_n_images=_pick(neb_n_images, "neb_n_images"),
+        neb_spring_constant=_pick(neb_spring_constant, "neb_spring_constant"),
+        neb_steps=_pick(neb_steps, "neb_steps"),
+        neb_interpolation_method=_pick(
+            neb_interpolation_method, "neb_interpolation_method"
+        ),
+        neb_interpolation_mic=_pick(neb_interpolation_mic, "neb_interpolation_mic"),
+        neb_align_endpoints=_pick(neb_align_endpoints, "neb_align_endpoints"),
+        neb_perturb_sigma=_pick(neb_perturb_sigma, "neb_perturb_sigma"),
+        neb_climb=_pick(neb_climb, "neb_climb"),
+        neb_tangent_method=_pick(neb_tangent_method, "neb_tangent_method"),
         neb_backend=neb_backend,
     ):
         logger.debug(
@@ -827,22 +900,22 @@ def resume_completed_pair(
             pair_id,
         )
         return None
-    if get_system_policy(system_type).needs_supported_deposit_validation and (
+    if get_system_policy(eff_system_type).needs_supported_deposit_validation and (
         resumed.get("reactant_structure") is None
         or resumed.get("product_structure") is None
     ):
         return None
-    if require_first_order_saddle and not is_verified_first_order_saddle(resumed):
+    if eff_require_saddle and not is_verified_first_order_saddle(resumed):
         return None
-    if bool(resumed.get("freeze_core_geometry", False)) != bool(freeze_core_geometry):
+    if bool(resumed.get("freeze_core_geometry", False)) != eff_freeze_core:
         return None
     eff_target = effective_cluster_adsorbate_target_mode(
-        ts_target_mode,
-        freeze_core_geometry=freeze_core_geometry,
+        eff_target_mode,
+        freeze_core_geometry=eff_freeze_core,
         param_name="ts_target_mode",
     )
     if eff_target != "any":
-        if system_type in CLUSTER_ADSORBATE_SYSTEM_TYPES:
+        if eff_system_type in CLUSTER_ADSORBATE_SYSTEM_TYPES:
             if resumed.get("ts_mechanism") != eff_target:
                 return None
         elif (
@@ -877,7 +950,7 @@ def resume_completed_pair(
                 matched_field = True
             if not matched_field:
                 return None
-    resumed["system_type"] = system_type
+    resumed["system_type"] = eff_system_type
     if "minima_indices" not in resumed:
         attach_minima_traceability(resumed, minima, i, j)
     return resumed

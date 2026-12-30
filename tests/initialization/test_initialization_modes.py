@@ -19,13 +19,15 @@ from ase import Atoms
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster
 from scgo.initialization.random_spherical import _growth_order_random
-from tests.constants import INITIALIZATION_MODES
-from tests.helpers import (
+from tests.constants import (
+    INITIALIZATION_MODES,
     LARGE_SIZES,
     MEDIUM_SIZES,
     MIXED_COMPOSITIONS,
     REPRODUCIBILITY_SEEDS,
     SMALL_SIZES,
+)
+from tests.helpers import (
     assert_cluster_valid,
     create_paired_rngs,
     get_structure_signature,

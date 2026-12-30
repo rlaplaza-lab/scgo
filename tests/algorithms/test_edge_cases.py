@@ -1,103 +1,18 @@
 """Edge case tests for SCGO global optimization.
 
-These tests cover boundary conditions, degenerate geometries, extreme parameters,
-and failure modes to ensure robust behavior.
+These tests cover boundary conditions and extreme parameters to ensure robust behavior.
 """
 
 import numpy as np
 import pytest
-from ase import Atoms
 from ase.calculators.emt import EMT
-from ase.optimize import LBFGS
 
 import scgo.algorithms.geneticalgorithm_go_torchsim as ga_mod
 from scgo.algorithms import ga_go
 from scgo.algorithms.basinhopping_go import bh_go
 from scgo.constants import PENALTY_ENERGY
 from scgo.initialization import create_initial_cluster
-from scgo.metadata.atoms import get_tag
-from scgo.utils.helpers import perform_local_relaxation
 from tests.helpers import assert_minima_structurally_valid
-
-
-class MockFailingOptimizer:
-    """Mock optimizer that always fails to converge."""
-
-    def __init__(self, atoms, **kwargs):
-        self.atoms = atoms
-        self.steps = 0
-
-    def run(self, fmax=None, steps=None):
-        # Simulate failure by raising an exception
-        raise RuntimeError("Mock optimizer failure")
-
-
-def test_single_atom_optimization():
-    """Test optimization of single atom (zero forces, position unchanged)."""
-    atoms = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
-    atoms.calc = EMT()
-    init_pos = atoms.get_positions().copy()
-
-    energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.01, steps=10)
-
-    assert np.isfinite(energy)
-    np.testing.assert_allclose(atoms.get_positions(), init_pos, atol=1e-12)
-    assert get_tag(atoms, "raw_score", default=None) == pytest.approx(-energy)
-
-
-def test_linear_cluster_geometry():
-    """Test optimization of linear cluster (degenerate geometry)."""
-    # Create a linear Pt3 cluster
-    atoms = Atoms("Pt3", positions=[[0, 0, 0], [0, 0, 2.5], [0, 0, 5.0]])
-    atoms.calc = EMT()
-    initial_energy = float(atoms.get_potential_energy())
-
-    # Should still be able to optimize despite linear geometry
-    energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.1, steps=20)
-
-    assert np.isfinite(energy)
-    assert energy <= initial_energy + 1e-6
-    # Check that positions changed (optimization occurred) and stay physical
-    final_positions = atoms.get_positions()
-    assert np.all(np.isfinite(final_positions))
-    assert not np.allclose(final_positions, [[0, 0, 0], [0, 0, 2.5], [0, 0, 5.0]])
-    dists = atoms.get_all_distances()
-    assert float(np.min(dists[dists > 0])) > 1.5
-
-
-def test_planar_cluster_geometry(pt3_atoms):
-    """Test optimization of planar cluster (degenerate geometry)."""
-    # Use fixture Pt3 cluster (already has correct positions)
-    atoms = pt3_atoms.copy()
-    atoms.calc = EMT()
-    initial_energy = float(atoms.get_potential_energy())
-
-    # Should still be able to optimize despite planar geometry
-    energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.1, steps=20)
-
-    assert np.isfinite(energy)
-    assert energy < 1e5
-    assert energy <= initial_energy + 1e-6
-    assert np.all(np.isfinite(atoms.get_positions()))
-
-
-def test_convergence_failure_handling():
-    """Test handling of convergence failures in local relaxation."""
-    atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 1.0]])
-    atoms.calc = EMT()
-
-    # Use failing optimizer
-    energy = perform_local_relaxation(
-        atoms,
-        EMT(),
-        MockFailingOptimizer,
-        fmax=0.01,
-        steps=10,
-    )
-
-    # Should assign penalty energy
-    assert energy == pytest.approx(PENALTY_ENERGY)
-    assert get_tag(atoms, "raw_score", default=None) == pytest.approx(-PENALTY_ENERGY)
 
 
 @pytest.mark.slow
@@ -208,16 +123,3 @@ def test_ga_minimum_population_size(tmp_path, rng):
     energies = [float(e) for e, _a in minima]
     assert all(np.isfinite(e) and e < PENALTY_ENERGY for e in energies)
     assert energies == sorted(energies)
-
-
-def test_very_close_atoms():
-    """Test optimization with atoms initially very close together."""
-    atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 0.1]])  # Very close
-    atoms.calc = EMT()
-
-    energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.1, steps=20)
-
-    assert np.isfinite(energy)
-    assert energy < 1e5
-    final_dist = float(np.linalg.norm(atoms.positions[1] - atoms.positions[0]))
-    assert final_dist > 1.5

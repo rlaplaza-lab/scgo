@@ -106,10 +106,6 @@ class UnifiedCache:
         self._inflight: dict[tuple[str, Any], list[Any]] = {}
         self._ns_epoch: dict[str, int] = {}
 
-    @property
-    def _cache(self) -> dict[tuple[str, Any], Any]:
-        return self._store.snapshot()
-
     def get(self, namespace: str, key: Any, default: Any = None) -> Any:
         return self._store.get((namespace, key), default)
 

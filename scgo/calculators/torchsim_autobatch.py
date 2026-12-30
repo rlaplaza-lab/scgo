@@ -20,40 +20,16 @@ from scgo.utils.logging import (
     get_logger,
     suppress_matching_stdout,
 )
-from scgo.utils.torchsim_policy import require_torchsim_autobatch
 
 logger = get_logger(__name__)
 
 
-def build_autobatcher(
-    batcher_cls: Any,
-    *,
-    model: Any,
-    memory_scales_with: Any,
-    cutoff: float,
-    max_memory_scaler: float | None,
-    max_atoms_to_try: int,
-    max_memory_padding: float,
-) -> Any:
-    """Construct a TorchSim AutoBatcher with consistent keyword arguments."""
-    return batcher_cls(
-        model=model,
-        memory_scales_with=memory_scales_with,
-        cutoff=cutoff,
-        max_memory_scaler=max_memory_scaler,
-        max_atoms_to_try=max_atoms_to_try,
-        max_memory_padding=max_memory_padding,
-    )
-
-
 MODEL_MEMORY_ESTIMATION = "Model Memory Estimation:"
 
-# OOM recovery backoff: shrink auto-calibrated scaler by ~22% up to 2 times
-# before falling back to binary batch splitting, bounded to avoid collapsing to 0.
-OOM_SCALER_BACKOFF_FACTOR: float = 0.78
+# OOM recovery backoff: shrink auto-calibrated scaler by 20% up to 2 times
+# before falling back to binary batch splitting (also used during VRAM calibration).
+OOM_SCALER_BACKOFF_FACTOR: float = 0.80
 OOM_SCALER_BACKOFF_STEPS: int = 2
-OOM_SCALER_BACKOFF_MIN_FACTOR: float = 0.25
-OOM_SCALER_BACKOFF_MAX_FACTOR: float = 0.95
 # Margin above single-group floor so backoff stops cleanly without oscillating.
 OOM_SCALER_FLOOR_STOP_RATIO: float = 1.001
 OOM_SCALER_FLOOR_CLAMP_RATIO: float = 1.0001
@@ -64,12 +40,11 @@ DEFAULT_TARGET_VRAM_FRACTION: float = 0.70
 MIN_TARGET_VRAM_FRACTION: float = 0.05
 # Live VRAM calibration guardrails: skip 2-group slope probe if 1 group already
 # uses >55% of free VRAM, floor marginal slope at 35% of 1-group cost to avoid
-# over-extrapolating, and step down by 15% up to 4 times if verification OOMs.
+# over-extrapolating, and step down by OOM_SCALER_BACKOFF_FACTOR up to 4 times on OOM.
 CALIBRATION_METRIC_EPS: float = 1e-6
 CALIBRATION_SINGLE_GROUP_HEADROOM: float = 0.55
 CALIBRATION_MIN_MARGINAL_FRACTION: float = 0.35
 CALIBRATION_VERIFY_ATTEMPTS: int = 4
-CALIBRATION_OOM_STEPDOWN_FACTOR: float = 0.85
 # Non-periodic bounding-box padding (Å) and Å³ -> nm³ conversion matching TorchSim's density metric.
 _BBOX_NONPERIODIC_PAD_A: float = 2.0
 _ANG3_PER_NM3: float = 1000.0
@@ -254,7 +229,7 @@ def batched_state_and_group_scalers(
     cutoff: float,
 ) -> tuple[Any, list[float]] | None:
     """Convert ``system_in`` to a batched ``SimState`` and compute per-group memory metrics."""
-    _group_memory_scalers = require_torchsim_autobatch()._group_memory_scalers
+    from torch_sim.autobatching import _group_memory_scalers  # type: ignore[attr-defined]
 
     if hasattr(system_in, "n_groups") and hasattr(system_in, "n_atoms"):
         batched = system_in
@@ -301,21 +276,14 @@ def max_incoming_group_scaler(
 ) -> float | None:
     """Return the maximum per-group memory metric of ``system_in``, or None."""
     if memory_scales_with == "n_atoms":
-        if hasattr(system_in, "n_groups") and hasattr(system_in, "n_atoms"):
+        if hasattr(system_in, "n_groups"):
             n_groups = int(system_in.n_groups)
-            group_idx = getattr(system_in, "group_idx", None)
-            sys_idx = getattr(system_in, "system_idx", None)
-            if (
-                isinstance(group_idx, torch.Tensor)
-                and isinstance(sys_idx, torch.Tensor)
-                and n_groups > 0
-            ):
-                counts = torch.bincount(group_idx[sys_idx], minlength=n_groups)
-                return float(counts.max().item())
-            n_per_sys = getattr(system_in, "n_atoms_per_system", None)
-            if isinstance(n_per_sys, torch.Tensor) and n_per_sys.numel() > 0:
-                return float(n_per_sys.max().item())
-            return float(system_in.n_atoms)
+            if n_groups <= 0:
+                return None
+            counts = torch.bincount(
+                system_in.group_idx[system_in.system_idx], minlength=n_groups
+            )
+            return float(counts.max().item())
         if isinstance(system_in, Sequence) and len(system_in) > 0:
             return float(max(len(a) for a in system_in))
         return None
@@ -356,9 +324,10 @@ def calibrate_vram_with_meta(
     target_vram_fraction: float,
 ) -> tuple[float | None, int | None, float | None]:
     """Return ``(calibrated_scaler, input_clamped_groups, max_single_group_scaler)``."""
-    ab_mod = require_torchsim_autobatch()
-    _group_system_offsets = ab_mod._group_system_offsets
-    _systems_of_groups = ab_mod._systems_of_groups
+    from torch_sim.autobatching import (  # type: ignore[attr-defined]
+        _group_system_offsets,
+        _systems_of_groups,
+    )
 
     resolved = batched_state_and_group_scalers(
         ts_mod,
@@ -462,7 +431,7 @@ def calibrate_vram_with_meta(
                         b_verified,
                         min(
                             b_try - 1,
-                            math.floor(b_try * CALIBRATION_OOM_STEPDOWN_FACTOR),
+                            math.floor(b_try * OOM_SCALER_BACKOFF_FACTOR),
                         ),
                     )
                     continue

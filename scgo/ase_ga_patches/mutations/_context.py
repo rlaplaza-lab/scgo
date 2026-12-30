@@ -42,7 +42,7 @@ from scgo.ase_ga_patches.mutations._projection import (
     project_steric_and_connectivity,
     seat_positions_onto_slab,
 )
-from scgo.initialization.steric_scoring import blmin_matrix
+from scgo.initialization.atomic_radii import blmin_matrix
 from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
     normalize_connectivity_factor,
@@ -79,6 +79,8 @@ class _MutationContext:
     _same_moiety_cache: np.ndarray | None = None
     _bond_thresh_cache: np.ndarray | None = None
     _slab_req_cache: np.ndarray | None = None
+    _top_slab_layer_cache: tuple[np.ndarray, list[str], np.ndarray] | None = None
+    _top_slab_layer_axis: int | None = None
     _top_slab_bond_cache: np.ndarray | None = None
     _top_slab_bond_axis: int | None = None
 
@@ -143,12 +145,23 @@ class _MutationContext:
             )
         return self._slab_req_cache
 
+    def top_slab_layer(
+        self, axis: int
+    ) -> tuple[np.ndarray, list[str], np.ndarray] | None:
+        if len(self.slab) == 0:
+            return None
+        if self._top_slab_layer_axis == axis:
+            return self._top_slab_layer_cache
+        self._top_slab_layer_cache = _get_slab_top_layer(self.slab, axis)
+        self._top_slab_layer_axis = axis
+        return self._top_slab_layer_cache
+
     def top_slab_bond_thresh(self, axis: int) -> np.ndarray | None:
         if len(self.slab) == 0:
             return None
         if self._top_slab_bond_cache is not None and self._top_slab_bond_axis == axis:
             return self._top_slab_bond_cache
-        top_layer_info = _get_slab_top_layer(self.slab, axis)
+        top_layer_info = self.top_slab_layer(axis)
         if top_layer_info is None:
             return None
         _top_pos, top_syms, r_top = top_layer_info
@@ -300,6 +313,7 @@ class _MutationContext:
             connectivity_factor=self.cf,
             surface_normal_axis=axis,
             movable_mask=movable_mask,
+            top_layer_info=self.top_slab_layer(axis),
             top_bond_thresh=self.top_slab_bond_thresh(axis),
             slab_req_matrix=self.slab_req_matrix(),
             is_projectable=self.is_projectable(check_connectivity=False)

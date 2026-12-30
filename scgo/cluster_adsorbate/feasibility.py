@@ -8,6 +8,7 @@ from math import asin, cos, floor, pi
 import numpy as np
 from ase import Atoms
 
+from scgo.cluster_adsorbate.helpers import validate_anchor_index
 from scgo.constants import SIMPLE_CUBIC_PACKING_FRACTION
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
@@ -39,13 +40,13 @@ def estimate_fragment_footprint_radius(fragment: Atoms, anchor_index: int = 0) -
     """Estimate total bounding separation radius (Å) for placing a rigid fragment."""
     if len(fragment) == 0:
         return 0.0
-    if not (0 <= anchor_index < len(fragment)):
+    anchor_int = validate_anchor_index(anchor_index, label="anchor_index")
+    if anchor_int >= len(fragment):
         raise SCGOValidationError(
-            f"anchor_index={anchor_index} invalid for fragment with "
-            f"{len(fragment)} atoms"
+            f"anchor_index={anchor_int} invalid for fragment with {len(fragment)} atoms"
         )
     pos = fragment.get_positions()
-    anchor = pos[int(anchor_index)]
+    anchor = pos[anchor_int]
     max_extent = float(np.max(np.linalg.norm(pos - anchor, axis=1)))
     symbols = fragment.get_chemical_symbols()
     vdw_pad = max(get_vdw_radius(s) for s in symbols)
@@ -95,14 +96,18 @@ def estimate_core_site_capacity(
     r_core_rms = float(np.sqrt(np.mean(np.square(core_radii))))
     r_core_sphere = r_core_rms * ((n_core / _CORE_PACKING_FRACTION) ** (1.0 / 3.0))
 
-    raw_anchor = 0 if anchor_index is None else int(anchor_index)
+    raw_anchor = (
+        0
+        if anchor_index is None
+        else validate_anchor_index(anchor_index, label="anchor_index")
+    )
     if adsorbate_fragments is not None and len(adsorbate_fragments) > 0:
         anchor_radii = []
         lat_radii = []
         for frag in adsorbate_fragments:
             if len(frag) <= 0:
                 continue
-            eff_idx = raw_anchor if 0 <= raw_anchor < len(frag) else 0
+            eff_idx = raw_anchor if raw_anchor < len(frag) else 0
             anchor_radii.append(
                 get_covalent_radius(frag.get_chemical_symbols()[eff_idx])
             )
@@ -156,7 +161,11 @@ def validate_adsorbate_placement_feasibility(
         return
 
     n_core = len(core_symbols)
-    raw_anchor = 0 if anchor_index is None else int(anchor_index)
+    raw_anchor = (
+        0
+        if anchor_index is None
+        else validate_anchor_index(anchor_index, label=f"{prefix}anchor_index")
+    )
 
     if n_core == 0:
         if n_frags == 1:
@@ -165,7 +174,7 @@ def validate_adsorbate_placement_feasibility(
             lat_radii = [
                 _estimate_lateral_steric_radius(
                     frag,
-                    raw_anchor if 0 <= raw_anchor < len(frag) else 0,
+                    raw_anchor if raw_anchor < len(frag) else 0,
                 )
                 for frag in adsorbate_fragments
             ]

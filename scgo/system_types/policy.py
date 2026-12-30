@@ -51,10 +51,6 @@ class SystemPolicy:
         return self.uses_surface
 
     @property
-    def constrain_adsorbate_moves(self) -> bool:
-        return self.has_adsorbate
-
-    @property
     def adsorbate_move_scale(self) -> float:
         return DEFAULT_ADSORBATE_MOVE_SCALE if self.has_adsorbate else 1.0
 
@@ -157,7 +153,7 @@ def resolve_structure_mic(
 
     Physical clash, connectivity, and deposition validation use
     :func:`resolve_physical_mic` based on actual slab PBC; TS pre-pair minima
-    dedupe and NEB MIC use :func:`resolve_neb_mic`.
+    dedupe and NEB MIC use :func:`uses_surface`.
     """
     if not get_system_policy(system_type).uses_surface:
         return False
@@ -187,11 +183,6 @@ def resolve_physical_mic(
     if ref is None:
         return False
     return atoms_has_periodic_cell(ref)
-
-
-def resolve_neb_mic(system_type: SystemType) -> bool:
-    """Resolve MIC for NEB interpolation, pair scoring geometry, and TS dedupe."""
-    return bool(get_system_policy(system_type).neb_force_mic)
 
 
 def resolve_connectivity_factor(

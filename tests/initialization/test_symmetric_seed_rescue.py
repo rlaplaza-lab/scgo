@@ -40,10 +40,6 @@ from tests.symmetry_fixtures import assert_has_point_group, write_seed_db
 _TOL = 1e-2
 
 
-def _assert_has_pg(atoms: Atoms, target_pg: str, tol: float = _TOL) -> None:
-    assert_has_point_group(atoms, target_pg, tol=tol, use_known_higher_groups=False)
-
-
 def _octahedron_pt6(bond: float = 2.72) -> Atoms:
     a = bond / np.sqrt(2.0)
     pos = np.array(
@@ -222,7 +218,9 @@ class TestExactSeedRescue:
                 tol=_TOL,
             )
             assert rescued is not None
-            _assert_has_pg(rescued, target_pg)
+            assert_has_point_group(
+                rescued, target_pg, tol=_TOL, use_known_higher_groups=False
+            )
             assert np.allclose(
                 np.sort(pdist(rescued.get_positions())), orig_dists, atol=1e-6
             )
@@ -248,7 +246,7 @@ class TestExactSeedRescue:
             rmsd_max=0.05,
         )
         assert rescued is not None
-        _assert_has_pg(rescued, "Oh", tol=1e-3)
+        assert_has_point_group(rescued, "Oh", tol=1e-3, use_known_higher_groups=False)
         assert_cluster_valid(rescued, ["Pt"] * 6)
         assert cluster_passes_ga_blmin(rescued, 0.7)
 
@@ -321,7 +319,9 @@ class TestSymmetricSeedGrowth:
         assert grown is not None
         assert_cluster_valid(grown, target_comp)
         assert cluster_passes_ga_blmin(grown, 0.7)
-        _assert_has_pg(grown, target_pg)
+        assert_has_point_group(
+            grown, target_pg, tol=_TOL, use_known_higher_groups=False
+        )
 
     def test_slightly_broken_seed_snaps_and_grows(self, rng: Generator) -> None:
         seed = _c2v_pt4_butterfly()
@@ -342,7 +342,7 @@ class TestSymmetricSeedGrowth:
         )
         assert grown is not None
         assert_cluster_valid(grown, ["Pt"] * 6)
-        _assert_has_pg(grown, "C2v", tol=1e-3)
+        assert_has_point_group(grown, "C2v", tol=1e-3, use_known_higher_groups=False)
 
     @pytest.mark.parametrize("target_pg", ["C2v", "Td"])
     def test_large_wrong_symmetry_seed_discarded(
@@ -381,7 +381,7 @@ class TestCosetReplicationAndHeterogeneousCombination:
         assert out is not None
         assert_cluster_valid(out, ["Pt"] * 8)
         assert cluster_passes_ga_blmin(out, 0.7)
-        _assert_has_pg(out, "C2v")
+        assert_has_point_group(out, "C2v", tol=_TOL, use_known_higher_groups=False)
         # Relaxed dimer equilibrium bond length must appear rigidly in the result (4 copies).
         dists = pdist(out.get_positions())
         assert np.sum(np.isclose(dists, d_eq, atol=1e-3)) >= 4
@@ -401,7 +401,7 @@ class TestCosetReplicationAndHeterogeneousCombination:
         assert out is not None
         assert_cluster_valid(out, ["Pt"] * 8)
         assert cluster_passes_ga_blmin(out, 0.7)
-        _assert_has_pg(out, "C2v")
+        assert_has_point_group(out, "C2v", tol=_TOL, use_known_higher_groups=False)
 
     def test_partial_coset_plus_wyckoff_completion(self, rng: Generator) -> None:
         # C1/dimer Pt2 replicated k=4 in C2v (=8 atoms) + 1 remaining atom on 1a -> Pt9
@@ -416,7 +416,7 @@ class TestCosetReplicationAndHeterogeneousCombination:
         )
         assert out_pt9 is not None
         assert_cluster_valid(out_pt9, ["Pt"] * 9)
-        _assert_has_pg(out_pt9, "C2v")
+        assert_has_point_group(out_pt9, "C2v", tol=_TOL, use_known_higher_groups=False)
 
         # C3v Pt3 replicated k=4 on Td 4a (=12 atoms) + 1 origin atom -> Td Pt13
         tri = _c3v_pt3()
@@ -440,7 +440,7 @@ class TestCosetReplicationAndHeterogeneousCombination:
         )
         assert out_td13 is not None
         assert_cluster_valid(out_td13, ["Pt"] * 13)
-        _assert_has_pg(out_td13, "Td")
+        assert_has_point_group(out_td13, "Td", tol=_TOL, use_known_higher_groups=False)
 
     def test_heterogeneous_compatible_combination_succeeds(
         self, rng: Generator
@@ -460,7 +460,9 @@ class TestCosetReplicationAndHeterogeneousCombination:
         )
         assert out_polar is not None
         assert_cluster_valid(out_polar, ["Pt"] * 4 + ["Au"] * 3)
-        _assert_has_pg(out_polar, "C2v")
+        assert_has_point_group(
+            out_polar, "C2v", tol=_TOL, use_known_higher_groups=False
+        )
 
         # C2v Pt4 (centered) + Au2 (coset k=2 on 2a/2b) -> C2v Pt4Au4
         au2 = Atoms("Au2", positions=[[0.0, 0.0, 0.0], [2.65, 0.0, 0.0]])
@@ -474,7 +476,9 @@ class TestCosetReplicationAndHeterogeneousCombination:
         )
         assert out_mixed is not None
         assert_cluster_valid(out_mixed, ["Pt"] * 4 + ["Au"] * 4)
-        _assert_has_pg(out_mixed, "C2v")
+        assert_has_point_group(
+            out_mixed, "C2v", tol=_TOL, use_known_higher_groups=False
+        )
 
     def test_incompatible_asymmetric_pair_discarded(self, rng: Generator) -> None:
         s1 = _asymmetric_c1_pt(5, seed=11)
@@ -605,7 +609,7 @@ class TestEndToEndSymmetricBatchInitWithDB:
             assert a1.get_chemical_symbols() == comp
             assert_cluster_valid(a1, comp)
             assert cluster_passes_ga_blmin(a1, 0.7)
-            _assert_has_pg(a1, "C2v", tol=1e-3)
+            assert_has_point_group(a1, "C2v", tol=1e-3, use_known_higher_groups=False)
             if get_tag(a1, "scgo_reused_from_previous_search"):
                 reused_exact_count += 1
         assert reused_exact_count >= 1
@@ -687,7 +691,7 @@ def test_combine_seeds_symmetric_coset_replication_without_target_composition() 
         )
         assert out is not None and len(out) == n_exp
         assert_cluster_valid(out, ["Pt"] * n_exp)
-        _assert_has_pg(out, pg, tol=1e-2)
+        assert_has_point_group(out, pg, tol=1e-2, use_known_higher_groups=False)
 
 
 def test_same_centered_seed_rotation_and_permutation_invariant() -> None:
@@ -718,7 +722,7 @@ def test_combine_seeds_symmetric_accepts_exact_size_centered_seed() -> None:
     )
     assert out is not None and len(out) == 6
     assert_cluster_valid(out, ["Pt"] * 6)
-    _assert_has_pg(out, "Oh", tol=1e-2)
+    assert_has_point_group(out, "Oh", tol=1e-2, use_known_higher_groups=False)
 
 
 def test_screen_sub_candidates_enforces_blmin_steric_floor() -> None:

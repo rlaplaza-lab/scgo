@@ -13,11 +13,13 @@ from ase.calculators.emt import EMT
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.utils.logging import _THIRD_PARTY_LOGGERS
 from scgo.utils.parallel_workers import _available_cpu_count
-from tests.helpers import (
+from tests.constants import (
     PT2_DIMER_POSITIONS,
     PT3_TRIANGLE_POSITIONS,
     TEST_VACUUM_GAS,
     TEST_VACUUM_SLAB,
+)
+from tests.helpers import (
     build_pt111_slab,
     create_test_atoms,
     gas_fixture_atoms,
@@ -319,7 +321,6 @@ def clear_initialization_caches(request: pytest.FixtureRequest):
     from scgo.initialization import geometry_helpers
     from scgo.initialization.atomic_radii import clear_atomic_radii_cache
     from scgo.initialization.initialization_config import _COMPOSITION_CACHE_NS
-    from scgo.initialization.steric_scoring import clear_steric_blmin_cache
     from scgo.metadata.db_stamp import clear_db_stamp_cache
     from scgo.surface import clear_surface_caches
     from scgo.utils.cache import get_global_cache
@@ -337,7 +338,6 @@ def clear_initialization_caches(request: pytest.FixtureRequest):
         geometry_helpers.clear_convex_hull_cache()
         clear_surface_site_cache()
         clear_surface_caches()
-        clear_steric_blmin_cache()
         clear_atomic_radii_cache()
         clear_db_stamp_cache()
         clear_registry()

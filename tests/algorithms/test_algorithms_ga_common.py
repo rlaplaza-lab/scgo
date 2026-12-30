@@ -12,12 +12,12 @@ from ase_ga.utilities import get_all_atom_types
 from numpy.random import Generator
 
 from scgo.algorithms.partition_metadata import (
-    slab_ga_metadata_extras,
+    ga_run_metadata_extras,
     validate_structure_for_ga_storage,
 )
 from scgo.algorithms.search_context import (
+    build_comparator_and_diversity,
     collect_run_minima,
-    setup_diversity_scorer,
 )
 from scgo.constants import DEFAULT_VDW_STACKING_SCALE
 from scgo.database import close_data_connection, setup_database
@@ -37,10 +37,10 @@ from scgo.utils.logging import get_logger
 from tests.helpers import build_pt111_slab, make_pt111_surface_config
 
 
-def test_setup_diversity_scorer_uses_base_dir(
+def test_build_comparator_and_diversity_uses_output_dir(
     tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ensure setup_diversity_scorer resolves reference DBs from base_dir."""
+    """Ensure build_comparator_and_diversity resolves reference DBs from output_dir."""
     searches = tmp_path / "Pt3_searches"
     run_dir = searches / "run_001"
     run_dir.mkdir(parents=True)
@@ -60,17 +60,25 @@ def test_setup_diversity_scorer_uses_base_dir(
     close_data_connection(da)
     del da
 
-    from scgo.utils.comparators import create_geometry_comparator
-
     monkeypatch.chdir(tmp_path)
-    scorer = setup_diversity_scorer(
+    _comparator, scorer = build_comparator_and_diversity(
+        atoms=atoms,
+        system_type="gas_cluster",
+        surface_config=None,
+        adsorbate_definition=None,
+        comparator_tol=0.05,
+        comparator_pair_cor_max=None,
+        comparator_component_weights=None,
+        comparator_cross_weight=1.0,
+        comparator_n_top=3,
+        n_top_default=3,
+        mobile_composition=["Pt", "Pt", "Pt"],
         fitness_strategy="diversity",
         diversity_reference_db="run_*/ref_*.db",
-        composition=["Pt", "Pt", "Pt"],
         diversity_max_references=10,
+        output_dir=str(searches),
+        verbosity=0,
         logger=get_logger(__name__),
-        base_dir=str(searches),
-        comparator=create_geometry_comparator(n_top=3, symbols=["Pt", "Pt", "Pt"]),
     )
     assert scorer is not None
     assert len(scorer.reference_structures) == 1
@@ -422,28 +430,10 @@ def test_layer_stacking_cutoff_follows_template_physics() -> None:
     assert pt_cut is None
 
 
-def test_mutation_draw_probabilities_zero_weight_stays_zero() -> None:
-    """Uniform exploration floor applies only to positive-weight operators."""
-    from ase_ga.offspring_creator import OperationSelector
+def test_draw_successful_mutation_zero_weight_never_drawn() -> None:
+    """Zero-weight operators are never drawn even if all active operators fail."""
+    from scgo.algorithms.ga_operators import draw_successful_mutation
 
-    from scgo.algorithms.ga_operators import (
-        _mutation_draw_probabilities,
-        draw_successful_mutation,
-    )
-
-    probs = _mutation_draw_probabilities(np.array([0.75, 0.25, 0.0, 0.0]))
-    assert probs[0] == pytest.approx(0.8 * 0.75 + 0.2 / 2)
-    assert probs[1] == pytest.approx(0.8 * 0.25 + 0.2 / 2)
-    assert probs[2] == 0.0
-    assert probs[3] == 0.0
-    assert float(np.sum(probs)) == pytest.approx(1.0)
-
-    single = _mutation_draw_probabilities(np.array([1.0, 0.0, 0.0, 0.0]))
-    assert single[0] == pytest.approx(1.0)
-    assert single[1:] == pytest.approx(0.0)
-    assert _mutation_draw_probabilities(np.array([0.0, 0.0])) == pytest.approx(0.0)
-
-    # Zero-weight operators must never be drawn even if all active operators fail.
     class _FailOp:
         def __init__(self) -> None:
             self.calls = 0
@@ -453,17 +443,29 @@ def test_mutation_draw_probabilities_zero_weight_stays_zero() -> None:
             return None
 
     active_op, zero_op = _FailOp(), _FailOp()
-    selector = OperationSelector(
-        [1.0, 0.0], [active_op, zero_op], rng=np.random.default_rng(0)
-    )
     parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
     mutant, tried = draw_successful_mutation(
-        selector, parent, {0: "rattle", 1: "in_plane_rotate"}, max_tries=3
+        [active_op, zero_op],
+        [1.0, 0.0],
+        np.random.default_rng(0),
+        parent,
+        {0: "rattle", 1: "in_plane_rotate"},
+        max_tries=3,
     )
     assert mutant is None
     assert tried == ["rattle"]
     assert active_op.calls == 1
     assert zero_op.calls == 0
+
+    none_res, none_tried = draw_successful_mutation(
+        [active_op, zero_op],
+        [0.0, 0.0],
+        np.random.default_rng(0),
+        parent,
+        {0: "rattle", 1: "in_plane_rotate"},
+    )
+    assert none_res is None
+    assert none_tried == []
 
 
 def test_apply_adaptive_operator_params_preserves_adsorbate_move_scale() -> None:
@@ -477,13 +479,13 @@ def test_apply_adaptive_operator_params_preserves_adsorbate_move_scale() -> None
     # Non-partitioned surface_adsorbate (adsorbate_definition=None) applies
     # policy.adsorbate_move_scale < 1.0 to rattle / anisotropic_rattle.
     policy = get_system_policy("surface_adsorbate")
-    assert policy.constrain_adsorbate_moves
+    assert policy.has_adsorbate
     assert policy.adsorbate_move_scale < 1.0
 
-    # Use a cluster system type with constrain_adsorbate_moves (or surface_cluster_adsorbate
+    # Use a cluster system type with has_adsorbate (or surface_cluster_adsorbate
     # without adsorbate_definition) where anisotropic_rattle is also registered.
     cluster_policy = get_system_policy("surface_cluster_adsorbate")
-    assert cluster_policy.constrain_adsorbate_moves
+    assert cluster_policy.has_adsorbate
     scale = cluster_policy.adsorbate_move_scale
     assert scale < 1.0
 
@@ -569,42 +571,23 @@ def test_collect_run_minima_filters_run_id_and_ga_eligible() -> None:
     minima = collect_run_minima(
         _FakeDA(cands),  # type: ignore[arg-type]
         run_id="run_a",
-        ga_eligible_default=True,
-    )
-    assert len(minima) == 2
-    energies = {e for e, _ in minima}
-    assert energies == {
-        extract_energy_from_atoms(cands[0]),
-        extract_energy_from_atoms(cands[3]),
-    }
-
-
-def test_collect_run_minima_ga_default_excludes_untagged() -> None:
-    cands = [
-        _cand(-1.0, run_id="run_a", ga_eligible=True),
-        _cand(-2.0, run_id="run_a"),
-    ]
-    minima = collect_run_minima(
-        _FakeDA(cands),  # type: ignore[arg-type]
-        run_id="run_a",
-        ga_eligible_default=False,
     )
     assert len(minima) == 1
     assert minima[0][0] == extract_energy_from_atoms(cands[0])
 
 
-def test_slab_ga_metadata_extras_empty_without_surface() -> None:
-    assert slab_ga_metadata_extras(None, 4, "gas_cluster") == {
+def test_ga_run_metadata_extras_empty_without_surface() -> None:
+    assert ga_run_metadata_extras(None, 4, "gas_cluster", ["Pt", "Pt"]) == {
         "system_type": "gas_cluster"
     }
     slab = Atoms("Pt2", positions=[[0, 0, 0], [2.0, 0, 0]], cell=[20, 20, 20], pbc=True)
     cfg = SurfaceSystemConfig(slab=slab)
-    assert slab_ga_metadata_extras(cfg, 0, "surface_cluster") == {
+    assert ga_run_metadata_extras(cfg, 0, "surface_cluster", ["Pt", "Pt"]) == {
         "system_type": "surface_cluster"
     }
 
 
-def test_slab_ga_metadata_extras_and_set_tags(pt_slab_small: Atoms) -> None:
+def test_ga_run_metadata_extras_and_set_tags(pt_slab_small: Atoms) -> None:
     slab = pt_slab_small
     cfg = SurfaceSystemConfig(slab=slab)
     n_slab = len(slab)
@@ -615,7 +598,7 @@ def test_slab_ga_metadata_extras_and_set_tags(pt_slab_small: Atoms) -> None:
         pbc=slab.get_pbc(),
     )
     combined = slab + ads
-    extra = slab_ga_metadata_extras(cfg, n_slab, "surface_cluster_adsorbate")
+    extra = ga_run_metadata_extras(cfg, n_slab, "surface_cluster_adsorbate", ["Pt"])
     set_tags(combined, run_id="run_test", **extra)
     assert get_tag(combined, "n_slab_atoms") == n_slab
     assert get_tag(combined, "system_type") == "surface_cluster_adsorbate"
@@ -626,8 +609,9 @@ def test_slab_ga_metadata_extras_and_set_tags(pt_slab_small: Atoms) -> None:
 
 
 def test_in_plane_slide_max_displacement_honors_explicit_small_cap() -> None:
-    """Explicit in_plane_slide_max_displacement overrides the 10 Å auto default."""
+    """Explicit in_plane_slide_max_displacement overrides the bond-length auto default."""
     from scgo.algorithms.ga_operators import create_mutation_operators
+    from scgo.initialization.atomic_radii import mean_covalent_bond_length
 
     blmin = {(78, 78): 1.9}
     ops_default, names_default = create_mutation_operators(
@@ -638,7 +622,10 @@ def test_in_plane_slide_max_displacement_honors_explicit_small_cap() -> None:
         system_type="surface_cluster",
         n_slab=4,
     )
-    assert ops_default[names_default["in_plane_slide"]].max_displacement >= 10.0
+    expected_floor = 3.5 * mean_covalent_bond_length(["Pt", "Pt", "Pt"])
+    assert ops_default[names_default["in_plane_slide"]].max_displacement >= (
+        expected_floor - 1e-6
+    )
 
     ops_capped, names_capped = create_mutation_operators(
         ["Pt", "Pt", "Pt"],
@@ -708,6 +695,7 @@ def test_execute_offspring_jobs_recovers_from_broken_process_pool(
         def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
             shutdown_calls.append(cancel_futures)
 
+    monkeypatch.setattr(ga_mod, "_ensure_offspring_worker_state", lambda _ctx: None)
     monkeypatch.setattr(
         ga_mod,
         "_build_offspring_worker",
@@ -719,6 +707,7 @@ def test_execute_offspring_jobs_recovers_from_broken_process_pool(
     results = ga_mod._execute_offspring_jobs(
         jobs=[{"index": 0}, {"index": 1}],
         state=state,
+        offspring_ctx=object(),  # type: ignore[arg-type]
         n_jobs_offspring=2,
         offspring_executor=_DeadPool(),  # type: ignore[arg-type]
         generation=1,
@@ -756,6 +745,7 @@ def test_execute_offspring_jobs_broken_pool_skips_already_failed_jobs(
         serial_seen.append(int(job["index"]))
         raise ValueError("serial failure")
 
+    monkeypatch.setattr(ga_mod, "_ensure_offspring_worker_state", lambda _ctx: None)
     monkeypatch.setattr(ga_mod, "_build_offspring_worker", _serial_fail)
     monkeypatch.setattr(ga_mod, "as_completed", lambda futs: list(futs))
     state = ga_mod._OffspringWaveState(
@@ -765,6 +755,7 @@ def test_execute_offspring_jobs_broken_pool_skips_already_failed_jobs(
     results = ga_mod._execute_offspring_jobs(
         jobs=[{"index": 0}, {"index": 1}],
         state=state,
+        offspring_ctx=object(),  # type: ignore[arg-type]
         n_jobs_offspring=2,
         offspring_executor=_PartialFailThenDeadPool(),  # type: ignore[arg-type]
         generation=1,
@@ -804,7 +795,6 @@ def test_auto_budget_resolvers_and_surface_start_generator() -> None:
         system_type="surface_cluster",
         fmax=0.05,
         surface_config=cfg,
-        min_surface_steps=SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
     )
     assert (
         via_helpers["niter_local_relaxation"] == nlr >= SURFACE_GA_MIN_LOCAL_RELAX_STEPS

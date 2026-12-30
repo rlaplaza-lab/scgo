@@ -15,7 +15,7 @@ from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import resolve_slab_search_partition
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     StructureValidationPolicy,
     SystemType,
     get_system_policy,
@@ -33,7 +33,7 @@ from scgo.utils.validation import (
 
 
 def normalize_adsorbate_fragment_templates(
-    fragment_template: AdsorbateFragmentInput | None,
+    fragment_template: AdsorbatesInput | None,
     *,
     copy: bool = True,
 ) -> list[Atoms] | None:
@@ -99,11 +99,17 @@ def _resolve_validated_core_ads(
     return core_list, ads_list, lengths
 
 
-def slab_ga_metadata_extras(
-    surface_config: SurfaceSystemConfig | None, n_slab: int, system_type: SystemType
-) -> dict[str, int | str | list[str]]:
-    """Extra tags for slab+adsorbate GA (atom order: slab indices 0..n_slab-1)."""
-    metadata: dict[str, int | str | list[str]] = {"system_type": system_type}
+def ga_run_metadata_extras(
+    surface_config: SurfaceSystemConfig | None,
+    n_slab: int,
+    system_type: SystemType,
+    composition: list[str],
+    adsorbate_definition: AdsorbateDefinition | None = None,
+) -> dict[str, int | str | list[str] | list[int]]:
+    """Slab + optional core/adsorbate mobile partition for GA written structures."""
+    metadata: dict[str, int | str | list[str] | list[int]] = {
+        "system_type": system_type
+    }
     if uses_surface(system_type) and surface_config is not None and n_slab > 0:
         metadata["n_slab_atoms"] = n_slab
         metadata["slab_chemical_symbols_json"] = list(
@@ -113,48 +119,27 @@ def slab_ga_metadata_extras(
             part = resolve_slab_search_partition(surface_config)
             metadata["n_fixed_slab_atoms"] = part.n_fixed
             metadata["n_mobile_slab_atoms"] = part.n_mobile_slab
-    return metadata
-
-
-def adsorbate_partition_metadata(
-    system_type: SystemType,
-    composition: list[str],
-    adsorbate_definition: AdsorbateDefinition | None,
-) -> dict[str, int | str | list[str] | list[int]]:
-    """Store core vs adsorbate mobile prefix for has_adsorbate system types (GA DB round-trip)."""
     resolved = _resolve_validated_core_ads(
         system_type,
         composition,
         adsorbate_definition,
-        context="adsorbate_partition_metadata",
+        context="ga_run_metadata_extras",
         allow_empty_core=True,
         allow_empty_ads=True,
     )
-    if resolved is None:
-        return {}
-    core_list, ads_list, fragment_lengths = resolved
-    return {
-        "n_core_atoms": len(core_list),
-        "n_adsorbate_fragment_atoms": len(ads_list),
-        "n_adsorbate_fragments": len(fragment_lengths),
-        "core_chemical_symbols_json": list(core_list),
-        "adsorbate_fragment_chemical_symbols_json": list(ads_list),
-        "adsorbate_fragment_lengths_json": list(fragment_lengths),
-    }
-
-
-def ga_run_metadata_extras(
-    surface_config: SurfaceSystemConfig | None,
-    n_slab: int,
-    system_type: SystemType,
-    composition: list[str],
-    adsorbate_definition: AdsorbateDefinition | None = None,
-) -> dict[str, int | str | list[str] | list[int]]:
-    """Slab + optional core/adsorbate mobile partition for GA written structures."""
-    return {
-        **slab_ga_metadata_extras(surface_config, n_slab, system_type),
-        **adsorbate_partition_metadata(system_type, composition, adsorbate_definition),
-    }
+    if resolved is not None:
+        core_list, ads_list, fragment_lengths = resolved
+        metadata.update(
+            {
+                "n_core_atoms": len(core_list),
+                "n_adsorbate_fragment_atoms": len(ads_list),
+                "n_adsorbate_fragments": len(fragment_lengths),
+                "core_chemical_symbols_json": list(core_list),
+                "adsorbate_fragment_chemical_symbols_json": list(ads_list),
+                "adsorbate_fragment_lengths_json": list(fragment_lengths),
+            }
+        )
+    return metadata
 
 
 def extract_constraint_index_lists(atoms: Atoms) -> dict[str, typing.Any]:

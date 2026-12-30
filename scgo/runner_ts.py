@@ -43,7 +43,6 @@ from scgo.system_types import (
 )
 from scgo.system_types.policy import validate_system_composition
 from scgo.ts_search import transition_state_run as _ts_run_mod
-from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import get_logger
 from scgo.utils.output_paths import (
     calculator_slug_from_go_params,
@@ -54,7 +53,6 @@ from scgo.utils.output_paths import (
 from scgo.utils.phase_logging import format_count_of
 from scgo.utils.rng_helpers import derive_child_seed, ensure_rng
 from scgo.utils.run_helpers import (
-    get_calculator_class,
     log_ts_configuration,
     resolve_run_formula,
     strip_ts_runner_overrides,
@@ -164,31 +162,25 @@ def _run_go_ts_pipeline(
         ts_seed = None
 
     pipeline_t0 = perf_counter()
-    calculator_name = go_params["calculator"]
-    calculator_kwargs = go_params.get("calculator_kwargs", {})
-    calc_cls = get_calculator_class(calculator_name)
-    calculator_for_global_optimization = calc_cls(
-        **calculator_kwargs,
+    go_trial_params = (
+        {**go_params, "seed": go_seed} if go_seed is not None else go_params
     )
     go_t0 = perf_counter()
     try:
         minima_list = _run_go_trials(
             composition,
             system_type,
-            params=go_params,
+            params=go_trial_params,
             seed=go_seed,
             verbosity=verbosity,
             run_id=run_id,
             output_dir=str(searches_dir),
-            calculator_for_global_optimization=calculator_for_global_optimization,
             _user_params=_user_go_params,
             _has_user_params=_has_user_go_params,
             _params_prepared=True,
         )
     finally:
         go_wall_s = perf_counter() - go_t0
-        del calculator_for_global_optimization
-        release_gpu_memory(logger=logger)
 
     minima_by_formula = {formula: minima_list}
 

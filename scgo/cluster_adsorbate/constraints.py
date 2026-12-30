@@ -16,7 +16,7 @@ from scgo.utils.validation import extract_fixatoms_indices, normalize_atom_index
 
 if TYPE_CHECKING:
     from scgo.surface.config import SurfaceSystemConfig
-    from scgo.system_types import AdsorbateDefinition, AdsorbateFragmentInput
+    from scgo.system_types import AdsorbateDefinition, AdsorbatesInput
 
 
 def attach_fix_bond_lengths(
@@ -59,7 +59,7 @@ def attach_fix_bond_lengths(
     atoms.set_constraint(new_constraints)
 
 
-def _independent_distance_pairs_for_fragment(
+def independent_distance_pairs_for_fragment(
     positions: np.ndarray,
     start_idx: int,
 ) -> list[tuple[int, int]]:
@@ -138,7 +138,7 @@ def compute_adsorbate_internal_bond_pairs(
         frag_pos = unwrap_connected_pbc(
             positions[cursor : cursor + frag_len], cell, pbc
         )
-        bond_pairs.extend(_independent_distance_pairs_for_fragment(frag_pos, cursor))
+        bond_pairs.extend(independent_distance_pairs_for_fragment(frag_pos, cursor))
         cursor += frag_len
     return bond_pairs
 
@@ -268,7 +268,7 @@ def prepare_atoms_for_local_relax(
     n_slab: int,
     freeze_adsorbate_internal_geometry: bool,
     adsorbate_definition: AdsorbateDefinition | None,
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+    adsorbate_fragment_templates: AdsorbatesInput | None,
     freeze_core_geometry: bool = False,
 ) -> Atoms:
     """Copy ``atoms`` and attach slab, core, and adsorbate constraints for relaxation.

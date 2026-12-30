@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from scgo.system_types.composition import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
     AdsorbatesInput,
-    as_adsorbate_definition,
     build_adsorbate_definition_from_inputs,
     extract_adsorbate_definition_from_params,
     flatten_adsorbate_symbols,
@@ -43,7 +41,6 @@ from scgo.system_types.policy import (
     normalize_cluster_adsorbate_target_mode,
     resolve_and_validate_surface_config,
     resolve_connectivity_factor,
-    resolve_neb_mic,
     resolve_physical_mic,
     resolve_structure_mic,
     select_scgo_minima_algorithm,
@@ -62,7 +59,6 @@ from scgo.system_types.validation import (
 
 __all__ = [
     "AdsorbateDefinition",
-    "AdsorbateFragmentInput",
     "AdsorbatesInput",
     "CLUSTER_ADSORBATE_SYSTEM_TYPES",
     "CalculatorKwargs",
@@ -77,7 +73,6 @@ __all__ = [
     "StructureValidationPolicy",
     "SystemType",
     "_validate_adsorbate_tag_partition",
-    "as_adsorbate_definition",
     "build_adsorbate_definition_from_inputs",
     "effective_cluster_adsorbate_target_mode",
     "extract_adsorbate_definition_from_params",
@@ -91,7 +86,6 @@ __all__ = [
     "resolve_and_validate_surface_config",
     "resolve_connectivity_factor",
     "resolve_mobile_composition",
-    "resolve_neb_mic",
     "resolve_physical_mic",
     "resolve_search_mobile_composition",
     "resolve_structure_mic",

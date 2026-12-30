@@ -10,7 +10,7 @@ from ase import Atoms
 from scgo.exceptions import SCGOValidationError
 from scgo.runner_api import select_scgo_minima_algorithm as runner_select_algorithm
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
+from scgo.surface.deposition import slab_surface_extreme
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import (
     SYSTEM_TYPE_POLICIES,
@@ -26,6 +26,7 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.system_types.policy import normalize_cluster_adsorbate_target_mode
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 from tests.helpers import build_pt111_slab, oh_template
 
 
@@ -52,7 +53,7 @@ def test_surface_adsorbate_fragment_integrity_uses_effective_lengths() -> None:
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    combined = combine_slab_adsorbate(slab, mobile)
+    combined = concatenate_inherit_cell_pbc(slab, mobile)
     ads_def = AdsorbateDefinition(
         core_symbols=["Pt"],
         adsorbate_symbols=["O", "H"],
@@ -89,7 +90,7 @@ def test_empty_core_surface_adsorbate_allows_detachment() -> None:
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    combined = combine_slab_adsorbate(slab, mobile)
+    combined = concatenate_inherit_cell_pbc(slab, mobile)
     ads_def = AdsorbateDefinition(
         core_symbols=[],
         adsorbate_symbols=["O", "H", "O", "H"],
@@ -199,25 +200,18 @@ def test_adsorbate_definition_rejects_bool_and_non_str_symbols_with_prefix() -> 
         ({"fragment_bond_axis": [True, 1]}, "fragment_bond_axis"),
     ):
         with pytest.raises(SCGOValidationError, match=match):
-            AdsorbateDefinition.from_dict(bad)
-        with pytest.raises(SCGOValidationError, match=match):
             AdsorbateDefinition(**bad)  # type: ignore[arg-type]
 
-    with pytest.raises(SCGOValidationError, match=r"^myctx:"):
-        validate_adsorbate_definition(
-            system_type="gas_cluster_adsorbate",
-            composition=["Pt", "O", "H"],
-            adsorbate_definition=AdsorbateDefinition(
-                core_symbols=["Pt"],
-                adsorbate_symbols=["O", "H"],
-                adsorbate_fragment_lengths=[2],
-                fragment_anchor_index=5,
-            ),
-            context="myctx",
+    with pytest.raises(SCGOValidationError, match="fragment_anchor_index"):
+        AdsorbateDefinition(
+            core_symbols=["Pt"],
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[2],
+            fragment_anchor_index=5,
         )
 
-    # Mismatched core_symbols must be rejected instead of silently overwritten.
-    with pytest.raises(SCGOValidationError, match="composition must match"):
+    # Mismatched core_symbols must be rejected with context prefix instead of silently overwritten.
+    with pytest.raises(SCGOValidationError, match=r"^myctx:.*composition must match"):
         validate_adsorbate_definition(
             system_type="gas_cluster_adsorbate",
             composition=["Cu", "Cu", "O", "H"],

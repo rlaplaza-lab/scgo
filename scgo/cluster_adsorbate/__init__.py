@@ -16,9 +16,6 @@ from scgo.cluster_adsorbate.placement import (
     place_fragment_on_cluster,
 )
 from scgo.cluster_adsorbate.relax import relax_metal_cluster_with_adsorbate
-from scgo.utils.combine_atoms import (
-    concatenate_inherit_cell_pbc as combine_core_adsorbate,
-)
 from scgo.utils.lazy_exports import lazy_submodule_dir, lazy_submodule_getattr
 
 # Rigid helpers live in ``scgo.cluster_adsorbate.rigid`` (not re-exported here):
@@ -30,7 +27,6 @@ __all__ = [
     "ClusterAdsorbateConfig",
     "attach_adsorbate_internal_geometry_constraints",
     "attach_fix_bond_lengths",
-    "combine_core_adsorbate",
     "place_fragment_on_cluster",
     "relax_metal_cluster_with_adsorbate",
 ]

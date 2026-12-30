@@ -73,12 +73,10 @@ def atoms_has_periodic_cell(atoms: Any) -> bool:
 
 
 def effective_mic_pbc(atoms: Any, *, n_slab: int = 0) -> np.ndarray:
-    """Return 3-element PBC mask blanking the surface-normal axis for slab/2D systems."""
-    pbc_arr = np.asarray(atoms.pbc, dtype=bool).copy()
-    if int(n_slab) > 0 or int(np.count_nonzero(pbc_arr)) == 2:
-        open_axes = [i for i in range(3) if not pbc_arr[i]]
-        normal_axis = int(open_axes[0]) if len(open_axes) == 1 else 2
-        pbc_arr[normal_axis] = False
+    """Return 3-element PBC mask blanking the surface-normal axis for slab systems."""
+    pbc_arr = effective_pbc_mask(atoms.get_cell(), atoms.get_pbc()).copy()
+    if int(n_slab) > 0 and int(np.count_nonzero(pbc_arr)) != 2:
+        pbc_arr[2] = False
     return pbc_arr
 
 
@@ -535,13 +533,27 @@ def rotation_matrix_axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
     )
 
 
+def kabsch_proper_and_improper(
+    reference: np.ndarray, moving: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(R_proper, R_improper)`` in O(d) from one SVD so ``moving @ R.T`` fits ``reference``."""
+    dim = int(reference.shape[1])
+    left, _, right = np.linalg.svd(reference.T @ moving)
+    det_sign = float(np.sign(np.linalg.det(left @ right)) or 1.0)
+    signs_prop = np.ones(dim, dtype=float)
+    signs_prop[-1] = det_sign
+    signs_imp = np.ones(dim, dtype=float)
+    signs_imp[-1] = -det_sign
+    return (left * signs_prop) @ right, (left * signs_imp) @ right
+
+
 def kabsch_rotation(reference: np.ndarray, moving: np.ndarray) -> np.ndarray:
     """Proper rotation ``R`` so ``moving @ R.T`` fits centered ``reference`` (no reflection)."""
     dim = int(reference.shape[1])
     left, _, right = np.linalg.svd(reference.T @ moving)
     signs = np.ones(dim, dtype=float)
     signs[-1] = float(np.sign(np.linalg.det(left @ right)) or 1.0)
-    return left @ np.diag(signs) @ right
+    return (left * signs) @ right
 
 
 def rotation_matrix_a_to_b(a: np.ndarray, b: np.ndarray) -> np.ndarray:

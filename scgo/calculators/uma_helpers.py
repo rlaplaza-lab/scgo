@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import functools
-import itertools
-import threading
 from typing import Any
 
 import numpy as np
@@ -17,7 +15,6 @@ from scgo.calculators.inner_calculator import (
     prepare_hessian_atoms,
 )
 from scgo.calculators.torch_device import (
-    normalize_pbc_tensor,
     normalize_torch_dtype_name,
     resolve_calculator_torch_device,
     resolve_torch_device,
@@ -31,12 +28,9 @@ from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
     infer_model_name_from_calculator,
     missing_mlip_extra_msg,
-    package_version_at_least,
 )
 
 logger = get_logger(__name__)
-
-_FAIRCHEM_PATCH_LOCK = threading.Lock()
 
 # Fine-tunes each expose a single task. The base uma-s-1p2p1 checkpoint keeps
 # the full task list (oc25 is the SCGO preset: RPBE+D3 already in the labels).
@@ -181,136 +175,6 @@ def _uses_single_system_uma_inference_settings(calculator: object) -> bool:
     return False
 
 
-def ensure_fairchem_torchsim_pbc_compat() -> bool:
-    """Patch ``fairchem-core<=2.26`` for ``torch-sim>=0.7`` per-system ``pbc``.
-
-    Upstream PR ``facebookresearch/fairchem#2421`` updates
-    ``_simstate_to_atomicdata_batch`` to read ``sim_state.pbc`` with shape
-    ``(n_systems, 3)`` instead of assuming ``(3,)``. Self-disables once
-    ``fairchem-core`` ships that change.
-    """
-    try:
-        import fairchem.core.calculate.torchsim_interface as fti  # type: ignore
-        import torch
-    except ImportError:
-        return False
-
-    with _FAIRCHEM_PATCH_LOCK:
-        return _ensure_fairchem_torchsim_pbc_compat_locked(fti, torch)
-
-
-def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
-    if getattr(fti, "_scgo_pbc_070_patched", False):
-        return True
-    if not callable(getattr(fti, "_simstate_to_atomicdata_batch", None)):
-        return False
-    if getattr(fti, "__file__", None) is not None:
-        if getattr(fti, "_scgo_pbc_070_checked", False):
-            return False
-        if package_version_at_least("fairchem-core", "2.27.0") is True:
-            fti._scgo_pbc_070_checked = True
-            return False
-
-    def _simstate_to_atomicdata_batch_compat(
-        sim_state: Any,
-        task_name: Any,
-        target_dtype: Any = torch.float32,
-    ) -> Any:
-        positions = sim_state.positions.to(target_dtype)
-        atomic_numbers = sim_state.atomic_numbers.long()
-        n_systems = sim_state.n_systems
-        n_atoms_per_system = torch.bincount(sim_state.system_idx, minlength=n_systems)
-        if sim_state.cell is not None:
-            cell = sim_state.row_vector_cell.to(target_dtype)
-        else:
-            cell = (
-                torch.eye(3, dtype=target_dtype, device=positions.device)
-                .unsqueeze(0)
-                .expand(n_systems, -1, -1)
-            )
-        pbc = normalize_pbc_tensor(sim_state.pbc, n_systems, positions.device)
-        if torch.any(pbc):
-            cell_col = cell.transpose(-2, -1)
-            positions = fti.pbc_wrap_batched(
-                positions, cell_col, sim_state.system_idx, pbc
-            )
-        charge = (
-            sim_state.charge.long()
-            if sim_state.has_extras("charge")
-            else torch.zeros(n_systems, dtype=torch.long, device=positions.device)
-        )
-        spin = (
-            sim_state.spin.long()
-            if sim_state.has_extras("spin")
-            else torch.zeros(n_systems, dtype=torch.long, device=positions.device)
-        )
-        batched_dict: dict[str, Any] = {
-            "pos": positions,
-            "atomic_numbers": atomic_numbers,
-            "cell": cell,
-            "pbc": pbc,
-            "natoms": n_atoms_per_system,
-            "edge_index": torch.empty(
-                (2, 0), dtype=torch.long, device=positions.device
-            ),
-            "cell_offsets": torch.empty(
-                (0, 3), dtype=target_dtype, device=positions.device
-            ),
-            "nedges": torch.zeros(n_systems, dtype=torch.long, device=positions.device),
-            "charge": charge,
-            "spin": spin,
-            "fixed": torch.zeros_like(atomic_numbers, dtype=torch.long),
-            "tags": torch.zeros_like(atomic_numbers, dtype=torch.long),
-            "batch": sim_state.system_idx.long(),
-            "sid": [""] * n_systems,
-        }
-        if task_name is not None:
-            task_str = task_name if isinstance(task_name, str) else task_name.value
-            batched_dict["dataset"] = [task_str] * n_systems
-        atomic_data_batch = fti.AtomicData.from_dict(batched_dict)
-        natoms_list = n_atoms_per_system.tolist()
-        n_atoms_cumsum = list(itertools.accumulate(natoms_list))
-        slices: dict[str, list[int]] = {}
-        cumsum: dict[str, list[int]] = {}
-        cat_dims: dict[str, int] = {}
-        for key, value in batched_dict.items():
-            if key == "batch" or not isinstance(value, torch.Tensor):
-                continue
-            cat_dims[key] = atomic_data_batch.__cat_dim__(key, value) or 0
-            if "index" in key:
-                slices[key] = [0] * (n_systems + 1)
-                cumsum[key] = [0, *n_atoms_cumsum]
-            elif key == "cell_offsets":
-                slices[key] = [0] * (n_systems + 1)
-                cumsum[key] = [0] * (n_systems + 1)
-            elif key in ("cell", "pbc", "charge", "spin", "natoms", "nedges"):
-                slices[key] = list(range(n_systems + 1))
-                cumsum[key] = [0] * (n_systems + 1)
-            else:
-                slices[key] = [0, *n_atoms_cumsum]
-                cumsum[key] = [0] * (n_systems + 1)
-        atomic_data_batch.assign_batch_stats(slices, cumsum, cat_dims, natoms_list)
-        return atomic_data_batch.contiguous()
-
-    fti._simstate_to_atomicdata_batch = _simstate_to_atomicdata_batch_compat
-    fti._scgo_pbc_070_patched = True
-    return True
-
-
-def _resolve_predictor_dtype(predictor: Any, torch_mod: Any) -> Any:
-    """Resolve input dtype for a FairChem predictor (settings -> model params -> float32)."""
-    settings = getattr(predictor, "inference_settings", None)
-    base_dt = getattr(settings, "base_precision_dtype", None)
-    if isinstance(base_dt, torch_mod.dtype):
-        return base_dt
-    pred_mod = getattr(predictor, "model", None)
-    if isinstance(pred_mod, torch_mod.nn.Module):
-        for param in pred_mod.parameters():
-            if param.is_floating_point():
-                return param.dtype
-    return torch_mod.float32
-
-
 @functools.lru_cache(maxsize=4)
 def _borrowed_fairchem_model_cls(fairchem_cls: Any) -> type[Any]:
     """Return a cached ``ModelInterface`` + ``fairchem_cls`` subclass."""
@@ -345,8 +209,6 @@ def _borrowed_fairchem_model_cls(fairchem_cls: Any) -> type[Any]:
             if model_name:
                 self.model_name = model_name
             self.implemented_properties = ["energy", "forces"]
-            self._pred_dtype = _resolve_predictor_dtype(predictor, torch)
-            self._fti: Any = None
             super_forward = getattr(fairchem_cls, "forward", None)
             self._super_forward = (
                 super_forward
@@ -357,16 +219,13 @@ def _borrowed_fairchem_model_cls(fairchem_cls: Any) -> type[Any]:
                 )
                 else None
             )
-            self._upstream_version_ok: bool | None = None
 
         def _cast_outputs(
             self,
             raw: dict[str, Any],
             n_systems: int,
-            *,
-            preserve_extra: bool = False,
         ) -> dict[str, Any]:
-            out: dict[str, Any] = dict(raw) if preserve_extra else {}
+            out: dict[str, Any] = dict(raw)
             if raw.get("energy") is not None:
                 out["energy"] = (
                     raw["energy"]
@@ -381,33 +240,17 @@ def _borrowed_fairchem_model_cls(fairchem_cls: Any) -> type[Any]:
             return out
 
         def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
-            if self._fti is None:
-                import fairchem.core.calculate.torchsim_interface as fti  # type: ignore
-
-                self._fti = fti
-            if self._super_forward is not None and not getattr(
-                self._fti, "_scgo_pbc_070_patched", False
-            ):
-                if self._upstream_version_ok is None:
-                    self._upstream_version_ok = package_version_at_least(
-                        "fairchem-core", "2.27.0"
-                    ) is True or not callable(
-                        getattr(self._fti, "_simstate_to_atomicdata_batch", None)
-                    )
-                if self._upstream_version_ok:
-                    raw = self._super_forward(self, state, **kwargs)
-                    return (
-                        self._cast_outputs(raw, state.n_systems, preserve_extra=True)
-                        if isinstance(raw, dict)
-                        else raw
-                    )
-
-            _ = kwargs
-            batch = self._fti._simstate_to_atomicdata_batch(
-                state, self.task_name, target_dtype=self._pred_dtype
+            if self._super_forward is None:
+                raise SCGOConfigurationError(
+                    "FairChemModel does not define a usable forward() method "
+                    "(requires fairchem-core>=2.27.0)."
+                )
+            raw = self._super_forward(self, state, **kwargs)
+            return (
+                self._cast_outputs(raw, state.n_systems)
+                if isinstance(raw, dict)
+                else raw
             )
-            preds = self.predictor.predict(batch)
-            return self._cast_outputs(preds, state.n_systems)
 
     return type("_BorrowedFairChemModel", (_BorrowedBase, fairchem_cls), {})
 
@@ -431,8 +274,6 @@ def try_extract_torchsim_model_from_uma_calculator(
         from torch_sim.models.fairchem import FairChemModel  # type: ignore
     except ImportError:
         return None
-
-    ensure_fairchem_torchsim_pbc_compat()
 
     if _uses_single_system_uma_inference_settings(calculator):
         logger.debug(

@@ -39,12 +39,10 @@ def encode_point_group_subgroups(subgroups: list[str] | tuple[str, ...] | str) -
     return ",".join(str(s) for s in subgroups)
 
 
-def decode_point_group_subgroups(value: Any) -> list[str]:
-    """Decode subgroup tags (comma-separated string or legacy JSON list/tuple)."""
+def decode_point_group_subgroups(value: str | None) -> list[str]:
+    """Decode comma-separated subgroup tags into a list of point-group labels."""
     if value is None:
         return []
-    if isinstance(value, (list, tuple)):
-        return [token for item in value if (token := str(item).strip())]
     text = str(value).strip()
     if not text:
         return []

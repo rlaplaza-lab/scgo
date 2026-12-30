@@ -229,3 +229,27 @@ def test_combine_and_grow_rejects_infeasible_composition_before_combining(
     )
     assert result is None
     assert called is False
+
+
+def test_ray_cast_dock_seed_succeeds_on_narrow_grazing_interval() -> None:
+    """_ray_cast_dock_seed docks cleanly on a narrow grazing bond interval (y=3.2635 < 3.264)."""
+    from scgo.initialization.initialization_config import (
+        BLMIN_RATIO_DEFAULT,
+        BOND_LENGTH_SCALE,
+    )
+    from scgo.initialization.seed_combiners import _ray_cast_dock_seed
+    from scgo.system_types.connectivity_factor import normalize_connectivity_factor
+
+    cf = normalize_connectivity_factor(CONNECTIVITY_FACTOR)
+    docked = _ray_cast_dock_seed(
+        seed_to_add=Atoms("Pt", positions=[[0.0, 0.0, 0.0]]),
+        combined_atoms=Atoms("Pt", positions=[[0.0, 0.0, 0.0]]),
+        anchor_point=np.array([0.0, 3.2635, 0.0]),
+        direction=np.array([1.0, 0.0, 0.0]),
+        separation_scaling=BOND_LENGTH_SCALE,
+        cf=cf,
+        min_distance_factor=BLMIN_RATIO_DEFAULT,
+    )
+    assert docked is not None
+    dist = float(np.linalg.norm(docked.get_positions()[0]))
+    assert 2.0 * get_covalent_radius("Pt") * BLMIN_RATIO_DEFAULT <= dist <= 3.264

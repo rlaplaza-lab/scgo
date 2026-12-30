@@ -90,13 +90,11 @@ def is_module_available(name: str) -> bool:
 
 def package_version_at_least(dist_name: str, minimum: str) -> bool | None:
     """Return True/False comparing installed ``dist_name`` to ``minimum``, or None if unknown."""
+    from packaging.version import InvalidVersion, Version
+
     try:
         raw = importlib.metadata.version(dist_name)
     except importlib.metadata.PackageNotFoundError:
-        return None
-    try:
-        from packaging.version import InvalidVersion, Version
-    except ImportError:
         return None
     try:
         return Version(raw) >= Version(minimum)

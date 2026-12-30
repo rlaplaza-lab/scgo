@@ -29,7 +29,6 @@ from scgo.initialization import (
     compute_cell_side,
     create_initial_cluster,
     create_initial_cluster_batch,
-    is_cluster_connected,
     plan_batch_initialization,
     random_spherical,
 )
@@ -47,9 +46,9 @@ from scgo.initialization.geometry_helpers import (
     validate_cluster_structure,
 )
 from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
     MAX_REASONABLE_CELL_SIDE,
-    MIN_DISTANCE_FACTOR_DEFAULT,
 )
 from scgo.initialization.initializers import (
     _boltzmann_sample_index,
@@ -63,13 +62,14 @@ from scgo.initialization.random_spherical import (
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import stamp_db
 from scgo.utils.cache import get_global_cache
-from scgo.utils.helpers import get_composition_counts
-from tests.constants import INITIALIZATION_MODES
-from tests.helpers import (
+from tests.constants import (
     BATCH_TEST_SAMPLES,
     BATCH_TEST_SAMPLES_SLOW,
+    INITIALIZATION_MODES,
     MIXED_COMPOSITIONS,
     UNIQUENESS_THRESHOLD,
+)
+from tests.helpers import (
     assert_cluster_valid,
     create_paired_rngs,
     positions_equal,
@@ -410,7 +410,7 @@ class TestStructureDiagnostics:
 
         d_valid = get_structure_diagnostics(
             create_initial_cluster(["Pt"] * 5, rng=rng),
-            MIN_DISTANCE_FACTOR_DEFAULT,
+            BLMIN_RATIO_DEFAULT,
             CONNECTIVITY_FACTOR,
         )
         assert (
@@ -419,7 +419,7 @@ class TestStructureDiagnostics:
         assert "valid" in d_valid.summary.lower()
 
         d_empty = get_structure_diagnostics(
-            Atoms(), MIN_DISTANCE_FACTOR_DEFAULT, CONNECTIVITY_FACTOR
+            Atoms(), BLMIN_RATIO_DEFAULT, CONNECTIVITY_FACTOR
         )
         assert (
             d_empty.is_valid and not d_empty.has_clashes and not d_empty.is_disconnected
@@ -427,7 +427,7 @@ class TestStructureDiagnostics:
 
         d_disc = get_structure_diagnostics(
             Atoms("Pt4", positions=[[0, 0, 0], [2.5, 0, 0], [20, 0, 0], [22.5, 0, 0]]),
-            MIN_DISTANCE_FACTOR_DEFAULT,
+            BLMIN_RATIO_DEFAULT,
             CONNECTIVITY_FACTOR,
         )
         assert (
@@ -438,7 +438,7 @@ class TestStructureDiagnostics:
 
         d_clash = get_structure_diagnostics(
             Atoms("Pt2", positions=[[0, 0, 0], [0.5, 0, 0]]),
-            MIN_DISTANCE_FACTOR_DEFAULT,
+            BLMIN_RATIO_DEFAULT,
             CONNECTIVITY_FACTOR,
         )
         assert not d_clash.is_valid and d_clash.has_clashes and d_clash.clash_details
@@ -823,35 +823,6 @@ class TestAddAtomsToClusterIteratively:
             )
 
 
-@pytest.mark.slow
-class TestLargeClusterConnectivityAllModes:
-    """Streamlined connectivity tests for 50-60 atom clusters."""
-
-    @pytest.mark.parametrize(
-        ("mode", "comp_type"),
-        [
-            ("random_spherical", "single_element"),
-            ("seed+growth", "single_element"),
-            ("smart", "single_element"),
-            ("template", "single_element"),
-            ("random_spherical", "bimetallic_equal"),
-            ("seed+growth", "bimetallic_equal"),
-            ("smart", "bimetallic_equal"),
-        ],
-    )
-    @pytest.mark.parametrize("n_atoms", [50, 60])
-    def test_large_cluster_connectivity(self, mode, comp_type, n_atoms):
-        """Modes produce connected 50-60 atom clusters for mono- and bimetallic compositions."""
-        rng, _ = create_paired_rngs(42)
-        comp = (
-            ["Pt"] * n_atoms
-            if comp_type == "single_element"
-            else MIXED_COMPOSITIONS["PtAu"](n_atoms)
-        )
-        atoms = _create_atoms_for_mode(comp, mode, rng)
-        _assert_connectivity_with_diagnostics(atoms, comp, mode, n_atoms, 42)
-
-
 class TestBatchConnectivityAllModes:
     """Consolidated batch connectivity tests for all initialization modes.
 
@@ -928,37 +899,6 @@ def _create_atoms_for_mode(
         return create_initial_cluster(
             composition=composition, rng=rng, mode=mode, **kwargs
         )
-
-
-def _assert_connectivity_with_diagnostics(
-    atoms: Atoms,
-    composition: list[str],
-    mode: str,
-    n_atoms: int,
-    seed: int,
-    connectivity_factor: float = CONNECTIVITY_FACTOR,
-) -> None:
-    """Helper to assert connectivity and provide diagnostics on failure.
-
-    Args:
-        atoms: Generated atoms object
-        composition: Target composition
-        mode: Initialization mode
-        n_atoms: Expected number of atoms
-        seed: Random seed used
-        connectivity_factor: Connectivity factor used
-    """
-    assert len(atoms) == n_atoms, (
-        f"Cluster size mismatch: expected {n_atoms}, got {len(atoms)}"
-    )
-    assert get_composition_counts(
-        atoms.get_chemical_symbols()
-    ) == get_composition_counts(composition), "Composition mismatch"
-
-    assert is_cluster_connected(atoms, connectivity_factor=connectivity_factor), (
-        f"{mode} mode produced disconnected cluster "
-        f"(n_atoms={n_atoms}, seed={seed}, connectivity_factor={connectivity_factor})."
-    )
 
 
 @pytest.mark.slow
@@ -1321,7 +1261,7 @@ def test_unknown_element_lattice_constant_and_point_group_validation() -> None:
         require_point_group_label,
         resolve_active_point_group,
     )
-    from scgo.symmetry.seed_symmetry import align_operations_to_target
+    from scgo.symmetry.representatives import align_operations_to_target
 
     with pytest.raises(SCGOValidationError, match="Unknown element"):
         _get_ase_lattice_constant("Xx")

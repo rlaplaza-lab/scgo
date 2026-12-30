@@ -133,9 +133,9 @@ def atomic_write_xyz(path: str, atoms: Atoms, *, tmp_prefix: str = ".tmp_") -> N
         os.close(fd)
         try:
             ase_write(tmp_path, atoms)
-        except Exception as exc:
-            if isinstance(exc, (OSError, SCGOFileError)):
-                raise
+        except (OSError, SCGOFileError):
+            raise
+        except (TypeError, ValueError, KeyError, RuntimeError) as exc:
             raise SCGOFileError(f"Failed to serialize XYZ file {path}: {exc}") from exc
         with open(tmp_path, "r+b") as handle:
             os.fsync(handle.fileno())

@@ -59,7 +59,7 @@ from scgo.utils.validation import as_int_like
 
 _ALGO_KEYS = ("simple", "bh", "ga")
 # Forbidden inside optimizer_params slots (run identity, not algo hyperparameters).
-_SLOT_IDENTITY_KEYS = frozenset(
+SLOT_IDENTITY_KEYS = frozenset(
     {
         "system_type",
         "surface_config",
@@ -69,7 +69,6 @@ _SLOT_IDENTITY_KEYS = frozenset(
         "reference_core",
     }
 )
-SLOT_IDENTITY_KEYS = _SLOT_IDENTITY_KEYS
 # Top-level param keys accepted by the GO runner that are intentionally absent
 # from :func:`scgo.param_presets.get_default_params` (surface/adsorbate config and
 # the validation-only ``validation_n_jobs`` knob). Kept as a single source of
@@ -261,7 +260,7 @@ def _reject_slot_identity_keys(params: Mapping[str, Any] | None) -> None:
     for algo, slot in opt.items():
         if not isinstance(slot, Mapping):
             continue
-        bad = sorted(k for k in slot if k in _SLOT_IDENTITY_KEYS)
+        bad = sorted(k for k in slot if k in SLOT_IDENTITY_KEYS)
         if bad:
             raise SCGOValidationError(
                 f"optimizer_params['{algo}'] must not contain identity keys {bad}. "
@@ -738,17 +737,18 @@ def _prepare_run_go_context(
         surface_config=surface_config,
         go_params=params,
     )
+    resolved_params = _resolve_go_params(params, surface_config=resolved_surface)
     ads_def, ads_temp, comp = _resolve_adsorbate_composition_for_params(
         composition,
         system_type=st,
         surface_config=resolved_surface,
-        params=params,
+        params=resolved_params,
         adsorbates=adsorbates,
         context="run_go",
     )
-    eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=params)
+    eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=resolved_params)
     eff_params = _merge_adsorbate_context_into_params(
-        params,
+        resolved_params,
         surface_config=resolved_surface,
         adsorbate_definition=ads_def,
         adsorbate_fragment_template=ads_temp,
@@ -797,11 +797,12 @@ def _prepare_run_go_campaign_context(
         surface_config=surface_config,
         go_params=params,
     )
+    resolved_params = _resolve_go_params(params, surface_config=resolved_surface)
     params_prep = _merge_adsorbate_context_into_params(
-        params,
+        resolved_params,
         surface_config=resolved_surface,
     )
-    eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=params)
+    eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=resolved_params)
     full_compositions, composition_adsorbate = _resolve_campaign_compositions(
         compositions,
         system_type=st,

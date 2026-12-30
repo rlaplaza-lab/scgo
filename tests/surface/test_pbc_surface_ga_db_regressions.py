@@ -344,7 +344,7 @@ def test_mutable_core_split_tag_zero_clash_and_multi_fragment_ads_breathing_flat
     core_deformed = False
     core_before = parent.positions[:4].copy()
     for _ in range(8):
-        rattled, _ = rattle_op.get_new_individual([p_in])
+        rattled = rattle_op.mutate(p_in)
         assert rattled is not None
         assert float(rattled.get_distance(4, 5)) == pytest.approx(0.97, abs=1e-6)
         assert float(rattled.get_distance(6, 7)) == pytest.approx(0.97, abs=1e-6)

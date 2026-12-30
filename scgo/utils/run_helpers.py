@@ -490,9 +490,18 @@ def initialize_ts_params(
         merged["calculator_kwargs"] = default_calculator_kwargs(
             str(merged["calculator"])
         )
+    # Preserve explicit GO dispersion_xc when TS only overrides unrelated kwargs
+    # (e.g. default_dtype) without changing calculator, model_name, or dispersion_xc.
+    ts_overrides_model_or_disp = isinstance(ts_ck, Mapping) and (
+        "model_name" in ts_ck or "dispersion_xc" in ts_ck
+    )
     disp_ck = (
         go_ck
-        if (not calc_changed and ts_ck is None and go_params is not None)
+        if (
+            not calc_changed
+            and go_params is not None
+            and not ts_overrides_model_or_disp
+        )
         else ts_ck
     )
     _normalize_mace_dispersion(merged, user_calculator_kwargs=disp_ck)
@@ -568,14 +577,7 @@ def get_calculator_class(calculator_name: str) -> type:
             f"Unknown calculator: {calculator_name}. "
             f"Available calculators: {list(calculators.keys())}",
         )
-
-    calculator_class = calculators[normalized]
-    if calculator_class is None:
-        raise SCGOValidationError(
-            f"Calculator {calculator_name} is not available. "
-            "Install the matching optional dependencies."
-        )
-    return calculator_class
+    return calculators[normalized]
 
 
 def validate_algorithm_params(
@@ -664,9 +666,6 @@ def resolve_auto_params(
             fmax=fmax_val,
             surface_config=surface_config,
             adsorbate_definition=adsorbate_definition,
-            min_surface_steps=(
-                SURFACE_GA_MIN_LOCAL_RELAX_STEPS if chosen_go == "ga" else None
-            ),
         )
     else:
         resolved["niter_local_relaxation"] = niter_local_val

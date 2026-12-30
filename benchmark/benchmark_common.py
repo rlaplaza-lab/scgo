@@ -26,14 +26,10 @@ from scgo.constants import (
     DEFAULT_UPET_VERSION,
 )
 from scgo.exceptions import SCGOValidationError
-from scgo.param_presets import (
-    get_torchsim_ga_params,
-    get_uma_ga_benchmark_params,
-    get_upet_ga_benchmark_params,
-)
+from scgo.param_presets import get_torchsim_ga_params
 from scgo.runner_api import run_go_campaign
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.system_types import SystemType, get_system_policy
+from scgo.system_types import SystemType
 from scgo.utils.comparators import (
     PureInteratomicDistanceComparator as InteratomicDistanceComparator,
 )
@@ -431,41 +427,39 @@ def get_benchmark_params(
         )
     backend = backend.strip().lower()
     if backend == "uma":
-        mn = model_name or DEFAULT_UMA_MODEL
-        params = get_uma_ga_benchmark_params(seed, model_name=mn, uma_task=uma_task)
+        params = get_torchsim_ga_params(
+            "UMA",
+            {"task_name": uma_task},
+            system_type=system_type,
+            surface_config=surface_config,
+            seed=seed,
+            model_name=model_name or DEFAULT_UMA_MODEL,
+            effort="benchmark",
+        )
     elif backend == "upet":
-        mn = model_name or DEFAULT_UPET_MODEL
-        params = get_upet_ga_benchmark_params(seed, model_name=mn, version=upet_version)
+        params = get_torchsim_ga_params(
+            "UPET",
+            {"version": upet_version},
+            system_type=system_type,
+            surface_config=surface_config,
+            seed=seed,
+            model_name=model_name or DEFAULT_UPET_MODEL,
+            effort="benchmark",
+        )
     elif backend == "mace":
         params = get_torchsim_ga_params(
+            "MACE",
             system_type=system_type,
             surface_config=surface_config,
             seed=seed,
             model_name=model_name,
+            effort="benchmark",
         )
-        ga_mace = params["optimizer_params"]["ga"]
-        ga_mace["niter"] = DEFAULT_BENCHMARK_NITER
-        ga_mace["population_size"] = DEFAULT_BENCHMARK_POPULATION_SIZE
-        ga_mace["niter_local_relaxation"] = DEFAULT_BENCHMARK_NITER_LOCAL_RELAXATION
     else:
         raise SCGOValidationError(
             f"Unsupported benchmark backend {backend!r}. "
             "Expected 'mace', 'uma', or 'upet'."
         )
-
-    if backend in ("uma", "upet"):
-        policy = get_system_policy(system_type)
-        if policy.uses_surface:
-            if not isinstance(surface_config, SurfaceSystemConfig):
-                raise SCGOValidationError(
-                    f"system_type={system_type!r} requires surface_config to be "
-                    "provided as a SurfaceSystemConfig."
-                )
-            params["surface_config"] = surface_config
-        elif surface_config is not None:
-            raise SCGOValidationError(
-                f"system_type={system_type!r} does not allow surface_config."
-            )
 
     ga_params = params["optimizer_params"]["ga"]
     ga_params["write_timing_json"] = True

@@ -850,10 +850,20 @@ class PureInteratomicDistanceComparator:
             validate_block_weights_have_active_pairs(
                 self.blocks, self.role_weight, self.cross_weight
             )
+            active = tuple(
+                b for b in self.blocks.blocks if self.role_weight(b.role) > 0.0
+            )
+            self._active_blocks: ComparatorBlocks | None = (
+                self.blocks
+                if not active or len(active) == len(self.blocks.blocks)
+                else ComparatorBlocks(active)
+            )
         elif component_weights:
             raise SCGOValidationError(
                 "component_weights requires blocks to be set on the comparator."
             )
+        else:
+            self._active_blocks = None
 
     def role_weight(self, role: str) -> float:
         """Return the configured non-negative weight for comparator block ``role``."""
@@ -964,10 +974,11 @@ class PureInteratomicDistanceComparator:
             if not _same_atomic_composition(nums1[i_arr], nums2[i_arr]):
                 return (float("inf"), float("inf"))
 
-        units1 = get_block_distance_units(a1, mic=self.mic, blocks=blocks)
-        units2 = get_block_distance_units(a2, mic=self.mic, blocks=blocks)
+        active_blocks = self._active_blocks or blocks
+        units1 = get_block_distance_units(a1, mic=self.mic, blocks=active_blocks)
+        units2 = get_block_distance_units(a2, mic=self.mic, blocks=active_blocks)
 
-        block_sizes = [len(arr) for arr in idx_arrays]
+        block_sizes = [len(arr) for arr in active_blocks._idx_arrays]
         total_cum_diff = 0.0
         max_diff = 0.0
         for key, c1 in units1.items():
@@ -978,7 +989,7 @@ class PureInteratomicDistanceComparator:
                 )
             weight = _block_unit_weight(
                 key,
-                blocks,
+                active_blocks,
                 role_weight=self.role_weight,
                 cross_weight=self.cross_weight,
             )

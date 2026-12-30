@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -13,9 +14,13 @@ from numpy.random import Generator
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
+    _STERIC_BLMIN_CACHE,
+    _STERIC_BLMIN_CACHE_MAX,
     VDW_COVALENT_FALLBACK_SCALE,
-    build_blmin,
+    _get_blmin_distance,
+    blmin_matrix,
     build_blmin_from_zs,
+    clear_steric_blmin_cache,
     get_covalent_radius,
     get_covalent_radius_by_z,
     get_vdw_radius,
@@ -93,12 +98,12 @@ class TestAtomicRadii:
         with pytest.raises(SCGOValidationError, match="Invalid atomic number"):
             get_covalent_radius_by_z(invalid_z)
 
-    def test_build_blmin_unknown_symbol_raises_validation_error(self) -> None:
-        with pytest.raises(SCGOValidationError, match="Unknown element symbol"):
-            build_blmin(["Pt", "Xx"])
+    def test_build_blmin_from_zs_invalid_z_raises_validation_error(self) -> None:
+        with pytest.raises(SCGOValidationError, match="Invalid atomic number"):
+            build_blmin_from_zs([78, 999])
 
 
-def test_random_spherical_uses_get_covalent_radius_by_z(
+def test_random_spherical_uses_get_covalent_radius(
     monkeypatch: pytest.MonkeyPatch, rng: Generator
 ) -> None:
     """Placement resolves radii through gap-filled helpers rather than raw ASE tables."""
@@ -122,18 +127,82 @@ def test_random_spherical_uses_get_covalent_radius_by_z(
     assert calls, "expected placement path to call gap-filled covalent radius helper"
 
 
-def test_build_blmin_symmetric_pairs() -> None:
-    blmin = build_blmin(["Pt", "O"], ratio=0.7)
+def test_build_blmin_from_zs_symmetric_pairs() -> None:
+    blmin = build_blmin_from_zs([78, 8], ratio=0.7)
     pt_z, o_z = 78, 8
     expected = (get_covalent_radius("Pt") + get_covalent_radius("O")) * 0.7
-    assert abs(blmin[(pt_z, o_z)] - expected) < 1e-9
-    assert abs(blmin[(o_z, pt_z)] - expected) < 1e-9
+    assert blmin[(pt_z, o_z)] == pytest.approx(expected)
+    assert blmin[(o_z, pt_z)] == pytest.approx(expected)
 
 
-def test_build_blmin_from_zs_matches_symbols() -> None:
-    from_zs = build_blmin_from_zs([78, 8], ratio=0.7)
-    from_syms = build_blmin(["Pt", "O"], ratio=0.7)
-    assert from_zs == from_syms
+class TestBlminLookupAndMatrix:
+    """Unit tests for _get_blmin_distance and blmin_matrix."""
+
+    def test_symmetric_lookup(self) -> None:
+        blmin = {(78, 78): 2.0, (78, 79): 2.1, (79, 79): 2.2}
+        assert _get_blmin_distance(blmin, 78, 79) == pytest.approx(2.1)
+        assert _get_blmin_distance(blmin, 79, 78) == pytest.approx(2.1)
+
+    def test_missing_pair_raises_key_error(self) -> None:
+        with pytest.raises(KeyError):
+            _get_blmin_distance({(78, 78): 2.0}, 78, 8)
+
+    def test_empty_arrays_return_empty_matrix(self) -> None:
+        blmin = {(78, 78): 2.0}
+        assert blmin_matrix([], blmin).shape == (0, 0)
+        assert blmin_matrix([78], blmin, []).shape == (1, 0)
+        assert blmin_matrix([], blmin, [78]).shape == (0, 1)
+
+    def test_matrix_symmetric_and_cross(self) -> None:
+        blmin = {(78, 78): 2.0, (78, 79): 2.1, (79, 79): 2.3}
+        sym = blmin_matrix([78, 79, 78], blmin)
+        assert sym.shape == (3, 3)
+        assert np.allclose(sym, sym.T)
+        assert sym[0, 0] == pytest.approx(2.0)
+        assert sym[0, 1] == pytest.approx(2.1)
+        assert sym[1, 1] == pytest.approx(2.3)
+
+        cross = blmin_matrix([78, 79], blmin, [79])
+        assert cross.shape == (2, 1)
+        assert np.allclose(cross, [[2.1], [2.3]])
+
+
+class TestStericCacheSafety:
+    """Tests for cache invalidation on mutation, eviction, and thread safety."""
+
+    def test_inplace_blmin_mutation_does_not_return_stale_value(self) -> None:
+        blmin = {(78, 78): 2.0}
+        assert blmin_matrix([78, 78], blmin)[0, 1] == pytest.approx(2.0)
+
+        # Mutate the exact same dict object in place
+        blmin[(78, 78)] = 3.0
+        assert blmin_matrix([78, 78], blmin)[0, 1] == pytest.approx(3.0)
+
+    def test_clear_cache_empties_entries(self) -> None:
+        blmin = {(78, 78): 2.0}
+        blmin_matrix([78, 78], blmin)
+        assert len(_STERIC_BLMIN_CACHE) == 1
+        clear_steric_blmin_cache()
+        assert len(_STERIC_BLMIN_CACHE) == 0
+
+    def test_concurrent_access_and_eviction_are_thread_safe(self) -> None:
+        def _worker(idx: int) -> float:
+            threshold = 1.5 + 0.01 * idx
+            blmin = {
+                (78, 78): threshold,
+                (78, 79): threshold + 0.2,
+                (79, 79): threshold,
+            }
+            mat = blmin_matrix([78, 79, 78], blmin)
+            assert mat[0, 1] == pytest.approx(threshold + 0.2)
+            assert mat[0, 2] == pytest.approx(threshold)
+            return float(mat[0, 1])
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_worker, range(_STERIC_BLMIN_CACHE_MAX * 2)))
+
+        assert len(results) == _STERIC_BLMIN_CACHE_MAX * 2
+        assert len(_STERIC_BLMIN_CACHE) <= _STERIC_BLMIN_CACHE_MAX
 
 
 def _shells(symbol: str) -> tuple[float, float]:

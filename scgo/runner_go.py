@@ -27,7 +27,7 @@ from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
     AdsorbateDefinition,
     SystemType,
-    as_adsorbate_definition,
+    extract_adsorbate_definition_from_params,
     get_system_policy,
     resolve_search_mobile_composition,
     select_scgo_minima_algorithm,
@@ -93,17 +93,14 @@ def _run_go_trials(
         else None
     )
 
-    seed = resolve_workflow_seed(
-        seed_kw=seed,
-        go_params=None if (seed is not None and _params_prepared) else params,
-    )
+    seed = resolve_workflow_seed(seed_kw=seed, go_params=params)
     if seed is not None:
         params["seed"] = seed
 
     rng = ensure_rng(seed)
 
     surface_cfg = params.get("surface_config")
-    ads_def = as_adsorbate_definition(params.get("adsorbate_definition"))
+    ads_def = extract_adsorbate_definition_from_params(params)
     search_comp = resolve_search_mobile_composition(
         system_type=system_type,
         composition=list(composition),
@@ -213,6 +210,7 @@ def _run_go_campaign_compositions(
     *,
     _user_params: Mapping[str, Any] | None = None,
     _has_user_params: bool = False,
+    _params_prepared: bool = False,
 ) -> dict[str, list[tuple[float, Atoms]]]:
     """Run global optimization for an iterable of compositions; map path key->minima."""
     compositions_list = list(compositions)
@@ -231,7 +229,11 @@ def _run_go_campaign_compositions(
         if _has_user_params
         else (dict(params) if params is not None else None)
     )
-    params = _resolve_go_params(params)
+    params = (
+        dict(params)
+        if (_params_prepared and params is not None)
+        else _resolve_go_params(params)
+    )
 
     # Generate run_id once at campaign start if not provided
     run_id = ensure_run_id(run_id, verbosity=verbosity, logger=logger)

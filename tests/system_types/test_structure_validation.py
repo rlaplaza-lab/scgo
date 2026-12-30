@@ -13,7 +13,7 @@ from scgo.cluster_adsorbate import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
+from scgo.surface.deposition import slab_surface_extreme
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import (
     AdsorbateDefinition,
@@ -25,6 +25,7 @@ from scgo.system_types import (
     validate_structure_for_system_type,
 )
 from scgo.ts_search.transition_state_run import _apply_surface_ts_geometry_gate
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 from tests.helpers import build_pt111_slab, disconnected_gas_cluster
 
 
@@ -96,7 +97,7 @@ def test_validate_structure_surface_fragmentation_toggle() -> None:
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    combined = combine_slab_adsorbate(slab, mobile)
+    combined = concatenate_inherit_cell_pbc(slab, mobile)
 
     validate_structure_for_system_type(
         combined,
@@ -149,7 +150,7 @@ def test_surface_validation_honors_structure_min_distance_factor() -> None:
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    combined = combine_slab_adsorbate(slab, mobile)
+    combined = concatenate_inherit_cell_pbc(slab, mobile)
     surf = SurfaceSystemConfig(slab=slab)
     validate_structure_for_system_type(
         combined, system_type="surface_cluster", surface_config=surf
@@ -251,7 +252,7 @@ def test_surface_validation_mic_true() -> None:
             cell=cell,
             pbc=[True, True, False],
         )
-        return combine_slab_adsorbate(slab, mobile)
+        return concatenate_inherit_cell_pbc(slab, mobile)
 
     # Real-space 7.1 A apart, 2.9 A apart through the x-periodic image:
     # inside the 1.2 Pt-Pt cutoff (3.26 A) and outside the 0.7 steric floor.
@@ -274,7 +275,7 @@ def _surface_adsorbate_valid() -> tuple[Atoms, SurfaceSystemConfig]:
     mobile = Atoms(
         "Pt", positions=[[0.0, 0.0, z_top + 2.0]], cell=slab.cell, pbc=slab.pbc
     )
-    combined = combine_slab_adsorbate(slab, mobile)
+    combined = concatenate_inherit_cell_pbc(slab, mobile)
     surf = SurfaceSystemConfig(slab=slab)
     return combined, surf
 
@@ -330,7 +331,7 @@ def test_ts_gate_parity_honors_cluster_adsorbate_config() -> None:
             cell=slab.cell,
             pbc=slab.pbc,
         )
-        return combine_slab_adsorbate(slab, mobile)
+        return concatenate_inherit_cell_pbc(slab, mobile)
 
     tight = _two_pt(5.0)
     assert not validate_supported_cluster_deposit(  # sanity: two components

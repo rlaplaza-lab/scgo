@@ -30,7 +30,6 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.optimize import FIRE
 from ase.optimize.optimize import Optimizer
 from ase_ga.data import DataConnection
-from ase_ga.offspring_creator import OperationSelector
 from tqdm import tqdm
 
 from scgo.algorithms.ga_cpu_gpu_pipeline import (
@@ -90,8 +89,8 @@ from scgo.calculators.torchsim_helpers import (
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import (
-    _independent_distance_pairs_for_fragment,
     compute_adsorbate_internal_bond_pairs,
+    independent_distance_pairs_for_fragment,
     prepare_atoms_for_local_relax,
 )
 from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
@@ -113,7 +112,6 @@ from scgo.constants import (
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
     PENALTY_ENERGY,
-    SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
     is_penalty_energy,
 )
 from scgo.database import (
@@ -147,7 +145,7 @@ from scgo.symmetry.operators import (
 )
 from scgo.system_types import (
     AdsorbateDefinition,
-    AdsorbateFragmentInput,
+    AdsorbatesInput,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
@@ -443,7 +441,7 @@ def _enforce_cand_frozen_geometries(
     reference_core_positions: np.ndarray | None,
     freeze_adsorbate_internal_geometry: bool,
     adsorbate_definition: AdsorbateDefinition | None,
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+    adsorbate_fragment_templates: AdsorbatesInput | None,
 ) -> None:
     """Apply frozen-core frame restoration and frozen-adsorbate internal constraints."""
     if freeze_core_geometry and reference_core_positions is not None:
@@ -497,11 +495,7 @@ def _build_offspring_worker(
         _OFFSPRING_WORKER_STATE["mutation_weights"] = compute_mutation_weights(
             local_ops, name_map, adaptive_config
         )
-    local_mutations = OperationSelector(
-        _OFFSPRING_WORKER_STATE["mutation_weights"],
-        local_ops,
-        rng=decision_rng,
-    )
+    mutation_weights = _OFFSPRING_WORKER_STATE["mutation_weights"]
     expl_p = adaptive_config.get("exploratory_crossover_probability")
     structural = _structural_pairing(local_pairing)
     if expl_p is not None and isinstance(structural, CutAndSplicePairing):
@@ -586,7 +580,7 @@ def _build_offspring_worker(
         mutation_t0 = perf_counter()
         if forced_mutation_only:
             mutated, mutation_trials = draw_successful_mutation(
-                local_mutations, child, index_to_name
+                local_ops, mutation_weights, decision_rng, child, index_to_name
             )
             if mutated is None:
                 mutated, fallback_trials = apply_unary_exploration(
@@ -647,7 +641,9 @@ def _build_offspring_worker(
         if mutation_requested:
             mutation_t0 = perf_counter()
             mutated, mutation_trials = draw_successful_mutation(
-                local_mutations,
+                local_ops,
+                mutation_weights,
+                decision_rng,
                 child,
                 index_to_name,
             )
@@ -756,7 +752,7 @@ class GAWriteContext:
     static_fix_bond_lengths_pairs: list[list[int]] | None = None
     freeze_adsorbate_internal_geometry: bool = False
     freeze_core_geometry: bool = False
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None = None
+    adsorbate_fragment_templates: AdsorbatesInput | None = None
     fitness_strategy: str = "low_energy"
     diversity_scorer: Any | None = None
 
@@ -769,7 +765,7 @@ def _precompute_static_constraint_lists(
     freeze_core_geometry: bool,
     freeze_adsorbate_internal_geometry: bool,
     adsorbate_definition: AdsorbateDefinition | None,
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+    adsorbate_fragment_templates: AdsorbatesInput | None,
 ) -> tuple[list[int], list[list[int]] | None]:
     """Precompute run-invariant FixAtoms indices and static FixBondLengths pairs."""
     eff_n_slab = int(n_slab) if surface_mode else 0
@@ -811,7 +807,7 @@ def _precompute_static_constraint_lists(
                 or len(templates[frag_idx]) != frag_len
             ):
                 return static_fix_atoms, None
-            for a, b in _independent_distance_pairs_for_fragment(
+            for a, b in independent_distance_pairs_for_fragment(
                 templates[frag_idx].get_positions(), cursor
             ):
                 pairs.append([int(min(a, b)), int(max(a, b))])
@@ -831,7 +827,7 @@ def _build_ga_write_context(
     validation: StructureValidationPolicy,
     freeze_adsorbate_internal_geometry: bool = False,
     freeze_core_geometry: bool = False,
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
+    adsorbate_fragment_templates: AdsorbatesInput | None = None,
     fitness_strategy: str = "low_energy",
     diversity_scorer: Any | None = None,
 ) -> GAWriteContext:
@@ -1565,6 +1561,7 @@ def _execute_offspring_jobs(
     *,
     jobs: list[dict[str, Any]],
     state: _OffspringWaveState,
+    offspring_ctx: OffspringBuildContext,
     n_jobs_offspring: int,
     offspring_executor: ProcessPoolExecutor | None,
     generation: int,
@@ -1599,6 +1596,7 @@ def _execute_offspring_jobs(
     expected_worker_errors = (SCGOValidationError, ValueError, np.linalg.LinAlgError)
 
     def _run_serial(serial_jobs: list[dict[str, Any]]) -> None:
+        _ensure_offspring_worker_state(offspring_ctx)
         for job in serial_jobs:
             try:
                 _consume_result(_build_offspring_worker(job))
@@ -1783,6 +1781,7 @@ def _run_offspring_wave(
         job_results = _execute_offspring_jobs(
             jobs=jobs,
             state=state,
+            offspring_ctx=offspring_ctx,
             n_jobs_offspring=n_jobs_offspring,
             offspring_executor=offspring_executor,
             generation=generation,
@@ -2374,7 +2373,6 @@ def _run_ga_generation_step(
             initargs=(offspring_ctx,),
         )
     offspring_executor = telemetry.offspring_executor
-    _ensure_offspring_worker_state(offspring_ctx)
 
     timings, counters = telemetry.timings, telemetry.counters
     pre_t = {
@@ -2666,7 +2664,6 @@ def _finalize_ga_run(
         all_minima = collect_run_minima(
             da,
             run_id=telemetry.run_id,
-            ga_eligible_default=False,
             operation_name="get_final_all_relaxed_candidates",
         )
         log_info_v(
@@ -2755,7 +2752,7 @@ def ga_go(
     timing_output_dir: str | None = None,
     timing_collector: list[dict[str, Any]] | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
+    adsorbate_fragment_template: AdsorbatesInput | None = None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
@@ -2816,7 +2813,6 @@ def ga_go(
         fmax=float(fmax),
         surface_config=surface_config,
         adsorbate_definition=adsorbate_definition,
-        min_surface_steps=SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
     )
     if calculator is None:
         raise SCGOValidationError("calculator is required for genetic algorithm")
@@ -2826,6 +2822,23 @@ def ga_go(
     validate_positive("vacuum", vacuum, strict=True)
     if batch_size is not None:
         validate_int_bounds("batch_size", batch_size, min_val=1)
+    if not isinstance(ga_adaptive_retry_enabled, bool):
+        raise SCGOValidationError(
+            f"ga_adaptive_retry_enabled must be a bool, got {ga_adaptive_retry_enabled!r}"
+        )
+    ga_retry_floor_multiplier = validate_int_bounds(
+        "ga_retry_floor_multiplier", ga_retry_floor_multiplier, min_val=1
+    )
+    ga_retry_ceiling_multiplier = validate_int_bounds(
+        "ga_retry_ceiling_multiplier",
+        ga_retry_ceiling_multiplier,
+        min_val=ga_retry_floor_multiplier,
+    )
+    retry_cfg = (
+        ga_adaptive_retry_enabled,
+        ga_retry_floor_multiplier,
+        ga_retry_ceiling_multiplier,
+    )
 
     rng = ensure_rng_or_create(rng)
     for flag_name, flag_val in (
@@ -2978,6 +2991,7 @@ def ga_go(
         target_point_group=target_point_group,
         symmetry_tol=symmetry_tol,
         symmetry_rmsd_max=symmetry_rmsd_max,
+        cell=atoms_template.get_cell(),
     )
     current_mutation_probability = mutation_probability
     structure_comparator, diversity_scorer = build_comparator_and_diversity(
@@ -3126,7 +3140,6 @@ def ga_go(
                 verbosity=verbosity,
             )
 
-        best_value: float | None = None
         generations_without_improvement = 0
         recent_acceptance_ratios: list[float] = []
         operator_credit: dict[str, dict[str, float | int]] | None = (
@@ -3164,6 +3177,13 @@ def ga_go(
                 )
                 telemetry.counters["offspring_relaxed"] += int(pre_elig)
         last_diversity_epoch = int(getattr(population, "_diversity_epoch", 0))
+        best_value, _, _ = update_early_stopping_state_unified(
+            population=population,
+            fitness_strategy=fitness_strategy,
+            best_value=None,
+            generations_without_improvement=0,
+            early_stopping_niter=0,
+        )
         if use_cpu_gpu_pipeline:
             gpu_relax_worker = GpuRelaxWorker(active_relaxer)
             gpu_relax_worker.start()
@@ -3206,32 +3226,6 @@ def ga_go(
             reference_core_positions=reference_core_positions,
         )
         n_offspring = max(1, math.ceil(population_size * offspring_fraction))
-        if not isinstance(ga_adaptive_retry_enabled, bool):
-            raise SCGOValidationError(
-                f"ga_adaptive_retry_enabled must be a bool, got {ga_adaptive_retry_enabled!r}"
-            )
-        if (
-            isinstance(ga_retry_floor_multiplier, bool)
-            or not isinstance(ga_retry_floor_multiplier, int)
-            or ga_retry_floor_multiplier < 1
-        ):
-            raise SCGOValidationError(
-                f"ga_retry_floor_multiplier must be an int >= 1, got {ga_retry_floor_multiplier!r}"
-            )
-        if (
-            isinstance(ga_retry_ceiling_multiplier, bool)
-            or not isinstance(ga_retry_ceiling_multiplier, int)
-            or ga_retry_ceiling_multiplier < ga_retry_floor_multiplier
-        ):
-            raise SCGOValidationError(
-                f"ga_retry_ceiling_multiplier ({ga_retry_ceiling_multiplier!r}) must be "
-                f"an int >= ga_retry_floor_multiplier ({ga_retry_floor_multiplier!r})"
-            )
-        retry_cfg = (
-            ga_adaptive_retry_enabled,
-            ga_retry_floor_multiplier,
-            ga_retry_ceiling_multiplier,
-        )
 
         for gen_idx in tqdm(
             range(niter),

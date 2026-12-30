@@ -38,7 +38,7 @@ from scgo.runner_api import (
 from scgo.runner_go import _run_go_campaign_compositions
 from scgo.runner_params import _prepare_run_go_campaign_context
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.system_types import SystemType, get_system_policy
+from scgo.system_types import AdsorbateDefinition, SystemType, get_system_policy
 from scgo.utils.helpers import get_composition_counts
 from tests.helpers import (
     adsorbates_oh as _adsorbates_oh,
@@ -438,11 +438,11 @@ def test_run_go_campaign_reconciles_wrong_preset_core(
     use_surface: bool,
 ) -> None:
     params = {
-        "adsorbate_definition": {
-            "core_symbols": wrong_core,
-            "adsorbate_symbols": ["O", "H"],
-            "adsorbate_fragment_lengths": [2],
-        },
+        "adsorbate_definition": AdsorbateDefinition(
+            core_symbols=wrong_core,
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[2],
+        ),
         "adsorbate_fragment_template": _adsorbates_oh(n=1)[0],
     }
     parsed = parse_composition_arg(formula)

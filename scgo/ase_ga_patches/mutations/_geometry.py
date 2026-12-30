@@ -12,6 +12,7 @@ from ase.data import chemical_symbols
 from scgo.ase_ga_patches._slab_clash import SlabClashChecker, build_mobile_units
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
+    blmin_matrix,
     covalent_radii_array,
     get_covalent_radius_by_z,
 )
@@ -19,7 +20,6 @@ from scgo.initialization.initialization_config import (
     BOND_REPAIR_INSET,
     CONNECTIVITY_FACTOR,
 )
-from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.surface.layers import slab_exposed_top_layer_indices
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
@@ -304,24 +304,20 @@ def split_slab_and_mobile(
 
 def swap_tag_group_centroids(
     pos: np.ndarray,
-    tags: np.ndarray,
-    unique_tags: np.ndarray,
-    i: int,
-    j: int,
-) -> tuple:
-    """Exchange tag-group centroids in ``pos``.
+    idx_i: np.ndarray,
+    idx_j: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exchange centroids of precomputed index groups ``idx_i`` and ``idx_j`` in ``pos``.
 
-    Returns ``(ind1, ind2, shift1, shift2)`` so callers can revert on clash.
+    Returns ``(shift1, shift2)`` applied to ``idx_i`` and ``idx_j`` respectively.
     """
-    ind1 = np.where(tags == unique_tags[i])
-    ind2 = np.where(tags == unique_tags[j])
-    cop1 = np.mean(pos[ind1], axis=0)
-    cop2 = np.mean(pos[ind2], axis=0)
+    cop1 = np.mean(pos[idx_i], axis=0)
+    cop2 = np.mean(pos[idx_j], axis=0)
     shift1 = cop2 - cop1
     shift2 = cop1 - cop2
-    pos[ind1] += shift1
-    pos[ind2] += shift2
-    return ind1, ind2, shift1, shift2
+    pos[idx_i] += shift1
+    pos[idx_j] += shift2
+    return shift1, shift2
 
 
 def _filter_unique_tags(
@@ -588,6 +584,9 @@ def _analytical_axis_clearance_shift(
     *,
     margin: float = _CLEARANCE_MARGIN_A,
     is_projectable: bool | None = None,
+    cell: Any = None,
+    pbc: Any = None,
+    use_mic: bool = False,
 ) -> float:
     """Minimum forward shift along unit ``axis`` so ``moving`` clears ``stationary``."""
     if len(moving_pos) == 0 or len(stationary_pos) == 0 or not blmin:
@@ -599,7 +598,12 @@ def _analytical_axis_clearance_shift(
     if is_projectable is False:
         return 0.0
     req = blmin_matrix(moving_nums, blmin, stationary_nums)
-    diff = moving_pos[:, None, :] - stationary_pos[None, :, :]
+    diff, _ = _pair_separation_vectors(
+        moving_pos[:, None, :] - stationary_pos[None, :, :],
+        cell,
+        pbc,
+        use_mic,
+    )
     axial = np.einsum("ijk,k->ij", diff, axis)
     perp_vec = diff - axial[:, :, None] * axis[None, None, :]
     perp_sq = np.einsum("ijk,ijk->ij", perp_vec, perp_vec)
@@ -672,6 +676,7 @@ def mobile_is_connected(
     use_mic: bool,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    same_moiety_mask: np.ndarray | None = None,
 ) -> bool:
     """Return True when ``mobile`` is a single connected component (or has <2 atoms)."""
     if len(mobile) < 2:
@@ -682,6 +687,7 @@ def mobile_is_connected(
         cell=mobile.cell,
         pbc=mobile.pbc,
         use_mic=use_mic,
+        same_moiety_mask=same_moiety_mask,
     )
 
 
@@ -693,16 +699,23 @@ def preserves_mobile_connectivity(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     parent_is_connected: bool | None = None,
+    same_moiety_mask: np.ndarray | None = None,
 ) -> bool:
     """True when the mutant is connected, or the parent was already disconnected."""
     if mobile_is_connected(
-        mutant_mobile, use_mic=use_mic, connectivity_factor=connectivity_factor
+        mutant_mobile,
+        use_mic=use_mic,
+        connectivity_factor=connectivity_factor,
+        same_moiety_mask=same_moiety_mask,
     ):
         return True
     if parent_is_connected is not None:
         return not parent_is_connected
     return not mobile_is_connected(
-        parent_mobile, use_mic=use_mic, connectivity_factor=connectivity_factor
+        parent_mobile,
+        use_mic=use_mic,
+        connectivity_factor=connectivity_factor,
+        same_moiety_mask=same_moiety_mask,
     )
 
 

@@ -58,7 +58,7 @@ from scgo.utils.helpers import (
 from scgo.utils.logging import get_logger
 from scgo.utils.output_paths import prune_stale_xyz_files
 from scgo.utils.phase_logging import format_count_of
-from scgo.utils.validation import validate_int_bounds
+from scgo.utils.validation import extract_fixatoms_indices, validate_int_bounds
 
 from .neb_alignment import (
     _active_block_symbols,
@@ -80,21 +80,8 @@ from .ts_network import _is_periodic_or_surface_atoms
 
 logger = get_logger(__name__)
 
-
-def _prune_stale_final_ts_xyz(
-    final_dir: str | Path, formula: str, *, keep: set[Path]
-) -> None:
-    if formula:
-        prune_stale_xyz_files(final_dir, f"{formula}_ts_", "*.xyz", keep=keep)
-
-
+_DEFAULT_SIMILARITY_FN = calculate_structure_similarity
 _ADSORBATE_PAIR_OVERSAMPLE_CAP = 50
-
-
-def ts_pair_select_cap(max_pairs: int) -> int:
-    """Return monotonic oversample size: ``min(max_pairs * 10, max(max_pairs * 2, 50))``."""
-    mp = int(max_pairs)
-    return min(mp * 10, max(mp * 2, _ADSORBATE_PAIR_OVERSAMPLE_CAP))
 
 
 def _validate_optional_max_pairs(max_pairs: int | None) -> int | None:
@@ -113,7 +100,7 @@ def resolve_ts_pair_select_cap(
     if validated is None:
         return None
     if max_endpoint_mismatch is not None:
-        return ts_pair_select_cap(validated)
+        return min(validated * 10, max(validated * 2, _ADSORBATE_PAIR_OVERSAMPLE_CAP))
     return validated
 
 
@@ -510,31 +497,40 @@ def _evaluate_candidate_pair(
         cum_diff, max_diff, are_similar = 0.0, 0.0, True
     else:
         try:
-            if comp_window is not None and (
-                fingerprint_core or len(atoms_i) == cfg["n_atoms0"]
+            if (
+                cfg["use_direct_comp"]
+                and len(atoms_i) == len(atoms_j)
+                and (fingerprint_core or len(atoms_i) == cfg["n_atoms0"])
             ):
-                sim_kw: dict[str, Any] = {
-                    "n_slab": None,
-                    "ignore_fixed_atoms": False,
-                    "index_window": comp_window,
-                }
-            elif adsorbate_aware and slab_len > 0:
-                sim_kw = {
-                    "n_slab": None,
-                    "ignore_fixed_atoms": False,
-                    "index_window": (slab_len, len(atoms_i)),
-                }
+                comp = cfg["shared_comparator"]
+                cum_diff, max_diff = comp.get_differences(atoms_i, atoms_j)
+                are_similar = cum_diff < comp.tol and max_diff < comp.pair_cor_max
             else:
-                sim_kw = {"n_slab": cfg["n_slab"] if slab_len > 0 else None}
-            cum_diff, max_diff, are_similar = calculate_structure_similarity(
-                atoms_i,
-                atoms_j,
-                tolerance=cfg["similarity_tolerance"],
-                pair_cor_max=cfg["resolved_sim_pair_cor"],
-                use_mic=mic,
-                comparator=cfg["shared_comparator"],
-                **sim_kw,
-            )
+                if comp_window is not None and (
+                    fingerprint_core or len(atoms_i) == cfg["n_atoms0"]
+                ):
+                    sim_kw: dict[str, Any] = {
+                        "n_slab": None,
+                        "ignore_fixed_atoms": False,
+                        "index_window": comp_window,
+                    }
+                elif adsorbate_aware and slab_len > 0:
+                    sim_kw = {
+                        "n_slab": None,
+                        "ignore_fixed_atoms": False,
+                        "index_window": (slab_len, len(atoms_i)),
+                    }
+                else:
+                    sim_kw = {"n_slab": cfg["n_slab"] if slab_len > 0 else None}
+                cum_diff, max_diff, are_similar = calculate_structure_similarity(
+                    atoms_i,
+                    atoms_j,
+                    tolerance=cfg["similarity_tolerance"],
+                    pair_cor_max=cfg["resolved_sim_pair_cor"],
+                    use_mic=mic,
+                    comparator=cfg["shared_comparator"],
+                    **sim_kw,
+                )
         except (SCGOValidationError, ValueError, RuntimeError) as e:
             logger.warning(
                 "Failed to calculate similarity for pair (%s, %s): %s: %s",
@@ -635,11 +631,35 @@ def _filter_and_score_pairs(
         comp_window = (slab_len, n_atoms0)
     else:
         comp_window = None
+        if all_same_len and n_atoms0 > 0:
+            fixed_sets = [extract_fixatoms_indices(m[1]) for m in minima]
+            first_fixed = fixed_sets[0]
+            if all(fs == first_fixed for fs in fixed_sets):
+                if not first_fixed:
+                    slab_tags = [get_tag(m[1], "n_slab_atoms") for m in minima]
+                    first_tag = slab_tags[0]
+                    if first_tag is None and all(t is None for t in slab_tags):
+                        comp_window = (0, n_atoms0)
+                    elif (
+                        isinstance(first_tag, (int, np.integer))
+                        and not isinstance(first_tag, bool)
+                        and 0 <= int(first_tag) < n_atoms0
+                        and all(t == first_tag for t in slab_tags)
+                    ):
+                        comp_window = (int(first_tag), n_atoms0)
+                elif len(first_fixed) < n_atoms0:
+                    mob_idx = [k for k in range(n_atoms0) if k not in first_fixed]
+                    if mob_idx[-1] - mob_idx[0] + 1 == len(mob_idx):
+                        comp_window = (mob_idx[0], mob_idx[-1] + 1)
     cfg.update(
         {
             "fingerprint_core": fingerprint_core,
             "n_atoms0": n_atoms0,
             "comp_window": comp_window,
+            "use_direct_comp": (
+                comp_window is not None
+                and calculate_structure_similarity is _DEFAULT_SIMILARITY_FN
+            ),
             "resolved_sim_pair_cor": resolved_sim_pair_cor,
             "shared_comparator": _build_distance_comparator(
                 n_atoms=n_atoms0,
@@ -1095,7 +1115,8 @@ def write_final_unique_ts(
     summary_path = os.path.join(final_dir, "final_unique_ts_summary.json")
     if not candidates:
         if os.path.isdir(final_dir):
-            _prune_stale_final_ts_xyz(final_dir, formula, keep=set())
+            if formula:
+                prune_stale_xyz_files(final_dir, f"{formula}_ts_", "*.xyz", keep=set())
             if os.path.isfile(summary_path):
                 with contextlib.suppress(OSError):
                     os.unlink(summary_path)
@@ -1205,7 +1226,8 @@ def write_final_unique_ts(
     if minima_base_dir is not None:
         summary_data["minima_base_dir"] = minima_base_dir
     atomic_write_json(summary_path, summary_data)
-    _prune_stale_final_ts_xyz(final_dir, formula, keep=written_xyz)
+    if formula:
+        prune_stale_xyz_files(final_dir, f"{formula}_ts_", "*.xyz", keep=written_xyz)
     logger.info(
         "Unique TS: %d structures in %s, summary %s",
         len(summary_list),

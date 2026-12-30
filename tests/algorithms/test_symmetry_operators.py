@@ -10,11 +10,13 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
+from ase.data import atomic_numbers
 from ase.db import connect
 from numpy.random import Generator
 
 from scgo.algorithms import ga_go
 from scgo.algorithms.ga_operators import (
+    _post_process_ga_mutant,
     apply_unary_exploration,
     create_ga_pairing,
     create_mutation_operators,
@@ -25,8 +27,7 @@ from scgo.ase_ga_patches.mutations import (
     RattleMutation,
     ShellSwapMutation,
 )
-from scgo.ase_ga_patches.mutations._operator_base import _finalize_mutant
-from scgo.initialization.atomic_radii import build_blmin
+from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.metadata.atoms import set_tags
 from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.constraints import (
@@ -138,7 +139,7 @@ def _mutation_success_count(
     for attempt in range(_MUTATION_TRIALS):
         op = op_factory(np.random.default_rng(1000 + attempt * 17))
         _stamp(op, point_group)
-        child, _desc = op.get_new_individual([parent])
+        child = _post_process_ga_mutant(op, parent, op.mutate(parent))
         if child is None:
             continue
         _assert_pg_contains(child, point_group)
@@ -365,7 +366,7 @@ def test_rattle_on_high_order_pg_never_reduces_symmetry(
             rng=np.random.default_rng(2000 + attempt * 19),
         )
         _stamp(op, case.point_group, rmsd_max=1.0)
-        child, _desc = op.get_new_individual([parent])
+        child = _post_process_ga_mutant(op, parent, op.mutate(parent))
         if child is not None:
             _assert_pg_contains(child, case.point_group)
     core = SymmetricCoreMutation(
@@ -398,10 +399,9 @@ def test_rattle_on_high_order_pg_never_reduces_symmetry(
 def test_stamped_alloy_mutations_do_not_reduce_pg(
     case: SymmetryClusterCase, op_name: str, rng: Generator
 ) -> None:
-    composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
     n_top = len(parent)
-    blmin = build_blmin(composition, ratio=0.5)
+    blmin = build_blmin_from_zs(parent.numbers, ratio=0.5)
     op: Any
     if op_name == "permutation":
         op = PermutationMutation(
@@ -425,7 +425,7 @@ def test_stamped_alloy_mutations_do_not_reduce_pg(
     accepted = 0
     for attempt in range(16):
         op.rng = np.random.default_rng(2000 + attempt * 31)
-        child, _desc = op.get_new_individual([parent])
+        child = _post_process_ga_mutant(op, parent, op.mutate(parent))
         if child is None:
             continue
         accepted += 1
@@ -512,17 +512,13 @@ def test_large_cluster_breathing_and_representatives(
     )
 
 
-class _DummyFinalizeOp:
+class _DummyPostProcessOp:
     descriptor = "dummy"
     n_top = 3
     allow_disconnected_mobile = True
 
-    def initialize_individual(self, parent: Atoms, mutant: Atoms) -> Atoms:
-        _ = (parent, mutant)
-        raise AssertionError("identity after preserve must not initialize")
 
-
-def test_finalize_rejects_identity_after_preserve(
+def test_post_process_rejects_identity_after_preserve(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     parent = _prepare_parent(water_c2v_atoms())
@@ -533,7 +529,7 @@ def test_finalize_rejects_identity_after_preserve(
         "scgo.ase_ga_patches.mutations._operator_base.preserve_mutant_symmetry",
         lambda _m, creator=None, **_k: parent.copy(),
     )
-    child, _desc = _finalize_mutant(_DummyFinalizeOp(), parent, mutant, "dummy")
+    child = _post_process_ga_mutant(_DummyPostProcessOp(), parent, mutant)
     assert child is None
 
 
@@ -594,7 +590,7 @@ def test_exact_gas_operators_preserve_point_group(
 
     atoms = build_case_cluster(case, rng)
     composition = composition_list(case)
-    blmin = build_blmin(composition)
+    blmin = build_blmin_from_zs(atoms.numbers)
 
     pairing = create_ga_pairing(
         atoms,
@@ -656,7 +652,7 @@ def test_surface_with_target_keeps_cartesian_operators(rng: Generator) -> None:
     case = next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "CuAgAu_Cs")
     atoms = build_case_cluster(case, rng)
     composition = composition_list(case)
-    blmin = build_blmin(composition)
+    blmin = build_blmin_from_zs(atoms.numbers)
 
     # Surface pairing needs a real slab; build a minimal vacuum slab cell.
     slab = Atoms(
@@ -705,7 +701,7 @@ def test_surface_with_target_keeps_cartesian_operators(rng: Generator) -> None:
 def test_unconstrained_gas_registers_symmetry_fragment_ops(rng: Generator) -> None:
     """Bare gas without a target registers fragment and operator mutations."""
     composition = ["Pt", "Pt", "Pt"]
-    blmin = build_blmin(composition)
+    blmin = build_blmin_from_zs([atomic_numbers[s] for s in composition])
     ops, name_map = create_mutation_operators(
         composition=composition,
         n_to_optimize=len(composition),
@@ -763,7 +759,7 @@ def test_dual_symmetric_pairing_falls_back_when_fragment_unavailable(
         rng,
         system_type="gas_cluster",
         composition=composition_list(case),
-        blmin=build_blmin(composition_list(case)),
+        blmin=build_blmin_from_zs(parent_a.numbers),
         target_point_group=case.point_group,
         symmetry_tol=SYMMETRY_TEST_TOL,
         symmetry_rmsd_max=1.0,
@@ -1240,7 +1236,7 @@ def test_breathing_diverse_and_preserves_pg(
             rng=np.random.default_rng(9000 + attempt * 17),
         )
         _stamp(op, case.point_group, rmsd_max=1.0)
-        child, _desc = op.get_new_individual([parent])
+        child = _post_process_ga_mutant(op, parent, op.mutate(parent))
         if child is None:
             continue
         _assert_pg_contains(child, case.point_group)
@@ -1662,8 +1658,6 @@ def test_dual_symmetric_pairing_dispatch(
 def test_draw_successful_mutation_skips_geometry_miss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ase_ga.offspring_creator import OperationSelector
-
     import scgo.ase_ga_patches.mutations._operator_base as ga_mod
     from scgo.algorithms.ga_operators import draw_successful_mutation
 
@@ -1679,9 +1673,6 @@ def test_draw_successful_mutation_skips_geometry_miss(
             assert self._child is not None
             return self._child.copy()
 
-    selector = OperationSelector(
-        [1.0, 1.0], [_Op(bad), _Op(good)], rng=np.random.default_rng(0)
-    )
     index_to_name = {0: "rattle", 1: "symmetry_fragment"}
     monkeypatch.setattr(
         ga_mod,
@@ -1695,7 +1686,13 @@ def test_draw_successful_mutation_skips_geometry_miss(
         "preserve_mutant_symmetry",
         lambda mutant, creator=None: mutant,
     )
-    mutant, tried = draw_successful_mutation(selector, parent, index_to_name)
+    mutant, tried = draw_successful_mutation(
+        [_Op(bad), _Op(good)],
+        [1.0, 1.0],
+        np.random.default_rng(0),
+        parent,
+        index_to_name,
+    )
     assert mutant is not None
     assert abs(mutant.positions[1, 0] - good.positions[1, 0]) < 1e-8
     assert len(tried) >= 1
@@ -1926,14 +1923,10 @@ def test_exact_gas_ga_retains_point_group(
             )
 
 
-def test_finish_individual_and_finalize_mutant_break_metadata_aliasing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Children must not alias parent info dicts or lose symmetry tags."""
+def test_finish_individual_breaks_metadata_aliasing() -> None:
+    """Children must not alias parent info dicts."""
     from ase import Atoms
 
-    import scgo.ase_ga_patches.mutations._operator_base as common_mod
-    from scgo.ase_ga_patches.mutations._operator_base import _finalize_mutant
     from scgo.symmetry.operators import _finish_individual
 
     parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
@@ -1974,24 +1967,6 @@ def test_finish_individual_and_finalize_mutant_break_metadata_aliasing(
         assert parent.info["data"]["parents"] == [1]
         child.info["key_value_pairs"]["extra"] = 1
         assert "extra" not in parent.info["key_value_pairs"]
-
-    # _finalize_mutant must preserve tags written by preserve_mutant_symmetry
-    def _fake_preserve(mutant: Atoms, *, creator: Any = None) -> Atoms:
-        mutant.info.setdefault("key_value_pairs", {})["point_group"] = "C2v"
-        return mutant
-
-    monkeypatch.setattr(common_mod, "preserve_mutant_symmetry", _fake_preserve)
-    moved = parent.copy()
-    moved.positions[1, 0] = 2.9
-    final_child, _ = _finalize_mutant(_DummyCreator(), parent, moved, "mut")
-    assert final_child is not None
-    assert final_child.info["data"] is not parent.info["data"]
-    assert final_child.info["key_value_pairs"] is not parent.info["key_value_pairs"]
-    assert final_child.info["key_value_pairs"]["point_group"] == "C2v"
-    assert final_child.info["key_value_pairs"]["origin"] == "DummySymOp"
-    assert final_child.info["data"]["parents"] == [42]
-    assert parent.info["data"]["parents"] == [1]
-    assert parent.info["key_value_pairs"]["point_group"] == "Dinfh"
 
 
 def test_ase_point_group_projection_preserves_nan_forces() -> None:

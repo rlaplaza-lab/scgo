@@ -426,7 +426,7 @@ def test_move_atoms_adsorbate_scale_does_not_throttle_core() -> None:
     """Mixed core+ads: adsorbate displacements respect scale while core may exceed it."""
     policy = get_system_policy("surface_cluster_adsorbate")
     scale = policy.adsorbate_move_scale
-    assert policy.constrain_adsorbate_moves
+    assert policy.has_adsorbate
     assert scale < 1.0
 
     slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=[True, True, False])
@@ -711,10 +711,9 @@ def test_bh_surface_frozen_core_reference_drags_adsorbate_and_bypasses_fixatoms(
     captured: list[np.ndarray] = []
     seen_n_top: list[int] = []
     seen_seat: list[bool] = []
-    from scgo.algorithms import search_context as sc_mod
 
     real_relax = basinhopping_go.perform_local_relaxation
-    real_comp = sc_mod.resolve_run_uniqueness_comparator
+    real_build = basinhopping_go.build_comparator_and_diversity
     real_seat = basinhopping_go.seat_positions_onto_slab
 
     def _spy_relax(a: Atoms, *args: Any, **kwargs: Any) -> float:
@@ -722,16 +721,17 @@ def test_bh_surface_frozen_core_reference_drags_adsorbate_and_bypasses_fixatoms(
             captured.append(a.get_positions().copy())
         return real_relax(a, *args, **kwargs)
 
-    def _spy_comp(*args: Any, **kwargs: Any) -> Any:
-        seen_n_top.append(int(kwargs["effective_n_top"]))
-        return real_comp(*args, **kwargs)
+    def _spy_build(*args: Any, **kwargs: Any) -> Any:
+        comp, div = real_build(*args, **kwargs)
+        seen_n_top.append(int(kwargs["n_top_default"]))
+        return comp, div
 
     def _spy_seat(*args: Any, **kwargs: Any) -> np.ndarray:
         seen_seat.append(True)
         return real_seat(*args, **kwargs)
 
     monkeypatch.setattr(basinhopping_go, "perform_local_relaxation", _spy_relax)
-    monkeypatch.setattr(sc_mod, "resolve_run_uniqueness_comparator", _spy_comp)
+    monkeypatch.setattr(basinhopping_go, "build_comparator_and_diversity", _spy_build)
     monkeypatch.setattr(basinhopping_go, "seat_positions_onto_slab", _spy_seat)
     bh_go(
         combined,
@@ -952,13 +952,11 @@ def test_bh_diversity_does_not_duplicate_reference_when_stuck(
         added.append(len(atoms))
         real_add(atoms)
 
-    import scgo.algorithms.search_context as sc_mod
-
     monkeypatch.setattr(scorer, "add_reference", _spy_add)
     monkeypatch.setattr(
-        sc_mod,
-        "setup_diversity_scorer",
-        lambda *_a, **_k: scorer,
+        basinhopping_go,
+        "build_comparator_and_diversity",
+        lambda *_a, **_k: (PureInteratomicDistanceComparator(), scorer),
     )
     monkeypatch.setattr(
         basinhopping_go,
@@ -1010,3 +1008,47 @@ def test_bh_go_rejects_unsupported_go_target_mode(tmp_path: Path) -> None:
             clean=True,
             rng=np.random.default_rng(0),
         )
+
+
+@pytest.mark.parametrize("freeze_ads", [False, True])
+def test_project_bh_geometry_use_tags_matches_freeze_adsorbate_flag(
+    monkeypatch: pytest.MonkeyPatch, freeze_ads: bool
+) -> None:
+    """_project_bh_geometry passes use_tags=False when freeze_adsorbate_internal_geometry=False."""
+    from types import SimpleNamespace
+
+    from scgo.system_types import StructureValidationPolicy
+
+    atoms = Atoms(
+        "Pt2OH",
+        positions=[[0, 0, 0], [2.5, 0, 0], [0, 0, 2.0], [0, 0, 2.97]],
+        cell=[12, 12, 12],
+        pbc=False,
+    )
+    atoms.set_tags([0, 0, 1, 1])
+
+    seen_use_tags: list[bool] = []
+
+    def _spy_project(pos: np.ndarray, *_args: Any, **kwargs: Any) -> np.ndarray:
+        seen_use_tags.append(bool(kwargs["use_tags"]))
+        return pos
+
+    monkeypatch.setattr(
+        basinhopping_go, "project_steric_and_connectivity", _spy_project
+    )
+    state = SimpleNamespace(
+        exact_pg=None,
+        movable_indices=[0, 1, 2, 3],
+        n_frozen_prefix=0,
+        surface_config=None,
+        validation=StructureValidationPolicy(connectivity_factor=1.2),
+        req_tables=(None, None),
+        blmin={},
+        freeze_adsorbate_internal_geometry=freeze_ads,
+        physical_mic=False,
+        policy=get_system_policy("gas_cluster_adsorbate"),
+        freeze_core_geometry=False,
+        rng=np.random.default_rng(0),
+    )
+    basinhopping_go._project_bh_geometry(state, atoms)  # type: ignore[arg-type]
+    assert seen_use_tags == [freeze_ads]

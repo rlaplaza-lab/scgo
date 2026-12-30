@@ -6,7 +6,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields
 from typing import Any
 
-from scgo.calculators.torchsim_params import build_torchsim_params
+from scgo.calculators.torchsim_params import (
+    build_torchsim_params,
+    canonical_model_kind,
+)
 from scgo.constants import (
     DEFAULT_BINDING_PENETRATION_TOLERANCE_A,
     HESSIAN_MAX_MOBILE,
@@ -102,6 +105,17 @@ def resolve_ts_neb_knobs(
     resolved["parallel_neb_max_batch_atoms"] = resolve_parallel_neb_batch_atoms(
         resolved.get("parallel_neb_max_batch_atoms")
     )
+    raw_max_bands = resolved.get("parallel_neb_max_bands")
+    resolved["parallel_neb_max_bands"] = (
+        None
+        if is_auto_sentinel(raw_max_bands, include_none=True)
+        else validate_int_bounds("parallel_neb_max_bands", raw_max_bands, min_val=1)
+    )
+    resolved["neb_surface_max_lattice_shift"] = validate_int_bounds(
+        "neb_surface_max_lattice_shift",
+        resolved.get("neb_surface_max_lattice_shift"),
+        min_val=0,
+    )
     return resolved
 
 
@@ -153,7 +167,9 @@ _NEB_FIELD_COERCERS: dict[str, Callable[[Any], Any]] = {
     "neb_interpolation_mic": bool,
     "neb_tangent_method": str,
     "neb_surface_cell_remap": bool,
-    "neb_surface_max_lattice_shift": int,
+    "neb_surface_max_lattice_shift": lambda v: validate_int_bounds(
+        "neb_surface_max_lattice_shift", v, min_val=0
+    ),
     "neb_prescreen_clash_distance": float,
     "min_saddle_prominence": _coerce_optional_float,
     "neb_max_spurious_barrier": _coerce_optional_float,
@@ -245,10 +261,7 @@ class NebRunConfig:
             "neb_surface_cell_remap": neb_surface_cell_remap,
         }
         field_names = {f.name for f in fields(cls)}
-        allowed_extra = frozenset({"parallel_neb_max_bands"})
-        unknown_overrides = sorted(
-            k for k in overrides if k not in field_names and k not in allowed_extra
-        )
+        unknown_overrides = sorted(k for k in overrides if k not in field_names)
         if unknown_overrides:
             raise SCGOValidationError(
                 f"Unknown NebRunConfig override key(s): {unknown_overrides}"
@@ -513,21 +526,7 @@ def coerce_ts_params_to_runner_kwargs(
         kwargs["torchsim_params"]["expected_max_atoms"] = ts_batch_atoms
         kwargs["torchsim_params"]["max_atoms_to_try"] = ts_batch_atoms
     ck = ts_params.get("calculator_kwargs", {}) or {}
-    if calc_name == "UMA":
-        if not ck.get("model_name") or not ck.get("task_name"):
-            raise SCGOValidationError(
-                "UMA transition-state search requires calculator_kwargs with "
-                "'model_name' and 'task_name' (set via get_ts_search_params())."
-            )
-        kwargs["torchsim_params"].update(build_torchsim_params(calc_name, ck))
-    elif calc_name == "UPET":
-        if not ck.get("model_name") and not ck.get("checkpoint_path"):
-            raise SCGOValidationError(
-                "UPET transition-state search requires calculator_kwargs with "
-                "'model_name' or 'checkpoint_path' (set via get_ts_search_params())."
-            )
-        kwargs["torchsim_params"].update(build_torchsim_params(calc_name, ck))
-    elif calc_name == "MACE":
+    if canonical_model_kind(calc_name) is not None:
         kwargs["torchsim_params"].update(build_torchsim_params(calc_name, ck))
     user_torchsim = ts_params.get("torchsim_params")
     if user_torchsim is not None:

@@ -192,13 +192,9 @@ def test_mace_matpes_url_preserves_r2scan_dispersion_and_stress_propagation(
     assert wrapped.compute_stress is True
 
 
-def test_torchsim_custom_energy_convergence_fn_and_no_global_seed_mutation() -> None:
-    """2-arg energy convergence_fn captures flags cleanly; seed doesn't mutate global torch RNG."""
+def test_torchsim_custom_energy_convergence_fn_and_no_stale_energy_attr() -> None:
+    """2-arg energy convergence_fn captures flags cleanly without retaining ``_last_custom_convergence_energy``."""
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    torch.manual_seed(12345)
-    expected_next = float(torch.rand(1).item())
-    torch.manual_seed(12345)
 
     def _energy_conv(state: Any, last_energy: Any) -> torch.Tensor:
         if last_energy is None:
@@ -212,11 +208,9 @@ def test_torchsim_custom_energy_convergence_fn_and_no_global_seed_mutation() -> 
         model=dummy_model,
         device="cpu",
         dtype=torch.float64,
-        seed=99999,
         runner_kwargs={"convergence_fn": _energy_conv},
     )
-    # Global torch RNG was not touched by TorchSimBatchRelaxer(seed=99999).
-    assert float(torch.rand(1).item()) == pytest.approx(expected_next)
+    assert not hasattr(relaxer, "_last_custom_convergence_energy")
 
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[12, 12, 12])
 
@@ -246,15 +240,18 @@ def test_torchsim_custom_energy_convergence_fn_and_no_global_seed_mutation() -> 
         return st
 
     relaxer._ts = SimpleNamespace(optimize=_fake_optimize)
-    relaxer._run_optimize_with_step_counting(
+    _state1, captured1, last_e1 = relaxer._run_optimize_with_step_counting(
         [atoms], [atoms], {"convergence_fn": _energy_conv}
     )
+    assert not hasattr(relaxer, "_last_custom_convergence_energy")
     flags = relaxer._evaluate_batch_convergence(
         _FakeState([-1.0]),
         [atoms],
         [-1.0],
         [0.0],
         {"convergence_fn": _energy_conv},
+        captured_custom_convergence=captured1,
+        last_custom_convergence_energy=last_e1,
     )
     assert flags == [True]
 
@@ -278,15 +275,18 @@ def test_torchsim_custom_energy_convergence_fn_and_no_global_seed_mutation() -> 
 
     relaxer._ts = SimpleNamespace(optimize=_fake_autobatched_optimize)
     init_state = _FakeState([-1.0, -2.0])
-    relaxer._run_optimize_with_step_counting(
+    _state2, captured2, last_e2 = relaxer._run_optimize_with_step_counting(
         [atoms, atoms.copy()], init_state, {"convergence_fn": _energy_conv}
     )
+    assert not hasattr(relaxer, "_last_custom_convergence_energy")
     staggered_flags = relaxer._evaluate_batch_convergence(
         _FakeState([-1.0, -2.1], orig_idx=[0, 1]),
         [atoms, atoms.copy()],
         [-1.0, -2.1],
         [0.0, 0.2],
         {"convergence_fn": _energy_conv},
+        captured_custom_convergence=captured2,
+        last_custom_convergence_energy=last_e2,
     )
     assert staggered_flags == [True, False]
 
@@ -483,10 +483,11 @@ def test_placement_site_height_window_ignores_unreachable_pythagorean_floor() ->
     assert win[0] <= win[1]
 
 
-def test_deposition_forwards_max_placement_attempts_and_warns_on_elevated_clamp(
+def test_deposition_caps_ca_max_placement_attempts_and_warns_on_elevated_clamp(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Surface config max_placement_attempts forwards into resolved CA config and warns on clamp."""
+    """Surface config max_placement_attempts caps at CA default (80) to avoid retry explosion."""
+    from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
     from scgo.surface.config import SurfaceSystemConfig
     from scgo.surface.deposition import (
         _bounded_outer_trials,
@@ -501,7 +502,11 @@ def test_deposition_forwards_max_placement_attempts_and_warns_on_elevated_clamp(
     )
     cfg = SurfaceSystemConfig(slab=slab, max_placement_attempts=350)
     ca, _cf = _resolve_deposition_ca_and_cf(cfg, None)
-    assert ca.max_placement_attempts == 350
+    assert ca.max_placement_attempts == ClusterAdsorbateConfig().max_placement_attempts
+
+    cfg_small = SurfaceSystemConfig(slab=slab, max_placement_attempts=25)
+    ca_small, _ = _resolve_deposition_ca_and_cf(cfg_small, None)
+    assert ca_small.max_placement_attempts == 25
 
     with caplog.at_level(logging.WARNING, logger="scgo.surface.deposition"):
         eff = _bounded_outer_trials(350, 32, "test-clamp")
@@ -634,3 +639,17 @@ def test_basinhopping_resume_reads_adsorbate_tags_from_bootstrapped_frame(
         verbosity=0,
     )
     assert captured_ads_movable == [[2, 3]]
+
+
+def test_run_go_rejects_invalid_cluster_adsorbate_config(tmp_path: Path) -> None:
+    """Invalid ``cluster_adsorbate_config`` raises SCGOValidationError (not AttributeError)."""
+    from scgo.runner_api import run_go
+
+    with pytest.raises(SCGOValidationError, match="ClusterAdsorbateConfig"):
+        run_go(
+            ["Pt", "Pt"],
+            params={"calculator": "EMT", "cluster_adsorbate_config": "bad"},
+            system_type="gas_cluster",
+            output_dir=tmp_path,
+            verbosity=0,
+        )

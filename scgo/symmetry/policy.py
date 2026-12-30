@@ -142,6 +142,13 @@ def _known_higher_group_contains(detected: str, required: str) -> bool:
     return False
 
 
+def allow_linear_supergroup(n_atoms: int, target_pg: str) -> bool:
+    """True when a linear supergroup (``Cinfv``/``Dinfh``/``Kh``) satisfies ``target_pg``."""
+    return (
+        int(n_atoms) == 2 or normalize_point_group(target_pg) in INFINITE_POINT_GROUPS
+    )
+
+
 def contains_required_point_group(
     detected: str,
     required: str,

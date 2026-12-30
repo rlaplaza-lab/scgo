@@ -21,7 +21,6 @@ from scgo.constants import (
     DEFAULT_FD_HESSIAN_DELTA_A,
     is_auto_sentinel,
 )
-from scgo.constants import HESSIAN_MAX_MOBILE as HESSIAN_MAX_MOBILE
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.initialization.geometry_helpers import (
@@ -39,6 +38,7 @@ from scgo.utils.geometry_math import (
     effective_pbc_mask,
     find_mic_fast,
     gauss_reduce_2d_vectors,
+    in_plane_pbc_mask,
     pairwise_distances,
     unwrap_connected_pbc,
 )
@@ -46,9 +46,7 @@ from scgo.utils.helpers import hessian_eigval_to_ev, mass_frequency_scale
 from scgo.utils.logging import get_logger
 from scgo.utils.validation import (
     extract_fixatoms_indices,
-)
-from scgo.utils.validation import (
-    extract_fixbondlengths_pairs as extract_fixbondlengths_pairs,
+    extract_fixbondlengths_pairs,
 )
 
 # Symmetry-aligned product single-point may not match the GO minimum.
@@ -56,7 +54,6 @@ SYMMETRY_DRIFT_EV: float = 0.1
 # Finite-difference / analytical Hessian cutoff for imaginary-mode count.
 # Once rigid-body Eckart and constraint nullspaces are projected out, -15 cm^-1
 # separates heavy-metal (Pt/Au ~ -28..-47 cm^-1) reaction modes from numerical drift.
-# ``HESSIAN_MAX_MOBILE`` is defined in ``scgo.constants`` and re-exported here.
 FD_DELTA_A: float = DEFAULT_FD_HESSIAN_DELTA_A
 IMAGINARY_CUTOFF_CM: float = -15.0
 # Same-layer vertical band (Å) used to seed slab sublattice symmetry translations.
@@ -90,10 +87,6 @@ def _requires_surface_pbc_alignment(reactant: Atoms, *, n_slab: int) -> bool:
     return int(np.count_nonzero(pbc)) == 2
 
 
-def _cell_array(cell: Any) -> np.ndarray:
-    return np.asarray(getattr(cell, "array", cell), dtype=float)
-
-
 def _infer_surface_normal_axis(pbc: np.ndarray | list[bool]) -> int:
     pbc_arr = np.asarray(pbc, dtype=bool)
     open_axes = [i for i in range(3) if not pbc_arr[i]]
@@ -110,12 +103,6 @@ def _inplane_periodic_axes(pbc: np.ndarray | list[bool]) -> tuple[int, int]:
     return 0, 1
 
 
-def _pbc_for_mic_alignment(pbc: np.ndarray | list[bool]) -> np.ndarray:
-    pbc_arr = np.asarray(pbc, dtype=bool).copy()
-    pbc_arr[_infer_surface_normal_axis(pbc_arr)] = False
-    return pbc_arr
-
-
 def unwrap_breaks_mic(
     reactant_pos: np.ndarray,
     aligned_pos: np.ndarray,
@@ -128,11 +115,12 @@ def unwrap_breaks_mic(
     a_arr = np.asarray(aligned_pos, dtype=float)
     if a_arr.size == 0 or a_arr.shape != r_arr.shape:
         return False
-    pbc_mic = _pbc_for_mic_alignment(pbc)
+    cell_arr = np.asarray(getattr(cell, "array", cell), dtype=float)
+    pbc_mic = in_plane_pbc_mask(cell_arr, pbc, _infer_surface_normal_axis(pbc))
     if not bool(np.any(pbc_mic)):
         return False
     raw_disp = a_arr - r_arr
-    mic_disp, _ = find_mic_fast(raw_disp, _cell_array(cell), pbc_mic)
+    mic_disp, _ = find_mic_fast(raw_disp, cell_arr, pbc_mic)
     return bool(
         np.max(np.linalg.norm(raw_disp - np.asarray(mic_disp, dtype=float), axis=1))
         > 1e-5
@@ -381,8 +369,8 @@ def _intact_nonperiodic_components_and_adjacency(
     has_pbc = any(bool(x) for x in reactant.pbc)
     if has_pbc:
         ref_pos = reactant.get_positions()
-        cell = _cell_array(reactant.cell)
-        pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
+        cell = np.asarray(reactant.cell.array, dtype=float)
+        pbc_mic = effective_mic_pbc(reactant, n_slab=1)
     grouped: list[list[int]] = []
     for members in components.values():
         mob = [m for m in members if m in mobile_set]
@@ -433,8 +421,8 @@ def consistent_product_positions(
     out = prod.copy()
     for idx in pin:
         out[idx] = ref_pos[idx]
-    cell = _cell_array(reactant.cell)
-    pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
+    cell = np.asarray(reactant.cell.array, dtype=float)
+    pbc_mic = effective_mic_pbc(reactant, n_slab=n_slab_i)
     shift_span = max(0, int(max_lattice_shift))
     unpinned_anchor = sorted(anchor - pin)
     if shift_span >= 1 and unpinned_anchor:
@@ -604,7 +592,7 @@ def _compact_bonded_positions(
     components, adjacency = _bonded_components_and_adjacency(probe, connectivity_factor)
     if not components:
         return pos
-    cell = _cell_array(probe.cell)
+    cell = np.asarray(probe.cell.array, dtype=float)
     out = pos.copy()
     for members in components.values():
         if len(members) < 2:
@@ -759,8 +747,8 @@ def inplane_symmetry_operations(
     if n_slab_i <= 0 or not _requires_surface_pbc_alignment(reactant, n_slab=n_slab_i):
         return [(identity, zero_shift)]
 
-    cell = _cell_array(reactant.cell)
-    pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
+    cell = np.asarray(reactant.cell.array, dtype=float)
+    pbc_mic = effective_mic_pbc(reactant, n_slab=n_slab_i)
     axis_a, axis_b = _inplane_periodic_axes(pbc_mic)
     normal_axis = _infer_surface_normal_axis(reactant.pbc)
     ref_pos = reactant.get_positions()
@@ -921,8 +909,8 @@ def symmetry_anchor_center(
     slab_pos = ref_pos[:n_slab_i]
     if len(slab_pos) == 0:
         return None
-    cell = _cell_array(reactant.cell)
-    pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
+    cell = np.asarray(reactant.cell.array, dtype=float)
+    pbc_mic = effective_mic_pbc(reactant, n_slab=n_slab_i)
     mobile = ref_pos[n_slab_i:]
     if len(mobile) == 0:
         if not fallback_to_slab_com:
@@ -1161,11 +1149,6 @@ def finite_difference_hessian(
     return 0.5 * (h + h.T)
 
 
-def _effective_mic_pbc(atoms: Atoms, *, n_slab: int = 0) -> np.ndarray:
-    """PBC mask honoring open surface-normal axis when slab or 2D PBC applies."""
-    return effective_mic_pbc(atoms, n_slab=n_slab)
-
-
 def _central_band_tangent(
     band_images: Sequence[Atoms],
     ts_index: int,
@@ -1179,8 +1162,8 @@ def _central_band_tangent(
     curr_pos = np.asarray(band_images[k].get_positions(), dtype=float)
     next_pos = np.asarray(band_images[k + 1].get_positions(), dtype=float)
     if use_mic and any(bool(x) for x in band_images[k].pbc):
-        cell_arr = _cell_array(band_images[k].cell)
-        pbc_eff = _effective_mic_pbc(band_images[k], n_slab=n_slab)
+        cell_arr = np.asarray(band_images[k].cell.array, dtype=float)
+        pbc_eff = effective_mic_pbc(band_images[k], n_slab=n_slab)
         dp_plus, _ = find_mic_fast(next_pos - curr_pos, cell=cell_arr, pbc=pbc_eff)
         dp_minus, _ = find_mic_fast(curr_pos - prev_pos, cell=cell_arr, pbc=pbc_eff)
     else:
@@ -1365,8 +1348,8 @@ def constrained_vibrational_spectrum(
     fixed_set = set(range(n_total)) - set(mobile)
     pos = np.asarray(atoms.get_positions(), dtype=float)
     has_pbc = any(bool(x) for x in atoms.pbc)
-    cell_arr = _cell_array(atoms.cell) if has_pbc else None
-    pbc_eff = _effective_mic_pbc(atoms, n_slab=n_slab_i) if has_pbc else None
+    cell_arr = np.asarray(atoms.cell.array, dtype=float) if has_pbc else None
+    pbc_eff = effective_mic_pbc(atoms, n_slab=n_slab_i) if has_pbc else None
 
     grad_constraints = _apply_holonomic_bond_curvature(
         atoms, h_mob, pos, mobile, fixed_set, forces, cell_arr, pbc_eff

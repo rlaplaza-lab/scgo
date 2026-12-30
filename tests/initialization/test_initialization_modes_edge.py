@@ -35,23 +35,25 @@ from scgo.initialization.geometry_helpers import (
 )
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
+    BOND_LENGTH_SCALE,
     CONNECTIVITY_FACTOR,
-    MIN_DISTANCE_FACTOR_DEFAULT,
-    PLACEMENT_RADIUS_SCALING_DEFAULT,
 )
 from scgo.initialization.initializers import (
     _sample_suitable_seed,
-    _SeedSamplingLogCollector,
     _try_strategies_in_order,
+    batch_init_diagnostics_scope,
     compute_cell_side,
 )
 from scgo.utils.helpers import get_composition_counts
-from tests.helpers import (
+from scgo.utils.phase_logging import InitDiagnosticsCollector
+from tests.constants import (
     DIVERSITY_TEST_SAMPLES_LARGE,
     DIVERSITY_TEST_SAMPLES_MEDIUM,
     DIVERSITY_THRESHOLD_DEFAULT,
     DIVERSITY_THRESHOLD_MIN,
     REPRODUCIBILITY_SEEDS,
+)
+from tests.helpers import (
     assert_cluster_valid,
     cluster_passes_ga_blmin,
     create_paired_rngs,
@@ -287,7 +289,7 @@ def test_add_atoms_batch_mode_preserves_contiguous_lead_run(
         ["Pt", "Au", "Pt", "Au", "Pt", "Au"],
         radii,
         min_distance_factor=BLMIN_RATIO_DEFAULT,
-        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+        placement_radius_scaling=BOND_LENGTH_SCALE,
         rng=rng,
         connectivity_factor=cf,
         max_attempts_per_atom=32,
@@ -304,7 +306,7 @@ def test_add_atoms_batch_mode_preserves_contiguous_lead_run(
         ["Pt", "Pt", "Pt", "Au", "Au"],
         radii,
         min_distance_factor=BLMIN_RATIO_DEFAULT,
-        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+        placement_radius_scaling=BOND_LENGTH_SCALE,
         rng=rng,
         connectivity_factor=cf,
         max_attempts_per_atom=32,
@@ -415,7 +417,7 @@ class TestLargeClusterConnectivitySeedGrowth:
     """Stringent tests for seed+growth mode with 50-60 atom clusters.
 
     Note: Basic connectivity tests for single/bimetallic compositions
-    have been consolidated into TestLargeClusterConnectivityAllModes in test_init_common.py.
+    have been consolidated into TestBatchConnectivityAllModes in test_init_common.py.
     This class now only contains unique seed growth tests (combine_and_grow) and batch/reproducibility tests.
     """
 
@@ -505,7 +507,7 @@ class TestSeedGrowthReliability:
         result = grow_from_seed(
             seed_atoms=seed_atoms,
             target_composition=target_comp,
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+            placement_radius_scaling=BOND_LENGTH_SCALE,
             cell_side=compute_cell_side(target_comp),
             rng=rng,
         )
@@ -685,7 +687,7 @@ class TestSeedGrowthFallbackChain:
             cell_side=20.0,
             rng=rng,
             placement_radius_scaling=1.2,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             connectivity_factor=CONNECTIVITY_FACTOR,
             candidates_by_formula=candidates_by_formula,
             valid_combinations=valid_combinations,
@@ -720,7 +722,7 @@ class TestSeedGrowthFallbackChain:
             cell_side=20.0,
             rng=rng,
             placement_radius_scaling=1.2,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             connectivity_factor=CONNECTIVITY_FACTOR,
             candidates_by_formula=candidates_by_formula,
             valid_combinations=valid_combinations,
@@ -881,19 +883,25 @@ def test_format_composition_counts_short():
     assert format_composition_counts_short({"Au": 2, "Pt": 3}) == "Aux2, Ptx3"
 
 
-def test_seed_sampling_log_collector_groups_failures(caplog):
-    caplog.set_level(logging.INFO)
+def test_init_diagnostics_collector_groups_seed_failures(caplog):
+    test_logger = logging.getLogger("test.seed_failures")
+    caplog.set_level(logging.INFO, logger=test_logger.name)
 
-    _SeedSamplingLogCollector.reset()
+    InitDiagnosticsCollector.reset()
     for _ in range(3):
-        _SeedSamplingLogCollector.record("Pt5", "unsuitable linear geometry")
+        InitDiagnosticsCollector.record_seed_failure(
+            "Pt5", "unsuitable linear geometry"
+        )
     for _ in range(2):
-        _SeedSamplingLogCollector.record("Pt6", "need mixed seed geometries")
-    _SeedSamplingLogCollector.emit_summary_if_any()
+        InitDiagnosticsCollector.record_seed_failure(
+            "Pt6", "need mixed seed geometries"
+        )
+    InitDiagnosticsCollector.emit_seed_failures(test_logger)
 
-    assert caplog.text.count("no suitable seed") == 1
-    assert "Pt5: 3 (unsuitable linear geometry)" in caplog.text
-    assert "Pt6: 2 (need mixed seed geometries)" in caplog.text
+    assert caplog.text.count("Seed sampling:") == 1
+    assert "5 attempt(s) fell back" in caplog.text
+    assert "unsuitable linear geometryx3" in caplog.text
+    assert "need mixed seed geometriesx2" in caplog.text
 
 
 def test_sample_suitable_seed_reports_specific_failure_reason(rng):
@@ -1014,8 +1022,8 @@ def test_try_seed_growth_succeeds_with_multi_seed_3d_db_combinations(
         composition=["Pt"] * 9,
         cell_side=compute_cell_side(["Pt"] * 9),
         rng=rng,
-        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-        min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+        placement_radius_scaling=BOND_LENGTH_SCALE,
+        min_distance_factor=BLMIN_RATIO_DEFAULT,
         connectivity_factor=CONNECTIVITY_FACTOR,
         candidates_by_formula=candidates_by_formula,
         valid_combinations=valid_combinations,
@@ -1045,8 +1053,8 @@ def test_batch_seed_failures_are_grouped_not_repeated(
         previous_search_glob=db_glob,
     )
 
-    lines = [ln for ln in caplog.text.splitlines() if "no suitable seed" in ln]
-    assert len(lines) == 1 and "failures" in lines[0]
+    lines = [ln for ln in caplog.text.splitlines() if "Seed sampling:" in ln]
+    assert len(lines) == 1 and "attempt(s) fell back" in lines[0]
     assert "after attempts" not in caplog.text
 
 
@@ -1137,23 +1145,19 @@ def test_run_indexed_tasks_wrapping_and_deterministic_lowest_index() -> None:
         run_indexed_tasks([0, 1, 2], _user_err_par, n_jobs=3, wrap_unexpected=True)
 
 
-def test_seed_sampling_log_collector_scoped_per_context(caplog) -> None:
-    """Context-scoped _SeedSamplingLogCollector instances do not bleed into the default collector."""
-    from scgo.initialization import initializers as init_mod
+def test_init_diagnostics_collector_scoped_per_context(caplog) -> None:
+    """Context-scoped InitDiagnosticsCollector instances do not bleed into the default collector."""
+    test_logger = logging.getLogger("test.seed_failures_scoped")
+    caplog.set_level(logging.INFO, logger=test_logger.name)
+    InitDiagnosticsCollector.reset()
 
-    caplog.set_level(logging.INFO)
-    _SeedSamplingLogCollector.reset()
+    with batch_init_diagnostics_scope():
+        InitDiagnosticsCollector.record_seed_failure("Pt7", "scoped failure")
+        InitDiagnosticsCollector.emit_seed_failures(test_logger)
 
-    scoped = _SeedSamplingLogCollector()
-    token = init_mod._ACTIVE_SEED_COLLECTOR.set(scoped)
-    try:
-        _SeedSamplingLogCollector.record("Pt7", "scoped failure")
-    finally:
-        init_mod._ACTIVE_SEED_COLLECTOR.reset(token)
+    assert "scoped failurex1" in caplog.text
+    caplog.clear()
 
     # Default collector should be completely empty.
-    _SeedSamplingLogCollector.emit_summary_if_any()
+    InitDiagnosticsCollector.emit_seed_failures(test_logger)
     assert "scoped failure" not in caplog.text
-
-    scoped.emit_instance()
-    assert "Pt7: 1 (scoped failure)" in caplog.text

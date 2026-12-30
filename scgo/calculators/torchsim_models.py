@@ -27,13 +27,28 @@ from scgo.utils.logging import get_logger
 logger = get_logger(__name__)
 
 
-def _is_model_sequence(submodels: Any) -> bool:
+def is_model_sequence(submodels: Any) -> bool:
+    """Return True if ``submodels`` is a list, tuple, or ``torch.nn.ModuleList``."""
     return isinstance(submodels, (list, tuple)) or (
         torch is not None and isinstance(submodels, torch.nn.ModuleList)
     )
 
 
 _MAX_SUM_MODEL_DEPTH: int = 8
+_SUM_MODEL_CLS_UNSET = object()
+_SUM_MODEL_CLS: Any = _SUM_MODEL_CLS_UNSET
+
+
+def _get_sum_model_cls() -> type[Any] | None:
+    global _SUM_MODEL_CLS
+    if _SUM_MODEL_CLS is _SUM_MODEL_CLS_UNSET:
+        try:
+            from torch_sim.models.interface import SumModel
+        except ImportError:
+            _SUM_MODEL_CLS = None
+        else:
+            _SUM_MODEL_CLS = SumModel
+    return _SUM_MODEL_CLS
 
 
 def _is_parallel_sum_model(obj: Any) -> bool:
@@ -45,11 +60,8 @@ def _is_parallel_sum_model(obj: Any) -> bool:
     """
     if type(obj).__name__ != "SumModel":
         return False
-    try:
-        from torch_sim.models.interface import SumModel
-    except ImportError:
-        return False
-    return type(obj) is SumModel
+    sum_cls = _get_sum_model_cls()
+    return sum_cls is not None and type(obj) is sum_cls
 
 
 def _walk_sum_model(model: Any) -> tuple[Any, list[Any]]:
@@ -65,7 +77,7 @@ def _walk_sum_model(model: Any) -> tuple[Any, list[Any]]:
         ):
             seen.add(id(obj))
             subs = getattr(obj, "models", None)
-            if subs is not None and _is_model_sequence(subs) and len(subs) > 0:
+            if subs is not None and is_model_sequence(subs) and len(subs) > 0:
                 out: list[Any] = []
                 for sub in subs:
                     out.extend(_flatten(sub, depth + 1))
@@ -201,10 +213,6 @@ def load_default_fairchem_model(
 ) -> Any:
     """Create a TorchSim FairChem model for UMA checkpoints."""
     from torch_sim.models.fairchem import FairChemModel  # type: ignore
-
-    from scgo.calculators.uma_helpers import ensure_fairchem_torchsim_pbc_compat
-
-    ensure_fairchem_torchsim_pbc_compat()
 
     return FairChemModel(
         model=fairchem_model_name,

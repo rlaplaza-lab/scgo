@@ -49,7 +49,7 @@ from scgo.ts_search.neb_surface import (
     consistent_product_positions,
 )
 from scgo.ts_search.transition_state import find_transition_state
-from scgo.ts_search.transition_state_io import ts_pair_select_cap
+from scgo.ts_search.transition_state_io import resolve_ts_pair_select_cap
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.helpers import extract_energy_from_atoms, get_cluster_formula
 from tests.ts_search.neb_fixtures import _gas_neb_cfg, pt_slab, stub_ts_search_run
@@ -356,7 +356,9 @@ def test_run_transition_state_search_forwards_alignment_and_block_dims(
         ads_def = None
         react = slab.copy() + Atoms("Pt", positions=[[0.0, 0.0, z0]])
         prod = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] + 0.70, 0.40, z0]])
-        pairs_stub = [(0, 1)] * ts_pair_select_cap(max_pairs)
+        expected_cap = resolve_ts_pair_select_cap(max_pairs, max_endpoint_mismatch=1.25)
+        assert expected_cap is not None
+        pairs_stub = [(0, 1)] * expected_cap
 
     formula = get_cluster_formula(full_adsorbate_slab_composition(comp, cfg))
     captured = stub_ts_search_run(
@@ -381,7 +383,9 @@ def test_run_transition_state_search_forwards_alignment_and_block_dims(
     )
     neb_cfg = captured["find_kwargs"]["neb_cfg"]
     assert neb_cfg.n_slab == n_slab
-    assert captured["pair_kwargs"]["max_pairs"] == ts_pair_select_cap(max_pairs)
+    assert captured["pair_kwargs"]["max_pairs"] == resolve_ts_pair_select_cap(
+        max_pairs, max_endpoint_mismatch=1.25
+    )
     if empty_core:
         assert captured["pair_kwargs"]["adsorbate_aware"] is True
         assert captured["pair_kwargs"]["n_core_mobile"] == 0
@@ -1578,6 +1582,9 @@ def test_idpp_same_group_overlap_relief_and_missing_fmax_resume_reject(
                 "product_energy": -2.0,
                 "barrier_height": 1.0,
                 "system_type": "gas_cluster",
+                "neb_backend": "ase",
+                "n_images": 3,
+                "spring_constant": 0.1,
             }
         ),
         encoding="utf-8",

@@ -223,8 +223,24 @@ def test_run_transition_state_search_parallel_neb_executes_and_forwards_rng(
     monkeypatch: pytest.MonkeyPatch, mock_database_dir: str
 ) -> None:
     """Parallel NEB executes via ``relax_neb_bands`` and forwards ``rng`` and ``neb_perturb_sigma``."""
+    created_relaxers: list[StubNebRelaxer] = []
+
+    def _emt_sp(atoms: Atoms) -> float:
+        work = atoms.copy()
+        work.calc = EMT()
+        return float(work.get_potential_energy())
+
+    def _make_stub(*_a: Any, **_kw: Any) -> StubNebRelaxer:
+        rel = StubNebRelaxer(
+            sp_energy=_emt_sp,
+            endpoint_energy=-3.4,
+            interior_energy=-2.8,
+        )
+        created_relaxers.append(rel)
+        return rel
+
     monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", StubNebRelaxer
+        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _make_stub
     )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.get_calculator_class", lambda _n: object
@@ -262,15 +278,21 @@ def test_run_transition_state_search_parallel_neb_executes_and_forwards_rng(
         use_parallel_neb=True,
         torchsim_params={"max_steps": 5},
         neb_perturb_sigma=neb_pert,
+        min_saddle_prominence=None,
+        require_first_order_saddle=False,
         seed=2025,
     )
 
     assert isinstance(results, list)
     assert len(results) > 0
     for r in results:
-        assert r.get("use_torchsim") is True
-        assert "pair_id" in r
-        assert "neb_converged" in r
+        assert r["status"] in {"success", "skipped"}
+        assert r["use_torchsim"] is True
+        assert r["use_parallel_neb"] is True
+        assert isinstance(r["pair_id"], str) and r["pair_id"]
+        assert isinstance(r["neb_converged"], bool)
+    assert any(r["status"] == "success" and r["neb_converged"] is True for r in results)
+    assert created_relaxers and any(rel.neb_calls for rel in created_relaxers)
 
     assert captured, "interpolate_path was not called in parallel NEB path"
     for kw in captured:
@@ -376,12 +398,11 @@ def test_find_transition_state_reports_final_fmax_and_neb_converged(
         verbosity=0,
     )
 
-    assert "final_fmax" in res
-    assert res["final_fmax"] is not None
+    assert res["status"] == "failed"
     assert isinstance(res["final_fmax"], float)
     assert np.isfinite(res["final_fmax"])
+    assert res["final_fmax"] > 1e-6
     assert res["steps_taken"] == 1
-
     assert res["neb_converged"] is False
 
 

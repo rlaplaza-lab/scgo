@@ -42,13 +42,13 @@ def test_upet_registry_defaults_parsing_and_relaxer_validation() -> None:
     from scgo.calculators.torchsim_models import parse_upet_model_and_size
     from scgo.calculators.upet_helpers import UPET
     from scgo.exceptions import SCGOValidationError
-    from scgo.param_presets import get_default_upet_params
+    from scgo.param_presets import get_default_params
     from scgo.utils.run_helpers import get_calculator_class
 
     assert issubclass(UPET, Calculator)
     assert get_calculator_class("UPET") is UPET
 
-    p = get_default_upet_params()
+    p = get_default_params("UPET")
     assert p["calculator"] == "UPET"
     assert p["calculator_kwargs"]["model_name"] == "pet-mad-s"
     assert p["calculator_kwargs"]["version"] == "1.6.0"

@@ -26,10 +26,9 @@ from scgo.initialization.geometry_helpers import (
 )
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
+    BOND_LENGTH_SCALE,
     CONNECTIVITY_FACTOR,
-    MIN_DISTANCE_FACTOR_DEFAULT,
     MULTI_ELEMENT_TEMPLATE_PENALTY,
-    PLACEMENT_RADIUS_SCALING_DEFAULT,
     SYMMETRY_TEMPLATE_BASE_WEIGHT,
     TEMPLATE_BASE_WEIGHTS,
 )
@@ -621,7 +620,7 @@ def _valid_type_cache_keys() -> set[Any]:
     cache = get_global_cache()
     return {
         key[1]
-        for key in list(cache._cache.keys())
+        for key in cache._store.snapshot()
         if key[0] == _VALID_TEMPLATE_TYPES_CACHE_NS
     }
 
@@ -797,7 +796,7 @@ def test_grow_template_logs_discovery_failure(
     result = grow_template_via_facets(
         base,
         comp,
-        placement_radius_scaling=templates_module.PLACEMENT_RADIUS_SCALING_DEFAULT,
+        placement_radius_scaling=templates_module.BOND_LENGTH_SCALE,
         cell_side=30.0,
         rng=rng,
         min_distance_factor=templates_module.BLMIN_RATIO_DEFAULT,
@@ -874,7 +873,7 @@ class TestRemoveAtomsFromVertices:
             n_remove,
             target_composition=comp,
             connectivity_factor=CONNECTIVITY_FACTOR,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             rng=rng,
         )
         assert result is not None
@@ -889,7 +888,7 @@ class TestRemoveAtomsFromVertices:
             3,
             target_composition=None,
             connectivity_factor=CONNECTIVITY_FACTOR,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             rng=rng,
         )
         _assert_template_ok(result, 10, composition=["Pt"])
@@ -912,7 +911,7 @@ class TestRemoveAtomsFromVertices:
             base,
             1,
             connectivity_factor=CONNECTIVITY_FACTOR,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             rng=rng,
         )
         assert result is None
@@ -951,7 +950,7 @@ class TestRemoveAtomsFromVertices:
             1,
             target_composition=target,
             connectivity_factor=CONNECTIVITY_FACTOR,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             rng=rng,
         )
         assert result is not None
@@ -973,10 +972,10 @@ class TestGrowTemplateViaFacets:
         result = grow_template_via_facets(
             base,
             comp,
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+            placement_radius_scaling=BOND_LENGTH_SCALE,
             cell_side=30.0,
             rng=rng,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             connectivity_factor=CONNECTIVITY_FACTOR,
         )
         assert result is not None
@@ -990,10 +989,10 @@ class TestGrowTemplateViaFacets:
         result = grow_template_via_facets(
             base,
             comp,
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+            placement_radius_scaling=BOND_LENGTH_SCALE,
             cell_side=30.0,
             rng=rng,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             connectivity_factor=CONNECTIVITY_FACTOR,
         )
         assert result is not None
@@ -1008,10 +1007,10 @@ class TestGrowTemplateViaFacets:
         result = grow_template_via_facets(
             base,
             comp,
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+            placement_radius_scaling=BOND_LENGTH_SCALE,
             cell_side=30.0,
             rng=rng,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             connectivity_factor=CONNECTIVITY_FACTOR,
         )
         assert result is not None
@@ -1133,8 +1132,8 @@ class TestTemplateSelectionWithLowBasePool:
             n_atoms=8,
             cell_side=20.0,
             rng=np.random.default_rng(3),
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            placement_radius_scaling=BOND_LENGTH_SCALE,
+            min_distance_factor=BLMIN_RATIO_DEFAULT,
             connectivity_factor=CONNECTIVITY_FACTOR,
         )
 
@@ -1379,6 +1378,17 @@ class TestTemplateRobustnessRegressions:
             4, connectivity_factor=1.2, min_distance_factor=1.5
         )
         assert valid == []
+
+    @pytest.mark.requires_cache_isolation
+    def test_find_valid_template_types_excludes_failing_multishell_polyhedra(
+        self,
+    ) -> None:
+        """Strict equal cf=mdf=0.8 excludes multi-shell polyhedra failing validation."""
+        valid = _find_valid_template_types(
+            55, connectivity_factor=0.8, min_distance_factor=0.8
+        )
+        assert "icosahedron" not in valid
+        assert "decahedron" not in valid
 
     def test_mixed_species_batch_hull_placement_matches_lead_symbol(
         self, rng: Generator, monkeypatch: pytest.MonkeyPatch
