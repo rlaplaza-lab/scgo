@@ -9,100 +9,166 @@ from __future__ import annotations
 
 import copy
 import math
+import multiprocessing
 import os
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import suppress
-from dataclasses import dataclass
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Any
 
 import numpy as np
-import torch
+
+try:
+    import torch
+except ImportError:  # PyTorch ships with an MLIP extra; EMT runs do not need it.
+    torch = None  # type: ignore[assignment]
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.optimize import FIRE
 from ase.optimize.optimize import Optimizer
 from ase_ga.data import DataConnection
-from ase_ga.utilities import get_all_atom_types
+from ase_ga.offspring_creator import OperationSelector
 from tqdm import tqdm
 
-from scgo.algorithms.ga_common import (
-    ClusterStartGenerator,
-    EnergyAndStructureComparator,
-    SurfaceClusterStartGenerator,
-    SurfaceSlabStartGenerator,
+from scgo.algorithms.ga_cpu_gpu_pipeline import (
+    TORCHSIM_BATCH_SIZE_MISMATCH,
+    GpuRelaxResult,
+    GpuRelaxWorker,
+    relaxer_supports_cpu_gpu_pipeline,
+    run_double_buffered_with_worker,
+)
+from scgo.algorithms.ga_operators import (
+    apply_adaptive_operator_params,
+    apply_unary_exploration,
+    compute_mutation_weights,
     create_ga_pairing,
     create_mutation_operators,
+    draw_successful_mutation,
+    reseed_mutation_operator_rngs,
+)
+from scgo.algorithms.partition_metadata import (
     extract_constraint_index_lists,
     ga_run_metadata_extras,
-    log_early_stopping_info,
     maybe_apply_mobile_core_ads_tags,
-    reseed_mutation_operator_rngs,
-    resolve_run_uniqueness_comparator,
-    select_population_class,
-    setup_diversity_scorer,
-    sort_minima_by_fitness,
-    update_early_stopping_state_unified,
-    update_mutation_weights,
-    validate_ga_common_params,
+    normalize_adsorbate_fragment_templates,
     validate_structure_for_ga_storage,
 )
-from scgo.algorithms.run_context import validate_and_resolve_run_context
-from scgo.ase_ga_patches.cutandsplicepairing import (
-    CutAndSplicePairing,
-    DualCutAndSplicePairing,
-    _assert_offspring_integrity,
+from scgo.algorithms.search_context import (
+    _extract_cached_forces,
+    _restore_frozen_core_frame,
+    build_comparator_and_diversity,
+    collect_run_minima,
+    emit_search_timing,
+    open_search_db,
+    resolve_auto_search_budgets,
+    resolve_exact_point_group,
+    resolve_frozen_core_template,
+    resolve_surface_search_partition,
+    resolve_validation_n_slab_deposit,
+    sort_minima_by_fitness,
+    update_early_stopping_state_unified,
+    validate_and_resolve_run_context,
 )
-from scgo.ase_ga_patches.population import Population
+from scgo.algorithms.start_generators import (
+    ClusterStartGenerator,
+    SurfaceClusterStartGenerator,
+    SurfaceSlabStartGenerator,
+)
+from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
+from scgo.ase_ga_patches.mutations._operator_base import (
+    assert_offspring_integrity,
+    strip_parent_db_tags,
+)
+from scgo.ase_ga_patches.population import FitnessStrategyPopulation, Population
 from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
 from scgo.calculators.torchsim_helpers import (
     TorchSimBatchRelaxer,
     build_torchsim_relaxer,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
+from scgo.cluster_adsorbate.constraints import (
+    _independent_distance_pairs_for_fragment,
+    compute_adsorbate_internal_bond_pairs,
+    prepare_atoms_for_local_relax,
+)
+from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
 from scgo.cluster_adsorbate.rigid import enforce_frozen_adsorbate_geometry
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
-    DEFAULT_ENERGY_TOLERANCE,
+    DEFAULT_CROSS_WEIGHT,
+    DEFAULT_DIVERSITY_MAX_REFERENCES,
+    DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     DEFAULT_FMAX_THRESHOLD,
-    DEFAULT_PAIR_COR_MAX,
+    DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER,
+    DEFAULT_GA_EARLY_STOPPING_NITER,
+    DEFAULT_GA_MAX_MUTATION_PROBABILITY,
+    DEFAULT_GA_MUTATION_PROBABILITY,
+    DEFAULT_GA_OFFSPRING_FRACTION,
+    DEFAULT_GA_STAGNATION_FULL_TRIGGER,
+    DEFAULT_GA_STAGNATION_TRIGGER,
+    DEFAULT_LOCAL_RELAX_STEPS,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+    PENALTY_ENERGY,
+    SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+    is_penalty_energy,
 )
 from scgo.database import (
-    close_data_connection,
     database_retry,
     setup_database,
 )
+from scgo.database.constants import DEFAULT_DB_GLOB
 from scgo.database.sync import PRESET_HPC
-from scgo.exceptions import SCGORuntimeError, SCGOValidationError
-from scgo.initialization import compute_cell_side
+from scgo.exceptions import (
+    SCGORuntimeError,
+    SCGOValidationError,
+)
+from scgo.initialization import compute_cell_side, create_initial_cluster
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
-from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
-from scgo.metadata.atoms import filter_by_tags, get_tag, get_tags, set_tags
+from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
+    VACUUM_DEFAULT,
+)
+from scgo.metadata.atoms import get_tag, get_tags, set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.constraints import attach_slab_constraints_from_surface_config
+from scgo.surface.deposition import create_deposited_cluster
+from scgo.symmetry.child_geometry import exact_operator_child_ok
+from scgo.symmetry.constraints import PointGroupProjection
+from scgo.symmetry.operators import (
+    DualSymmetricPairing,
+    FragmentThenStructuralPairing,
+    SymmetricCorePairing,
+    preserve_mutant_symmetry,
+)
 from scgo.system_types import (
     AdsorbateDefinition,
     AdsorbateFragmentInput,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    StructureValidationPolicy,
     SystemType,
-    get_system_policy,
-    resolve_search_mobile_composition,
-    resolve_structure_mic,
+    resolve_physical_mic,
     uses_surface,
+    validate_cluster_adsorbate_targeting,
     validate_minimum_structure,
 )
+from scgo.utils.combine_atoms import copy_atoms, detach_atoms_info
+from scgo.utils.comparators import EnergyAndStructureComparator
 from scgo.utils.fitness_strategies import (
     FitnessStrategy,
+    calculate_fitness,
+    get_fitness_from_atoms,
+    set_fitness_in_atoms,
 )
 from scgo.utils.geometric_prefilter import (
-    clear_blmin_threshold_cache,
     fails_fast_geometric_prefilter,
 )
-from scgo.utils.helpers import (
-    extract_minima_from_database,
-)
+from scgo.utils.helpers import resolve_energy_tolerance
 from scgo.utils.logging import (
     drain_inductor_filelock_summary,
     get_logger,
@@ -110,56 +176,69 @@ from scgo.utils.logging import (
     log_info_v,
     should_show_progress,
 )
-from scgo.utils.mutation_weights import get_adaptive_mutation_config
+from scgo.utils.mutation_weights import (
+    decay_operator_credit,
+    get_adaptive_mutation_config,
+    snapshot_operator_credit,
+)
 from scgo.utils.parallel_workers import (
     resolve_n_jobs,
     resolve_n_jobs_for_tasks,
 )
 from scgo.utils.phase_logging import (
     compact_ga_ineligible_reason,
-    format_count_summary,
+    format_count_of,
     log_generation_offspring_summaries,
+    log_initial_population_summary,
+    log_mutation_structure_yield,
     log_phase_subheader,
+    log_relaxation_summary,
 )
 from scgo.utils.rng_helpers import (
     create_child_rng,
+    derive_child_seed,
     ensure_rng_or_create,
     offspring_rng_triple,
 )
 from scgo.utils.timing_report import (
-    build_timing_payload,
-    cpu_non_relax_seconds_from_timings,
-    emit_timing_data,
+    accumulate_timing,
     ga_relax_seconds_from_timings,
-    log_timing_summary,
 )
 from scgo.utils.torchsim_policy import (
     is_ml_calculator,
 )
-from scgo.utils.validation import validate_composition
+from scgo.utils.validation import (
+    extract_fixatoms_indices,
+    validate_composition,
+    validate_in_range,
+    validate_int_bounds,
+    validate_positive,
+)
 
 logger = get_logger(__name__)
 
-
-def _picklable_atoms_copy(atoms: Atoms | None) -> Atoms | None:
-    """Return an Atoms copy safe for process-pool pickling (no calculator)."""
-    if atoms is None:
-        return None
-    copy = atoms.copy()
-    copy.calc = None
-    return copy
+_GA_CONSECUTIVE_FAILED_WAVE_ABORT: int = 2
+_GA_RETRY_DEFAULT_ACCEPTANCE_RATIO: float = 0.35
+_GA_RETRY_WINDOW: int = 5
+_GA_RETRY_RATIO_MIN: float = 0.05
+_GA_RETRY_RATIO_MAX: float = 0.95
+_GA_MIN_DELTA_ENERGY_FLOOR_EV: float = 1e-3
+_GA_MIN_DELTA_ENERGY_TOL_FRAC: float = 0.05
+_GA_MIN_DELTA_FITNESS: float = 1e-4
 
 
 def _mobile_only_copy(atoms: Atoms, n_frozen_prefix: int) -> Atoms:
     """Return only the trailing mobile atoms, dropping the frozen slab prefix.
 
     The slab is available in the worker via the cached pairing operator so it
-    does not need to be transmitted per job.  ``info`` is shallow-copied so
-    that ``confid`` (needed by ``get_new_individual``) travels with the frame.
+    does not need to be transmitted per job.  ``info`` (including nested
+    ``key_value_pairs`` and ``data``) is detached so ``confid`` travels with
+    the frame without aliasing parent tag bags.
     """
-    mobile = atoms[n_frozen_prefix:].copy()
+    mobile = atoms[n_frozen_prefix:]
+    mobile.info = atoms.info
+    detach_atoms_info(mobile)
     mobile.calc = None
-    mobile.info = dict(atoms.info)
     return mobile
 
 
@@ -174,25 +253,9 @@ def _reconstruct_full_frame(mobile: Atoms, slab: Atoms) -> Atoms:
     return full
 
 
-def _picklable_fragment_templates(
-    templates: AdsorbateFragmentInput | None,
-) -> list[Atoms] | None:
-    if templates is None:
-        return None
-    if isinstance(templates, Atoms):
-        copied = _picklable_atoms_copy(templates)
-        return [copied] if copied is not None else None
-    out: list[Atoms] = []
-    for frag in templates:
-        copied = _picklable_atoms_copy(frag)
-        if copied is not None:
-            out.append(copied)
-    return out or None
-
-
 @dataclass(frozen=True)
 class OffspringBuildContext:
-    """Picklable snapshot of per-generation offspring build inputs."""
+    """Picklable snapshot of static offspring build inputs."""
 
     atoms_template: Atoms
     n_to_optimize: int
@@ -205,31 +268,105 @@ class OffspringBuildContext:
     slab_for_pairing: Atoms | None
     surface_normal_axis: int
     adsorbate_definition: AdsorbateDefinition | None
-    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor | None
-    allow_cluster_fragmentation: bool
-    allow_adsorbate_surface_detachment: bool
-    enforce_adsorbate_subgraph_integrity: bool
+    validation: StructureValidationPolicy
     freeze_adsorbate_internal_geometry: bool
     adsorbate_fragment_templates: list[Atoms] | None
     surface_config: SurfaceSystemConfig | None
-    adaptive_config: dict[str, Any]
-    current_mutation_probability: float
     operators_list: list
     name_map: dict[str, int]
-    operators_epoch: int
-    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None
+    fast_prefilter_enabled: bool = True
+    freeze_core_geometry: bool = False
+    reference_core_positions: np.ndarray | None = None
+
+
+def _resolve_frozen_core_template(
+    *,
+    reference_core: Atoms | None,
+    adsorbate_definition: AdsorbateDefinition | None,
+    surface_mode: bool,
+    surface_config: SurfaceSystemConfig | None,
+    slab_ref: Atoms | None,
+    n_slab: int,
+    blmin: dict,
+    vacuum: float,
+    rng: np.random.Generator,
+    active_relaxer: TorchSimBatchRelaxer | AseBatchRelaxer,
+) -> Atoms:
+    """Resolve and validate the canonical frozen nanoparticle core ``Atoms`` (length ``n_core``)."""
+
+    def _relax_bare_core_ga(core_symbols: list[str]) -> tuple[float, Atoms]:
+        if surface_mode:
+            if slab_ref is None or surface_config is None:
+                raise SCGOValidationError(
+                    "freeze_core_geometry=True in surface mode requires slab_ref and surface_config."
+                )
+            bare_seed = create_deposited_cluster(
+                core_symbols,
+                slab_ref,
+                blmin,
+                rng,
+                surface_config,
+                adsorbate_definition=None,
+                verbosity=0,
+            )
+            if bare_seed is None:
+                raise SCGORuntimeError(
+                    "freeze_core_geometry=True could not deposit an initial bare core seed."
+                )
+            prepared_bare = prepare_atoms_for_local_relax(
+                bare_seed,
+                surface_mode=True,
+                surface_config=surface_config,
+                n_slab=n_slab,
+                freeze_adsorbate_internal_geometry=False,
+                adsorbate_definition=None,
+                adsorbate_fragment_templates=None,
+            )
+            [(e_bare, relaxed_bare)] = active_relaxer.relax_batch([prepared_bare])
+            return float(e_bare), copy_atoms(relaxed_bare[n_slab:])
+
+        bare_gas = reorder_cluster_to_composition(
+            create_initial_cluster(core_symbols, vacuum=vacuum, rng=rng, verbosity=0),
+            core_symbols,
+        )
+        [(e_gas, relaxed_gas)] = active_relaxer.relax_batch([bare_gas])
+        return float(e_gas), reorder_cluster_to_composition(relaxed_gas, core_symbols)
+
+    core = resolve_frozen_core_template(
+        reference_core=reference_core,
+        adsorbate_definition=adsorbate_definition,
+        surface_mode=surface_mode,
+        slab_ref=slab_ref,
+        relax_bare_core=_relax_bare_core_ga,
+    )
+    if core is None:
+        raise SCGORuntimeError(
+            "freeze_core_geometry=True did not return a core template."
+        )
+    return core
 
 
 _OFFSPRING_WORKER_STATE: dict[str, Any] = {}
 
 
+def _structural_pairing(pairing: Any) -> Any:
+    """Unwrap opportunistic fragment wrapper to the cut-and-splice operator."""
+    if isinstance(pairing, FragmentThenStructuralPairing):
+        return pairing.structural
+    return pairing
+
+
 def _reseed_pairing_rng(pairing: Any, rng: np.random.Generator) -> None:
-    if isinstance(pairing, DualCutAndSplicePairing):
+    if isinstance(pairing, FragmentThenStructuralPairing):
+        pairing.fragment.rng = create_child_rng(rng)
+        _reseed_pairing_rng(pairing.structural, rng)
+        return
+    if isinstance(pairing, DualSymmetricPairing):
         pairing.rng = create_child_rng(rng)
         pairing.primary.rng = create_child_rng(rng)
-        pairing.exploratory.rng = create_child_rng(rng)
+        pairing.secondary.rng = create_child_rng(rng)
         return
-    if isinstance(pairing, CutAndSplicePairing):
+    if isinstance(pairing, (CutAndSplicePairing, SymmetricCorePairing)):
         pairing.rng = create_child_rng(rng)
 
 
@@ -244,14 +381,23 @@ def _load_offspring_worker_state(ctx: OffspringBuildContext) -> None:
         system_type=ctx.system_type,
         composition=ctx.composition,
         adsorbate_definition=ctx.adsorbate_definition,
+        surface_normal_axis=ctx.surface_normal_axis,
+        blmin=ctx.blmin,
+        connectivity_factor=ctx.validation.connectivity_factor,
+        target_point_group=ctx.validation.target_point_group,
+        symmetry_tol=ctx.validation.symmetry_tol,
+        symmetry_rmsd_max=ctx.validation.symmetry_rmsd_max,
+        freeze_core_geometry=ctx.freeze_core_geometry,
+        allow_cluster_fragmentation=ctx.validation.allow_cluster_fragmentation,
     )
-    _OFFSPRING_WORKER_STATE["operators_epoch"] = ctx.operators_epoch
+    _OFFSPRING_WORKER_STATE["operators_epoch"] = -1
     _OFFSPRING_WORKER_STATE["pairing"] = pairing
     _OFFSPRING_WORKER_STATE["operators"] = copy.deepcopy(ctx.operators_list)
     _OFFSPRING_WORKER_STATE["name_map"] = dict(ctx.name_map)
-    # The full static context is retained so per-job payloads (which only carry
-    # the dynamic adaptive_config / mutation probability / epoch) can resolve
-    # the static pairing/operator inputs without being re-pickled each job.
+    _OFFSPRING_WORKER_STATE["index_to_name"] = {
+        idx: name for name, idx in ctx.name_map.items()
+    }
+    _OFFSPRING_WORKER_STATE.pop("mutation_weights", None)
     _OFFSPRING_WORKER_STATE["static_ctx"] = ctx
 
 
@@ -261,7 +407,10 @@ def _offspring_worker_bootstrap_init(ctx: OffspringBuildContext) -> None:
 
 
 def _ensure_offspring_worker_state(ctx: OffspringBuildContext) -> None:
-    if _OFFSPRING_WORKER_STATE.get("operators_epoch") != ctx.operators_epoch:
+    if (
+        "pairing" not in _OFFSPRING_WORKER_STATE
+        or _OFFSPRING_WORKER_STATE.get("static_ctx") is not ctx
+    ):
         _load_offspring_worker_state(ctx)
 
 
@@ -273,29 +422,44 @@ def _offspring_worker_init() -> None:
 
 
 def _pairing_slab(pairing: Any) -> Atoms | None:
-    """Return the slab held by the (possibly dual) pairing operator."""
-    if isinstance(pairing, DualCutAndSplicePairing):
-        return pairing.primary.slab if len(pairing.primary.slab) > 0 else None
+    """Return the slab held by the pairing operator."""
+    pairing = _structural_pairing(pairing)
     if isinstance(pairing, CutAndSplicePairing):
         return pairing.slab if len(pairing.slab) > 0 else None
     return None
 
 
 def _pairing_last_attempt_count(pairing: Any) -> int:
-    """Return the inner cut-config attempt count from the last cross() call.
+    """Cuts tested by the last ``cross`` call, including a dual-pairing fallback."""
+    return int(getattr(pairing, "last_attempt_count", 0))
 
-    ``CutAndSplicePairing.last_attempt_count`` tracks how many (outer × cut)
-    combinations were tested.  For ``DualCutAndSplicePairing`` the active
-    variant's count is returned (max of both, since only one ran).
-    """
-    if isinstance(pairing, DualCutAndSplicePairing):
-        return max(
-            pairing.primary.last_attempt_count,
-            pairing.exploratory.last_attempt_count,
+
+def _enforce_cand_frozen_geometries(
+    cand: Atoms,
+    *,
+    n_slab: int,
+    surface_mode: bool,
+    freeze_core_geometry: bool,
+    reference_core_positions: np.ndarray | None,
+    freeze_adsorbate_internal_geometry: bool,
+    adsorbate_definition: AdsorbateDefinition | None,
+    adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+) -> None:
+    """Apply frozen-core frame restoration and frozen-adsorbate internal constraints."""
+    if freeze_core_geometry and reference_core_positions is not None:
+        _restore_frozen_core_frame(
+            cand,
+            n_slab=n_slab,
+            reference_core_positions=reference_core_positions,
+            surface_mode=surface_mode,
         )
-    if isinstance(pairing, CutAndSplicePairing):
-        return pairing.last_attempt_count
-    return 0
+    if freeze_adsorbate_internal_geometry:
+        enforce_frozen_adsorbate_geometry(
+            cand,
+            n_slab=n_slab,
+            adsorbate_definition=adsorbate_definition,
+            fragment_templates=adsorbate_fragment_templates,
+        )
 
 
 def _build_offspring_worker(
@@ -317,20 +481,35 @@ def _build_offspring_worker(
     ctx: OffspringBuildContext = _OFFSPRING_WORKER_STATE["static_ctx"]
     pairing_rng, operator_rng, decision_rng = offspring_rng_triple(job["task_seed"])
     setup_t0 = perf_counter()
-    # Refresh the cached pairing/operators only when the generation (epoch) advances.
+    # Refresh adaptive operator params/weights once per generation (epoch) per
+    # worker without rebuilding static pairing or deep-copying operators_list.
     if _OFFSPRING_WORKER_STATE.get("operators_epoch") != job["operators_epoch"]:
-        _load_offspring_worker_state(ctx)
+        _OFFSPRING_WORKER_STATE["operators_epoch"] = job["operators_epoch"]
+        _OFFSPRING_WORKER_STATE.pop("mutation_weights", None)
     local_pairing = _OFFSPRING_WORKER_STATE["pairing"]
     _reseed_pairing_rng(local_pairing, pairing_rng)
     local_ops = _OFFSPRING_WORKER_STATE["operators"]
     reseed_mutation_operator_rngs(local_ops, operator_rng)
-    local_mutations = update_mutation_weights(
-        operators_list=local_ops,
-        name_map=_OFFSPRING_WORKER_STATE["name_map"],
-        adaptive_config=job["adaptive_config"],
+    name_map = _OFFSPRING_WORKER_STATE["name_map"]
+    adaptive_config = job["adaptive_config"]
+    if _OFFSPRING_WORKER_STATE.get("mutation_weights") is None:
+        apply_adaptive_operator_params(local_ops, name_map, adaptive_config)
+        _OFFSPRING_WORKER_STATE["mutation_weights"] = compute_mutation_weights(
+            local_ops, name_map, adaptive_config
+        )
+    local_mutations = OperationSelector(
+        _OFFSPRING_WORKER_STATE["mutation_weights"],
+        local_ops,
         rng=decision_rng,
     )
+    expl_p = adaptive_config.get("exploratory_crossover_probability")
+    structural = _structural_pairing(local_pairing)
+    if expl_p is not None and isinstance(structural, CutAndSplicePairing):
+        structural.exploratory_probability = float(expl_p)
     operator_setup_s = perf_counter() - setup_t0
+    index_to_name = _OFFSPRING_WORKER_STATE["index_to_name"]
+    mutation_trials: list[str] = []
+    mutation_operator: str | None = None
 
     # Reconstruct full frames for surface runs where only mobile atoms were sent.
     if job.get("mobile_only"):
@@ -346,72 +525,147 @@ def _build_offspring_worker(
         a1_full = job["a1"]
         a2_full = job["a2"]
 
-    crossover_t0 = perf_counter()
-    child, desc = local_pairing.get_new_individual([a1_full, a2_full])
-    crossover_s = perf_counter() - crossover_t0
-    pairing_attempt_count = _pairing_last_attempt_count(local_pairing)
+    crossover_s = 0.0
+    pairing_attempt_count = 0
     mutation_s = 0.0
     mutation_applied = False
     mutation_requested = False
+    child = None
+    desc = None
 
-    def _prefilter_reject(*, applied: bool, requested: bool) -> dict[str, Any]:
-        return {
+    def _outcome(
+        outcome_child: Atoms | None,
+        outcome_desc: str | None,
+        failure_reason: str | None,
+        *,
+        applied: bool,
+        requested: bool,
+        validation_error: str | None = None,
+    ) -> dict[str, Any]:
+        result = {
             "index": job["index"],
-            "child": None,
-            "desc": desc,
-            "failure_reason": "too_close_prefilter",
+            "child": outcome_child,
+            "desc": outcome_desc,
+            "failure_reason": failure_reason,
             "mutation_applied": applied,
             "mutation_requested": requested,
             "operator_setup_s": operator_setup_s,
             "crossover_s": crossover_s,
             "mutation_s": mutation_s,
             "pairing_attempt_count": pairing_attempt_count,
+            "mutation_trials": mutation_trials,
+            "mutation_operator": mutation_operator,
         }
+        if validation_error is not None:
+            result["validation_error"] = validation_error
+        return result
 
-    if child is None:
-        return {
-            "index": job["index"],
-            "child": None,
-            "desc": None,
-            "failure_reason": "pairing_failed",
-            "mutation_applied": False,
-            "mutation_requested": False,
-            "operator_setup_s": operator_setup_s,
-            "crossover_s": crossover_s,
-            "mutation_s": mutation_s,
-            "pairing_attempt_count": pairing_attempt_count,
-        }
-    if fails_fast_geometric_prefilter(
-        child,
-        ctx.blmin,
-        n_slab=ctx.n_frozen_prefix,
-        use_mic=ctx.use_mic,
-    ):
-        return _prefilter_reject(applied=False, requested=False)
-    mutation_requested = bool(
-        decision_rng.random() < job["current_mutation_probability"]
-    )
-    if mutation_requested:
+    def _enforce_frozen_geometries(cand: Atoms) -> None:
+        _enforce_cand_frozen_geometries(
+            cand,
+            n_slab=ctx.n_slab,
+            surface_mode=uses_surface(ctx.system_type),
+            freeze_core_geometry=ctx.freeze_core_geometry,
+            reference_core_positions=ctx.reference_core_positions,
+            freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
+            adsorbate_definition=ctx.adsorbate_definition,
+            adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
+        )
+
+    def _fails_prefilter(cand: Atoms) -> bool:
+        return ctx.fast_prefilter_enabled and fails_fast_geometric_prefilter(
+            cand, ctx.blmin, n_slab=ctx.n_frozen_prefix, use_mic=ctx.use_mic
+        )
+
+    forced_mutation_only = bool(job.get("forced_mutation_only", False))
+    if job.get("mutation_only") or forced_mutation_only:
+        parent_confid = a1_full.info.get("confid")
+        child = copy_atoms(a1_full)
+        child.calc = None
+        mutation_requested = True
         mutation_t0 = perf_counter()
-        mutated = local_mutations.get_operator().mutate(child)
+        if forced_mutation_only:
+            mutated, mutation_trials = draw_successful_mutation(
+                local_mutations, child, index_to_name
+            )
+            if mutated is None:
+                mutated, fallback_trials = apply_unary_exploration(
+                    local_ops, name_map, child, decision_rng
+                )
+                mutation_trials = [*mutation_trials, *fallback_trials]
+        else:
+            mutated, mutation_trials = apply_unary_exploration(
+                local_ops, name_map, child, decision_rng
+            )
         mutation_s = perf_counter() - mutation_t0
         if mutated is not None:
             child = mutated
+            strip_parent_db_tags(child, parent_confid=parent_confid)
             mutation_applied = True
-            if fails_fast_geometric_prefilter(
-                child,
-                ctx.blmin,
-                n_slab=ctx.n_frozen_prefix,
-                use_mic=ctx.use_mic,
-            ):
-                return _prefilter_reject(applied=True, requested=True)
-    if ctx.freeze_adsorbate_internal_geometry:
-        enforce_frozen_adsorbate_geometry(
-            child,
-            n_slab=ctx.n_slab,
-            adsorbate_definition=ctx.adsorbate_definition,
-            fragment_templates=ctx.adsorbate_fragment_templates,
+            mutation_operator = mutation_trials[-1]
+            desc = f"mutation: {mutation_operator}"
+        elif forced_mutation_only:
+            return _outcome(
+                None, None, "mutation_failed", applied=False, requested=True
+            )
+        else:
+            # A failed twist or kick falls through to ordinary crossover.
+            child = None
+            mutation_trials = []
+            mutation_requested = False
+    crossover_prefiltered = False
+    if child is None:
+        crossover_t0 = perf_counter()
+        child, desc = local_pairing.get_new_individual([a1_full, a2_full])
+        crossover_s = perf_counter() - crossover_t0
+        pairing_attempt_count = _pairing_last_attempt_count(local_pairing)
+        if child is not None:
+            creator = local_pairing
+            if isinstance(local_pairing, FragmentThenStructuralPairing):
+                creator = (
+                    local_pairing.fragment
+                    if isinstance(desc, str)
+                    and desc.startswith("pairing: symmetry_fragment")
+                    else local_pairing.structural
+                )
+            child = preserve_mutant_symmetry(child, creator=creator)
+            if child is not None and not exact_operator_child_ok(creator, child):
+                child = None
+        if child is None:
+            return _outcome(
+                None, None, "pairing_failed", applied=False, requested=False
+            )
+        _enforce_frozen_geometries(child)
+        if _fails_prefilter(child):
+            return _outcome(
+                None, desc, "too_close_prefilter", applied=False, requested=False
+            )
+        crossover_prefiltered = True
+        mutation_requested = bool(
+            decision_rng.random() < job["current_mutation_probability"]
         )
+        if mutation_requested:
+            mutation_t0 = perf_counter()
+            mutated, mutation_trials = draw_successful_mutation(
+                local_mutations,
+                child,
+                index_to_name,
+            )
+            mutation_s = perf_counter() - mutation_t0
+            if mutated is not None:
+                child = mutated
+                mutation_applied = True
+                mutation_operator = mutation_trials[-1]
+    if mutation_applied or not crossover_prefiltered:
+        _enforce_frozen_geometries(child)
+        if _fails_prefilter(child):
+            return _outcome(
+                None,
+                desc,
+                "too_close_prefilter",
+                applied=mutation_applied,
+                requested=mutation_requested,
+            )
     maybe_apply_mobile_core_ads_tags(
         child,
         ctx.n_slab,
@@ -422,7 +676,7 @@ def _build_offspring_worker(
     # Post-operator atom-count + stoichiometry guard (covers crossover + mutation).
     # Use the reconstructed full frame so the length check is against the full
     # slab+mobile count, not the mobile-only payload length.
-    _assert_offspring_integrity(child, a1_full)
+    assert_offspring_integrity(child, a1_full)
     try:
         # Pre-relax geometric screen (raw frame); eligibility is decided post-relax
         # via validate_structure_for_ga_storage after canonicalization.
@@ -432,55 +686,51 @@ def _build_offspring_worker(
             surface_config=ctx.surface_config,
             n_slab=ctx.n_slab,
             adsorbate_definition=ctx.adsorbate_definition,
-            connectivity_factor=ctx.connectivity_factor,
-            cluster_adsorbate_config=ctx.cluster_adsorbate_config,
-            allow_cluster_fragmentation=ctx.allow_cluster_fragmentation,
-            allow_adsorbate_surface_detachment=ctx.allow_adsorbate_surface_detachment,
-            enforce_adsorbate_subgraph_integrity=ctx.enforce_adsorbate_subgraph_integrity,
+            validation=ctx.validation,
         )
     except (ValueError, SCGOValidationError) as exc:
-        return {
-            "index": job["index"],
-            "child": None,
-            "desc": desc,
-            "failure_reason": "validation_failed",
-            "validation_error": str(exc),
-            "mutation_applied": mutation_applied,
-            "mutation_requested": mutation_requested,
-            "operator_setup_s": operator_setup_s,
-            "crossover_s": crossover_s,
-            "mutation_s": mutation_s,
-            "pairing_attempt_count": pairing_attempt_count,
-        }
-    return {
-        "index": job["index"],
-        "child": child,
-        "desc": desc,
-        "failure_reason": None,
-        "mutation_applied": mutation_applied,
-        "mutation_requested": mutation_requested,
-        "operator_setup_s": operator_setup_s,
-        "crossover_s": crossover_s,
-        "mutation_s": mutation_s,
-        "pairing_attempt_count": pairing_attempt_count,
-    }
+        return _outcome(
+            None,
+            desc,
+            "validation_failed",
+            applied=mutation_applied,
+            requested=mutation_requested,
+            validation_error=str(exc),
+        )
+    return _outcome(
+        child,
+        desc,
+        None,
+        applied=mutation_applied,
+        requested=mutation_requested,
+    )
 
 
 def _record_relax_batch_steps(
-    relaxer: TorchSimBatchRelaxer,
+    relaxer: TorchSimBatchRelaxer | AseBatchRelaxer,
     profiling: dict[str, float] | None,
     counters: dict[str, int] | None,
     n_structures: int,
+    *,
+    steps_override: list[int] | None = None,
 ) -> None:
-    steps_list = getattr(relaxer, "last_batch_relax_steps", None) or []
+    steps_list = (
+        list(steps_override)
+        if steps_override is not None
+        else list(getattr(relaxer, "last_batch_relax_steps", None) or [])
+    )
     if not steps_list or profiling is None:
         return
-    step_val = steps_list[0]
-    profiling["relax_steps_sum"] = profiling.get("relax_steps_sum", 0.0) + float(
-        step_val * n_structures
-    )
+    if len(steps_list) == n_structures:
+        steps_sum = float(sum(float(s) for s in steps_list))
+        steps_max = float(max(float(s) for s in steps_list))
+    else:
+        step_val = float(steps_list[0])
+        steps_sum = step_val * n_structures
+        steps_max = step_val
+    profiling["relax_steps_sum"] = profiling.get("relax_steps_sum", 0.0) + steps_sum
     profiling["relax_steps_max"] = max(
-        float(profiling.get("relax_steps_max", 0.0)), float(step_val)
+        float(profiling.get("relax_steps_max", 0.0)), steps_max
     )
     if counters is not None:
         counters["relax_batches"] = counters.get("relax_batches", 0) + 1
@@ -491,7 +741,7 @@ def _record_relax_batch_steps(
 
 @dataclass(frozen=True)
 class GAWriteContext:
-    """Tunneled context for :func:`_write_relaxed_candidate`."""
+    """Tunneled context for ``_write_relaxed_candidate``."""
 
     n_slab: int
     n_frozen_prefix: int
@@ -500,13 +750,138 @@ class GAWriteContext:
     system_type: SystemType
     surface_mode: bool
     surface_config: SurfaceSystemConfig | None
-    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor | None
-    allow_cluster_fragmentation: bool
-    allow_adsorbate_surface_detachment: bool
-    enforce_adsorbate_subgraph_integrity: bool
+    validation: StructureValidationPolicy
+    static_metadata_extras: dict[str, Any]
+    static_fix_atoms_indices: list[int]
+    static_fix_bond_lengths_pairs: list[list[int]] | None = None
     freeze_adsorbate_internal_geometry: bool = False
+    freeze_core_geometry: bool = False
     adsorbate_fragment_templates: AdsorbateFragmentInput | None = None
-    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None
+    fitness_strategy: str = "low_energy"
+    diversity_scorer: Any | None = None
+
+
+def _precompute_static_constraint_lists(
+    *,
+    surface_mode: bool,
+    surface_config: SurfaceSystemConfig | None,
+    n_slab: int,
+    freeze_core_geometry: bool,
+    freeze_adsorbate_internal_geometry: bool,
+    adsorbate_definition: AdsorbateDefinition | None,
+    adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+) -> tuple[list[int], list[list[int]] | None]:
+    """Precompute run-invariant FixAtoms indices and static FixBondLengths pairs."""
+    eff_n_slab = int(n_slab) if surface_mode else 0
+    fixed_set: set[int] = set()
+    if (
+        surface_mode
+        and surface_config is not None
+        and eff_n_slab > 0
+        and len(surface_config.slab) == eff_n_slab
+    ):
+        slab_probe = surface_config.slab.copy()
+        attach_slab_constraints_from_surface_config(slab_probe, surface_config)
+        fixed_set.update(extract_fixatoms_indices(slab_probe))
+    if freeze_core_geometry and adsorbate_definition is not None:
+        n_core = len(adsorbate_definition.core_symbols)
+        fixed_set.update(range(eff_n_slab, eff_n_slab + n_core))
+    static_fix_atoms = sorted(fixed_set)
+
+    if not freeze_adsorbate_internal_geometry or adsorbate_definition is None:
+        return static_fix_atoms, []
+
+    raw_lengths = adsorbate_definition.effective_fragment_lengths
+    if not raw_lengths:
+        return static_fix_atoms, []
+    fragment_lengths = parse_positive_fragment_lengths(raw_lengths)
+    templates = normalize_adsorbate_fragment_templates(
+        adsorbate_fragment_templates, copy=False
+    )
+
+    pairs: list[list[int]] = []
+    cursor = eff_n_slab + len(adsorbate_definition.core_symbols)
+    for frag_idx, frag_len in enumerate(fragment_lengths):
+        if frag_len == 2:
+            pairs.append([cursor, cursor + 1])
+        elif frag_len >= 3:
+            if (
+                templates is None
+                or len(templates) != len(fragment_lengths)
+                or len(templates[frag_idx]) != frag_len
+            ):
+                return static_fix_atoms, None
+            for a, b in _independent_distance_pairs_for_fragment(
+                templates[frag_idx].get_positions(), cursor
+            ):
+                pairs.append([int(min(a, b)), int(max(a, b))])
+        cursor += frag_len
+    return static_fix_atoms, pairs
+
+
+def _build_ga_write_context(
+    *,
+    n_slab: int = 0,
+    n_frozen_prefix: int = 0,
+    composition: list[str] | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    system_type: SystemType = "gas_cluster",
+    surface_mode: bool | None = None,
+    surface_config: SurfaceSystemConfig | None = None,
+    validation: StructureValidationPolicy,
+    freeze_adsorbate_internal_geometry: bool = False,
+    freeze_core_geometry: bool = False,
+    adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
+    fitness_strategy: str = "low_energy",
+    diversity_scorer: Any | None = None,
+) -> GAWriteContext:
+    """Build a reusable :class:`GAWriteContext` with hoisted static metadata and constraints."""
+    eff_surface_mode = (
+        uses_surface(system_type) if surface_mode is None else bool(surface_mode)
+    )
+    comp_meta = list(composition) if composition is not None else []
+    static_meta = ga_run_metadata_extras(
+        surface_config,
+        n_slab,
+        system_type,
+        comp_meta,
+        adsorbate_definition=adsorbate_definition,
+    )
+    static_fix_atoms, static_fix_bonds = _precompute_static_constraint_lists(
+        surface_mode=eff_surface_mode,
+        surface_config=surface_config,
+        n_slab=n_slab,
+        freeze_core_geometry=freeze_core_geometry,
+        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        adsorbate_definition=adsorbate_definition,
+        adsorbate_fragment_templates=adsorbate_fragment_templates,
+    )
+    n_slab_deposit = resolve_validation_n_slab_deposit(
+        system_type, surface_config=surface_config, n_fixed=n_frozen_prefix
+    )
+    eff_validation = (
+        replace(validation, n_slab_deposit=n_slab_deposit)
+        if n_slab_deposit is not None
+        else validation
+    )
+    return GAWriteContext(
+        n_slab=n_slab,
+        n_frozen_prefix=n_frozen_prefix,
+        composition=composition,
+        adsorbate_definition=adsorbate_definition,
+        system_type=system_type,
+        surface_mode=eff_surface_mode,
+        surface_config=surface_config,
+        validation=eff_validation,
+        static_metadata_extras=static_meta,
+        static_fix_atoms_indices=static_fix_atoms,
+        static_fix_bond_lengths_pairs=static_fix_bonds,
+        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        freeze_core_geometry=freeze_core_geometry,
+        adsorbate_fragment_templates=adsorbate_fragment_templates,
+        fitness_strategy=fitness_strategy,
+        diversity_scorer=diversity_scorer,
+    )
 
 
 def _write_relaxed_candidate(
@@ -526,7 +901,52 @@ def _write_relaxed_candidate(
     """
     original.set_cell(relaxed.get_cell(), scale_atoms=False)
     original.set_pbc(relaxed.get_pbc())
-    original.set_positions(relaxed.get_positions())
+    relaxed_pos = relaxed.get_positions()
+    original.set_positions(relaxed_pos, apply_constraint=False)
+
+    raw_forces: np.ndarray | None = None
+    original.arrays.pop("forces", None)
+    energy_val = float(energy)
+    energy_finite = bool(math.isfinite(energy_val))
+    energy_bad = is_penalty_energy(energy_val)
+    pos_finite = bool(np.all(np.isfinite(relaxed_pos)))
+    non_finite_reason: str | None = None
+    if energy_bad or not pos_finite:
+        non_finite_reason = (
+            "non-finite relaxation energy"
+            if not energy_finite
+            else "penalty relaxation energy"
+            if energy_bad
+            else "non-finite relaxed positions"
+        )
+        logger.warning(
+            "Rejecting relaxed candidate (%s; energy=%r); stamping penalty raw_score",
+            non_finite_reason,
+            energy,
+        )
+        relaxed_tags = {
+            k: v
+            for k, v in (get_tags(relaxed) or {}).items()
+            if k not in ("potential_energy", "raw_score")
+        }
+        if relaxed_tags:
+            set_tags(original, **relaxed_tags)
+        kvp_orig = original.info.get("key_value_pairs")
+        if isinstance(kvp_orig, dict):
+            kvp_orig.pop("potential_energy", None)
+            kvp_orig.pop("raw_score", None)
+        # ASE DataConnection.add_relaxed_step asserts 'raw_score' in key_value_pairs,
+        # so stamp finite penalty raw_score while omitting potential_energy and calc.
+        set_tags(
+            original, raw_score=-PENALTY_ENERGY, non_finite_energy=not energy_finite
+        )
+    else:
+        raw_forces = _extract_cached_forces(relaxed, prefer_constrained=False)
+        # Energy tags before validate so PG tags are not overwritten by stale ones.
+        merged_tags = dict(get_tags(relaxed) or {})
+        merged_tags["potential_energy"] = energy
+        merged_tags["raw_score"] = -energy
+        set_tags(original, **merged_tags)
 
     if ctx.composition is not None:
         maybe_apply_mobile_core_ads_tags(
@@ -536,250 +956,289 @@ def _write_relaxed_candidate(
             ctx.adsorbate_definition,
             ctx.system_type,
         )
-    validation_error = validate_structure_for_ga_storage(
-        original,
-        surface_mode=ctx.surface_mode,
-        n_slab=ctx.n_slab,
-        n_slab_deposit=(
-            ctx.n_frozen_prefix
-            if get_system_policy(ctx.system_type).slab_is_search_target
-            else None
-        ),
-        system_type=ctx.system_type,
-        surface_config=ctx.surface_config,
-        adsorbate_definition=ctx.adsorbate_definition,
-        connectivity_factor=ctx.connectivity_factor,
-        cluster_adsorbate_config=ctx.cluster_adsorbate_config,
-        allow_cluster_fragmentation=ctx.allow_cluster_fragmentation,
-        allow_adsorbate_surface_detachment=ctx.allow_adsorbate_surface_detachment,
-        enforce_adsorbate_subgraph_integrity=ctx.enforce_adsorbate_subgraph_integrity,
+    if relaxed.constraints:
+        # ASE DB cannot round-trip PointGroupProjection; relaxers re-attach it.
+        kept = [
+            c for c in relaxed.constraints if not isinstance(c, PointGroupProjection)
+        ]
+        original.set_constraint(copy.deepcopy(kept) if kept else [])
+
+    validation_error = (
+        non_finite_reason
+        if non_finite_reason is not None
+        else validate_structure_for_ga_storage(
+            original,
+            surface_mode=ctx.surface_mode,
+            n_slab=ctx.n_slab,
+            system_type=ctx.system_type,
+            surface_config=ctx.surface_config,
+            adsorbate_definition=ctx.adsorbate_definition,
+            validation=ctx.validation,
+            preserve_frame=ctx.freeze_core_geometry,
+        )
     )
-
-    if "forces" in relaxed.arrays:
-        original.arrays["forces"] = relaxed.arrays["forces"].copy()
-
-    set_tags(
-        original,
-        **(get_tags(relaxed) or {"potential_energy": energy, "raw_score": -energy}),
+    constraint_lists = extract_constraint_index_lists(relaxed)
+    fix_atoms_indices = (
+        constraint_lists["fix_atoms_indices"] or ctx.static_fix_atoms_indices
+    )
+    fix_bond_lengths_pairs = constraint_lists["fix_bond_lengths_pairs"]
+    if not fix_bond_lengths_pairs:
+        if ctx.static_fix_bond_lengths_pairs is not None:
+            fix_bond_lengths_pairs = ctx.static_fix_bond_lengths_pairs
+        elif (
+            ctx.freeze_adsorbate_internal_geometry
+            and pos_finite
+            and validation_error is None
+        ):
+            fix_bond_lengths_pairs = [
+                [int(min(a, b)), int(max(a, b))]
+                for a, b in compute_adsorbate_internal_bond_pairs(
+                    original,
+                    n_slab=(ctx.n_slab if ctx.surface_mode else 0),
+                    adsorbate_definition=ctx.adsorbate_definition,
+                )
+            ]
+    eff_generation = (
+        generation
+        if generation is not None
+        else get_tag(original, "generation", default=None)
     )
     set_tags(
         original,
         ga_eligible=(validation_error is None),
+        **({"ga_ineligible_reason": validation_error} if validation_error else {}),
+        generation=eff_generation,
+        run_id=run_id,
+        **ctx.static_metadata_extras,
+        fix_atoms_indices_json=[int(i) for i in fix_atoms_indices],
+        fix_bond_lengths_pairs_json=[
+            [int(a), int(b)] for a, b in fix_bond_lengths_pairs
+        ],
     )
-    if validation_error is not None:
-        set_tags(
-            original,
-            ga_ineligible_reason=validation_error,
+
+    if non_finite_reason is not None:
+        fitness = -PENALTY_ENERGY
+        original.calc = None
+    else:
+        fitness = calculate_fitness(
+            energy=energy,
+            atoms=original,
+            strategy=ctx.fitness_strategy,
+            diversity_scorer=ctx.diversity_scorer,
         )
-
-    comp_meta = list(ctx.composition) if ctx.composition is not None else []
-    constraint_lists = extract_constraint_index_lists(relaxed)
-    fix_atoms_indices = constraint_lists["fix_atoms_indices"]
-    fix_bond_lengths_pairs = constraint_lists["fix_bond_lengths_pairs"]
-    if not fix_atoms_indices and not fix_bond_lengths_pairs and ctx.surface_mode:
-        try:
-            derived = prepare_atoms_for_local_relax(
-                original,
-                surface_mode=ctx.surface_mode,
-                surface_config=ctx.surface_config,
-                n_slab=ctx.n_slab,
-                freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
-                adsorbate_definition=ctx.adsorbate_definition,
-                adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
-            )
-            derived_lists = extract_constraint_index_lists(derived)
-            fix_atoms_indices = derived_lists["fix_atoms_indices"]
-            fix_bond_lengths_pairs = derived_lists["fix_bond_lengths_pairs"]
-        except SCGOValidationError:
-            logger.warning(
-                "Could not derive constraint index lists from context; "
-                "storing only the constraints found on the relaxed structure"
-            )
-    extra = ga_run_metadata_extras(
-        ctx.surface_config,
-        ctx.n_slab,
-        ctx.system_type,
-        comp_meta,
-        adsorbate_definition=ctx.adsorbate_definition,
-        fix_atoms_indices=fix_atoms_indices,
-        fix_bond_lengths_pairs=fix_bond_lengths_pairs,
-    )
-    if generation is not None:
-        set_tags(
-            original,
-            generation=generation,
-            run_id=run_id,
-            **extra,
+        has_forces = raw_forces is not None and bool(np.all(np.isfinite(raw_forces)))
+        original.calc = (
+            SinglePointCalculator(original, energy=energy, forces=raw_forces)
+            if has_forces
+            else SinglePointCalculator(original, energy=energy)
         )
-    elif run_id is not None:
-        set_tags(original, run_id=run_id, **extra)
-
-    # Root-cause fix: the unrelaxed ``original`` carried no constraints, so the
-    # native DB round-trip otherwise discards the slab FixAtoms / adsorbate
-    # FixBondLengths that relaxation enforced. Persisting them here aligns the
-    # TorchSim GA path with the basinhopping path (which writes the constrained
-    # ``a_trial`` directly). The metadata tags above are a reorder-safe backstop
-    # consumed on load.
-    if relaxed.constraints:
-        original.set_constraint(copy.deepcopy(relaxed.constraints))
-
-    original.calc = SinglePointCalculator(original, energy=energy)
+    set_fitness_in_atoms(original, fitness, ctx.fitness_strategy)
     da.add_relaxed_step(original)
     return validation_error
 
 
-_META_COLS = {"include_data": False, "columns": ["id", "mtime", "key_value_pairs"]}
+_PENDING_GAIDS_SQL = (
+    "SELECT CAST(g.value AS INTEGER) AS gaid, s.id, COALESCE(s.mtime, 0.0) "
+    "FROM systems s "
+    "JOIN number_key_values g ON g.id = s.id AND g.key = 'gaid' AND g.value IS NOT NULL "
+    "JOIN number_key_values r ON r.id = s.id AND r.key = 'relaxed' AND r.value = 0 "
+    "{run_id_join}"
+    "WHERE NOT EXISTS ("
+    "  SELECT 1 FROM number_key_values g2 "
+    "  JOIN number_key_values st ON st.id = g2.id "
+    "  WHERE g2.key = 'gaid' AND g2.value = g.value "
+    "    AND st.key IN ('relaxed', 'queued', 'extinct') AND st.value = 1"
+    ")"
+)
 
 
 def _read_candidate_batch(
     da: DataConnection,
     to_take: int | None,
+    *,
+    run_id: str | None = None,
 ) -> list[Atoms]:
-    """Read a batch of unrelaxed candidates under a single DB connection.
-
-    Uses metadata-only (no blob) indexed ``relaxed`` / ``queued`` filters to
-    build the exclusion set, then ``get_atoms`` only for the taken gaids.  This
-    avoids deserializing position / force blobs for every row on every call.
-
-    Rows without a ``gaid`` (e.g. the stoichiometry template row written at
-    database setup) are skipped. A gaid is excluded when *any* of its rows is
-    relaxed or queued, because ``add_relaxed_step`` appends a new ``relaxed=1``
-    row and leaves the original ``relaxed=0`` row in place. Up to ``to_take``
-    gaids, sorted by gaid, are returned as ``Atoms`` with ``confid`` set.
-
-    Parameters
-    ----------
-    to_take:
-        Maximum number of gaids to return.  Pass ``None`` to return all
-        pending gaids (no cap).
-    """
+    """Read up to ``to_take`` pending unrelaxed candidates under a single DB connection."""
     with da.c:
-        excluded_gaids: set[int] = set()
-        for r in da.c.select(relaxed=1, **_META_COLS):
-            gaid = getattr(r, "gaid", None)
-            if gaid is not None:
-                excluded_gaids.add(int(gaid))
-        for r in da.c.select(queued=1, **_META_COLS):
-            gaid = getattr(r, "gaid", None)
-            if gaid is not None:
-                excluded_gaids.add(int(gaid))
+        conn = getattr(da.c, "connection", None)
+        if conn is None:
+            raise SCGORuntimeError(
+                "GA DataConnection is missing an open SQLite connection"
+            )
+        rows_by_gaid: dict[int, list[tuple[float, int]]] = {}
+        run_id_join = (
+            "JOIN text_key_values rid ON rid.id = s.id "
+            "AND rid.key = 'run_id' AND rid.value = ? "
+            if run_id is not None
+            else ""
+        )
+        sql = _PENDING_GAIDS_SQL.format(run_id_join=run_id_join)
+        params: tuple[Any, ...] = (run_id,) if run_id is not None else ()
+        for gaid_i, row_id, mtime in conn.execute(sql, params).fetchall():
+            rows_by_gaid.setdefault(int(gaid_i), []).append((float(mtime), int(row_id)))
 
-        rows_by_gaid: dict[int, list] = {}
-        for r in da.c.select(relaxed=0, **_META_COLS):
-            gaid = getattr(r, "gaid", None)
-            if gaid is None:
-                continue
-            gaid_i = int(gaid)
-            if gaid_i in excluded_gaids:
-                continue
-            rows_by_gaid.setdefault(gaid_i, []).append(r)
-
-        all_gaids = sorted(rows_by_gaid.keys())
+        all_gaids = sorted(rows_by_gaid)
         gaids = all_gaids if to_take is None else all_gaids[:to_take]
         out: list[Atoms] = []
         for gaid in gaids:
-            latest = max(rows_by_gaid[gaid], key=lambda row: (row.mtime, row.id))
-            atoms = da.get_atoms(latest.id)
+            _, latest_id = max(rows_by_gaid[gaid])
+            atoms = da.get_atoms(latest_id)
             atoms.info["confid"] = gaid
             atoms.info.setdefault("data", {})
             out.append(atoms)
         return out
 
 
-def _relax_unrelaxed_candidates(
-    da: DataConnection,
-    relaxer: TorchSimBatchRelaxer,
-    *,
-    population: Population | None = None,
-    max_batch: int | None = None,
-    force: bool = False,
-    generation: int | None = None,
-    run_id: str | None = None,
-    surface_config: SurfaceSystemConfig | None = None,
-    n_slab: int = 0,
-    n_frozen_prefix: int = 0,
-    system_type: SystemType = "gas_cluster",
-    profiling: dict[str, float] | None = None,
-    counters: dict[str, int] | None = None,
-    composition: list[str] | None = None,
-    adsorbate_definition: AdsorbateDefinition | None = None,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor
-    | None = None,
-    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
-    allow_cluster_fragmentation: bool = False,
-    allow_adsorbate_surface_detachment: bool = False,
-    enforce_adsorbate_subgraph_integrity: bool = True,
-    freeze_adsorbate_internal_geometry: bool = False,
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
-) -> tuple[int, int, dict[str, int]]:
-    """Relax unrelaxed candidates in batches and commit them to the database.
+def _eligible_mutation_operator(
+    atoms: Atoms,
+    validation_error: str | None = None,
+) -> str | None:
+    """Operator to credit. Validation failures are not duplicate evidence."""
+    if validation_error is not None:
+        return None
+    operator_name = get_tag(atoms, "mutation_operator", default=None)
+    if isinstance(operator_name, str) and operator_name:
+        return operator_name
+    return None
 
-    Returns:
-        Tuple of (GA-eligible count, ineligible count, compact ineligible
-        reason counts) for this relax call.
-    """
-    # Avoid a separate get_number_of_unrelaxed_candidates call (three blob selects);
-    # _read_candidate_batch does the same three selects metadata-only.
-    batch_cap: int | None = None if (force or max_batch is None) else max_batch
 
-    # Batch read candidates under a single database connection
-    t0 = perf_counter()
-    batch = database_retry(
-        lambda: _read_candidate_batch(da, batch_cap),
-        config=PRESET_HPC,
-        operation_name="read_candidate_batch",
+def _credit_bucket(
+    stats: dict[str, dict[str, float | int]], name: str
+) -> dict[str, float | int]:
+    """Return (creating if absent) the operator-credit bucket for ``name``."""
+    return stats.setdefault(
+        name,
+        {
+            "trials": 0.0,
+            "unique": 0.0,
+            "improved": 0.0,
+            "raw_trials": 0,
+            "raw_unique": 0,
+        },
     )
-    if profiling is not None:
-        profiling["db_read_s"] = profiling.get("db_read_s", 0.0) + (perf_counter() - t0)
 
-    if not batch:
-        return (0, 0, {})
 
-    t0 = perf_counter()
-    surface_mode = uses_surface(system_type)
-    relaxed_results = relaxer.relax_batch(
-        [
-            prepare_atoms_for_local_relax(
-                cand,
-                surface_mode=surface_mode,
-                surface_config=surface_config,
-                n_slab=n_slab,
-                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                adsorbate_definition=adsorbate_definition,
-                adsorbate_fragment_templates=adsorbate_fragment_templates,
+def _merge_counts(dst: dict[str, int], src: dict[str, int]) -> None:
+    """Accumulate integer counts from ``src`` into ``dst`` in-place."""
+    for key, count in src.items():
+        dst[key] = dst.get(key, 0) + count
+
+
+def _credit_unique_operators(
+    eligible: list[Atoms],
+    population: Population,
+    stats: dict[str, dict[str, float | int]],
+) -> None:
+    """Credit relaxed mutants that entered the population (novel isomers + energy improvements)."""
+    pop_members = {
+        member.info.get("confid"): member
+        for member in population.pop
+        if member.info.get("confid") is not None
+    }
+    best_confid = (
+        population.pop[0].info.get("confid") if len(population.pop) > 0 else None
+    )
+    for atoms in eligible:
+        name = get_tag(atoms, "mutation_operator", default=None)
+        if not isinstance(name, str) or not name:
+            continue
+        bucket = _credit_bucket(stats, name)
+        cid = atoms.info.get("confid")
+        member = pop_members.get(cid)
+        if member is not None:
+            entered_unique = bool(
+                member.info.get(
+                    "_scgo_entered_unique",
+                    int(member.info.get("looks_like", 0)) == 0,
+                )
             )
-            for cand in batch
-        ]
-    )
+            if entered_unique:
+                bucket["unique"] = float(bucket.get("unique", 0.0)) + 1.0
+                bucket["raw_unique"] = int(bucket.get("raw_unique", 0)) + 1
+            else:
+                bonus = 1.5 if (cid is not None and cid == best_confid) else 1.0
+                bucket["improved"] = float(bucket.get("improved", 0.0)) + bonus
+                bucket["unique"] = float(bucket.get("unique", 0.0)) + 0.5
+
+
+def _update_population_and_credit(
+    population: Population,
+    eligible: list[Atoms],
+    operator_credit: dict[str, dict[str, float | int]] | None,
+    profiling: dict[str, float] | None,
+) -> None:
+    """Update GA population with newly relaxed eligible structures and credit operators."""
+    t0 = perf_counter()
+    population.update(new_cand=eligible)
+    if operator_credit is not None:
+        _credit_unique_operators(eligible, population, operator_credit)
     if profiling is not None:
-        profiling["relax_batch_s"] = profiling.get("relax_batch_s", 0.0) + (
+        profiling["population_update_s"] = profiling.get("population_update_s", 0.0) + (
             perf_counter() - t0
         )
-    _record_relax_batch_steps(relaxer, profiling, counters, len(batch))
-    if len(relaxed_results) != len(batch):
-        raise SCGORuntimeError("TorchSim relaxer returned mismatched batch size")
 
-    # Batch write results under a single database connection.
-    # Structures failing validation are persisted but marked ineligible for GA
-    # evolution. Reset counters each retry so a mid-batch SQLite rollback does
-    # not double-count.
+
+def _prepare_candidates_for_relax(
+    batch: list[Atoms],
+    write_ctx: GAWriteContext,
+) -> list[Atoms]:
+    """Map DB-linked candidates to frames ready for ``relaxer.relax_batch``."""
+    return [
+        prepare_atoms_for_local_relax(
+            cand,
+            surface_mode=write_ctx.surface_mode,
+            surface_config=write_ctx.surface_config,
+            n_slab=write_ctx.n_slab,
+            freeze_adsorbate_internal_geometry=write_ctx.freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=write_ctx.freeze_core_geometry,
+            adsorbate_definition=write_ctx.adsorbate_definition,
+            adsorbate_fragment_templates=write_ctx.adsorbate_fragment_templates,
+        )
+        for cand in batch
+    ]
+
+
+def _commit_relaxed_batch(
+    da: DataConnection,
+    batch: list[Atoms],
+    relaxed_results: list[tuple[float, Atoms]],
+    *,
+    write_ctx: GAWriteContext,
+    population: Population | None = None,
+    generation: int | None = None,
+    run_id: str | None = None,
+    profiling: dict[str, float] | None = None,
+    operator_credit: dict[str, dict[str, float | int]] | None = None,
+    eligible_out: list[Atoms] | None = None,
+    is_initial: bool = False,
+) -> tuple[int, int, dict[str, int]]:
+    """Write relaxed results to the DB and optionally update the population.
+
+    Must run on the main (SQLite-owning) thread. Structures that fail validation
+    are persisted but marked ineligible for GA evolution.
+    """
+    if len(relaxed_results) != len(batch):
+        raise SCGORuntimeError(TORCHSIM_BATCH_SIZE_MISMATCH)
+
     successful_count = 0
     ineligible_count = 0
     ineligible_reasons: dict[str, int] = {}
     eligible_relaxed: list[Atoms] = []
+    relaxed_operator_names: list[str] = []
 
-    def _write_batch_under_connection():
+    def _write_batch_under_connection() -> None:
         """Write relaxed results under a single connection."""
         nonlocal \
             ineligible_count, \
             successful_count, \
             ineligible_reasons, \
-            eligible_relaxed
+            eligible_relaxed, \
+            relaxed_operator_names
         successful_count = 0
         ineligible_count = 0
         ineligible_reasons = {}
         eligible_relaxed = []
+        relaxed_operator_names = []
         with da.c:
             for idx, (original, (energy, relaxed)) in enumerate(
                 zip(batch, relaxed_results, strict=True)
@@ -789,38 +1248,23 @@ def _relax_unrelaxed_candidates(
                     original,
                     relaxed,
                     energy,
-                    GAWriteContext(
-                        n_slab=n_slab,
-                        n_frozen_prefix=n_frozen_prefix,
-                        composition=composition,
-                        adsorbate_definition=adsorbate_definition,
-                        system_type=system_type,
-                        surface_mode=surface_mode,
-                        surface_config=surface_config,
-                        connectivity_factor=connectivity_factor,
-                        cluster_adsorbate_config=cluster_adsorbate_config,
-                        allow_cluster_fragmentation=allow_cluster_fragmentation,
-                        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                        enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-                        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                        adsorbate_fragment_templates=adsorbate_fragment_templates,
-                    ),
+                    write_ctx,
                     generation=generation,
                     run_id=run_id,
                 )
+                operator_name = _eligible_mutation_operator(original, validation_error)
+                if operator_name is not None:
+                    relaxed_operator_names.append(operator_name)
                 if validation_error is not None:
                     ineligible_count += 1
                     reason = compact_ga_ineligible_reason(validation_error)
                     ineligible_reasons[reason] = ineligible_reasons.get(reason, 0) + 1
-                    label = (
-                        "Offspring" if generation is not None else "Initial candidate"
-                    )
+                    label = "Initial candidate" if is_initial else "Offspring"
                     logger.debug(
-                        "%s %d/%d failed validation after relaxation; storing "
+                        "%s %s failed validation after relaxation; storing "
                         "but excluding from GA population: %s",
                         label,
-                        idx + 1,
-                        len(batch),
+                        format_count_of(idx + 1, len(batch)),
                         validation_error,
                     )
                 else:
@@ -838,15 +1282,1430 @@ def _relax_unrelaxed_candidates(
             perf_counter() - t0
         )
 
+    if operator_credit is not None:
+        for operator_name in relaxed_operator_names:
+            bucket = _credit_bucket(operator_credit, operator_name)
+            bucket["trials"] = float(bucket.get("trials", 0.0)) + 1.0
+            bucket["raw_trials"] = int(bucket.get("raw_trials", 0)) + 1
+    if eligible_out is not None:
+        eligible_out.extend(eligible_relaxed)
     if population is not None:
-        t0 = perf_counter()
-        population.update(new_cand=eligible_relaxed)
-        if profiling is not None:
-            profiling["population_update_s"] = profiling.get(
-                "population_update_s", 0.0
-            ) + (perf_counter() - t0)
+        _update_population_and_credit(
+            population, eligible_relaxed, operator_credit, profiling
+        )
 
     return (successful_count, ineligible_count, ineligible_reasons)
+
+
+def _relax_unrelaxed_candidates(
+    da: DataConnection,
+    relaxer: TorchSimBatchRelaxer | AseBatchRelaxer,
+    *,
+    write_ctx: GAWriteContext,
+    population: Population | None = None,
+    max_batch: int | None = None,
+    generation: int | None = None,
+    run_id: str | None = None,
+    profiling: dict[str, float] | None = None,
+    counters: dict[str, int] | None = None,
+    operator_credit: dict[str, dict[str, float | int]] | None = None,
+) -> tuple[int, int, dict[str, int]]:
+    """Drain all pending unrelaxed candidates in chunks of ``max_batch``.
+
+    Performs at most one ``population.update`` across all chunks so generational
+    semantics and ``diversity_update_interval`` stay independent of chunk size.
+
+    Returns:
+        Tuple of (GA-eligible count, ineligible count, compact ineligible
+        reason counts) across all chunks drained by this call.
+    """
+    total_eligible = 0
+    total_ineligible = 0
+    total_reasons: dict[str, int] = {}
+    all_eligible_atoms: list[Atoms] = []
+
+    while True:
+        # Avoid a separate get_number_of_unrelaxed_candidates call (three blob selects);
+        # _read_candidate_batch fetches pending GAIDs with one metadata-only SQL query.
+        t0 = perf_counter()
+        batch = database_retry(
+            lambda: _read_candidate_batch(da, max_batch, run_id=run_id),
+            config=PRESET_HPC,
+            operation_name="read_candidate_batch",
+        )
+        if profiling is not None:
+            profiling["db_read_s"] = profiling.get("db_read_s", 0.0) + (
+                perf_counter() - t0
+            )
+
+        if not batch:
+            break
+
+        t0 = perf_counter()
+        prepared = _prepare_candidates_for_relax(batch, write_ctx)
+        relaxed_results = relaxer.relax_batch(prepared)
+        if profiling is not None:
+            profiling["relax_batch_s"] = profiling.get("relax_batch_s", 0.0) + (
+                perf_counter() - t0
+            )
+        _record_relax_batch_steps(relaxer, profiling, counters, len(batch))
+
+        ok, bad, reasons = _commit_relaxed_batch(
+            da,
+            batch,
+            relaxed_results,
+            write_ctx=write_ctx,
+            population=None,
+            generation=generation,
+            run_id=run_id,
+            profiling=profiling,
+            operator_credit=operator_credit,
+            eligible_out=all_eligible_atoms,
+        )
+        total_eligible += ok
+        total_ineligible += bad
+        _merge_counts(total_reasons, reasons)
+
+        if max_batch is None or len(batch) < max_batch:
+            break
+
+    if population is not None and (total_eligible > 0 or total_ineligible > 0):
+        _update_population_and_credit(
+            population, all_eligible_atoms, operator_credit, profiling
+        )
+
+    return (total_eligible, total_ineligible, total_reasons)
+
+
+@dataclass
+class _OffspringWaveState:
+    """Mutable counters shared across offspring waves within one generation."""
+
+    created: int = 0
+    attempts: int = 0
+    max_attempts: int = 0
+    n_offspring: int = 0
+    parents_exhausted: bool = False
+    parent_selection_misses: int = 0
+    max_parent_selection_misses: int = 0
+    t_parent_select_s: float = 0.0
+    t_operator_setup_s: float = 0.0
+    t_crossover_s: float = 0.0
+    t_mutation_s: float = 0.0
+    t_db_unrelaxed_s: float = 0.0
+    t_parallel_wall_s: float = 0.0
+    worker_failure_types: dict[str, int] = field(default_factory=dict)
+    retry_failure_reasons: dict[str, int] = field(default_factory=dict)
+    pairing_cuts: int = 0
+    all_job_results: list[dict[str, Any]] = field(default_factory=list)
+    total_crossover_jobs: int = 0
+    consecutive_failed_waves: int = 0
+    worker_failures_aborted: bool = False
+    pool_broken: bool = False
+    drawn_pairs: set[tuple[Any, Any]] = field(default_factory=set)
+
+    @property
+    def production_done(self) -> bool:
+        return (
+            self.created >= self.n_offspring
+            or self.attempts >= self.max_attempts
+            or self.parents_exhausted
+            or self.worker_failures_aborted
+        )
+
+
+def _build_offspring_jobs_for_wave(
+    *,
+    state: _OffspringWaveState,
+    population: Population,
+    offspring_ctx: OffspringBuildContext,
+    rng: np.random.Generator,
+    jobs_target: int,
+    generation: int,
+    adaptive_config: dict[str, Any],
+    current_mutation_probability: float,
+) -> list[dict[str, Any]]:
+    """Select parents and assemble up to ``jobs_target`` offspring job payloads."""
+    jobs: list[dict[str, Any]] = []
+    exact_target = resolve_exact_point_group(
+        offspring_ctx.system_type, offspring_ctx.validation.target_point_group
+    )
+    # Short-circuit 0-member populations immediately so get_two_candidates() does
+    # not spam DB scans, and 1-member populations straight to unary mutation.
+    if len(population.pop) == 0:
+        state.parents_exhausted = True
+        return jobs
+    single_member_wave = len(population.pop) == 1
+    # Crossing two identical frozen cores with a single rigid adsorbate moiety
+    # can only clone parent1; force unary mutation so exploration actually moves.
+    force_single_frag_unary = bool(
+        offspring_ctx.freeze_core_geometry
+        and offspring_ctx.adsorbate_definition is not None
+        and len(offspring_ctx.adsorbate_definition.effective_fragment_lengths) == 1
+    )
+    unary_fraction = float(adaptive_config.get("unary_offspring_fraction", 0.0))
+
+    for _ in range(jobs_target):
+        forced_mutation_only = force_single_frag_unary
+        if single_member_wave:
+            sole = population.pop[0]
+            candidates: tuple[Atoms, Atoms] | None = (sole, sole)
+            forced_mutation_only = True
+        else:
+            t0 = perf_counter()
+            if exact_target is not None:
+                n_core = (
+                    int(offspring_ctx.adsorbate_definition.n_core)
+                    if offspring_ctx.adsorbate_definition is not None
+                    else None
+                )
+                candidates = population.get_two_symmetric_candidates(
+                    point_group=exact_target,
+                    tol=float(offspring_ctx.validation.symmetry_tol),
+                    rmsd_max=float(offspring_ctx.validation.symmetry_rmsd_max),
+                    n_slab=offspring_ctx.n_slab,
+                    n_core=n_core,
+                    adsorbate_definition=offspring_ctx.adsorbate_definition,
+                )
+            else:
+                candidates = population.get_two_candidates(
+                    copy=False, exclude_pairs=state.drawn_pairs
+                )
+                if candidates is None and state.drawn_pairs:
+                    # All unique pairs have been tried once this generation;
+                    # start a fresh cycle so small populations can still retry
+                    # with new random cut planes / mutations.
+                    state.drawn_pairs.clear()
+                    candidates = population.get_two_candidates(
+                        copy=False, exclude_pairs=state.drawn_pairs
+                    )
+                if candidates is not None:
+                    c1 = candidates[0].info.get("confid")
+                    c2 = candidates[1].info.get("confid")
+                    if c1 is not None and c2 is not None:
+                        state.drawn_pairs.add((c1, c2))
+            state.t_parent_select_s += perf_counter() - t0
+            pop_members = population.pop
+            if candidates is None and (
+                (exact_target is None and len(pop_members) == 1)
+                or (exact_target is not None and len(pop_members) >= 1)
+            ):
+                chosen = (
+                    pop_members[0]
+                    if len(pop_members) == 1
+                    else pop_members[int(rng.integers(0, len(pop_members)))]
+                )
+                candidates = (chosen, chosen)
+                forced_mutation_only = True
+                if len(pop_members) == 1:
+                    single_member_wave = True
+        if candidates is None:
+            state.parent_selection_misses += 1
+            if state.parent_selection_misses >= state.max_parent_selection_misses:
+                logger.warning(
+                    "Generation %s: %d consecutive empty parent "
+                    "selections; ending generation early",
+                    generation,
+                    state.parent_selection_misses,
+                )
+                state.parents_exhausted = True
+                break
+            continue
+        state.parent_selection_misses = 0
+        state.attempts += 1
+        a1, a2 = candidates
+        task_seed = derive_child_seed(rng)
+        nfp = offspring_ctx.n_frozen_prefix
+        a1_job = _mobile_only_copy(a1, nfp) if nfp > 0 else copy_atoms(a1)
+        a2_job = _mobile_only_copy(a2, nfp) if nfp > 0 else copy_atoms(a2)
+        jobs.append(
+            {
+                "index": len(jobs),
+                "a1": a1_job,
+                "a2": a2_job,
+                "mobile_only": nfp > 0,
+                "mutation_only": forced_mutation_only
+                or (unary_fraction > 0.0 and float(rng.random()) < unary_fraction),
+                "forced_mutation_only": forced_mutation_only,
+                "task_seed": task_seed,
+                "operators_epoch": generation,
+                "adaptive_config": adaptive_config,
+                "current_mutation_probability": current_mutation_probability,
+            }
+        )
+    return jobs
+
+
+def _record_offspring_worker_failure(
+    state: _OffspringWaveState,
+    exc: BaseException,
+    *,
+    log_traceback: bool,
+) -> None:
+    err_name = type(exc).__name__
+    state.worker_failure_types[err_name] = (
+        state.worker_failure_types.get(err_name, 0) + 1
+    )
+    reason = f"worker_exception_{err_name}"
+    state.retry_failure_reasons[reason] = state.retry_failure_reasons.get(reason, 0) + 1
+    if log_traceback:
+        logger.exception(
+            "Offspring crossover/mutation worker failed (%s)",
+            err_name,
+        )
+    else:
+        logger.debug(
+            "Offspring crossover/mutation worker failed (%s): %s",
+            err_name,
+            exc,
+        )
+
+
+def _execute_offspring_jobs(
+    *,
+    jobs: list[dict[str, Any]],
+    state: _OffspringWaveState,
+    n_jobs_offspring: int,
+    offspring_executor: ProcessPoolExecutor | None,
+    generation: int,
+    profile_counters: dict[str, int],
+) -> dict[int, dict[str, Any]]:
+    """Run offspring jobs in-process or via the ProcessPool; update ``state``."""
+    if not jobs:
+        return {}
+    n_workers = resolve_n_jobs_for_tasks(n_jobs_offspring, len(jobs))
+    t_parallel = perf_counter()
+    job_results: dict[int, dict[str, Any]] = {}
+    completed_indices: set[int] = set()
+    wave_failures = 0
+
+    def _consume_result(result: dict[str, Any]) -> None:
+        idx = int(result["index"])
+        completed_indices.add(idx)
+        job_results[idx] = result
+
+    def _handle_exc(exc: BaseException, job_index: int | None = None) -> None:
+        nonlocal wave_failures
+        if job_index is not None:
+            completed_indices.add(job_index)
+        first = wave_failures == 0
+        wave_failures += 1
+        _record_offspring_worker_failure(
+            state,
+            exc,
+            log_traceback=first,
+        )
+
+    expected_worker_errors = (SCGOValidationError, ValueError, np.linalg.LinAlgError)
+
+    def _run_serial(serial_jobs: list[dict[str, Any]]) -> None:
+        for job in serial_jobs:
+            try:
+                _consume_result(_build_offspring_worker(job))
+            except expected_worker_errors as exc:
+                _handle_exc(exc, job_index=int(job["index"]))
+
+    if n_workers == 1 or state.pool_broken:
+        _run_serial(jobs)
+    else:
+        if offspring_executor is None:
+            raise SCGORuntimeError(
+                "offspring_executor is None but n_jobs_offspring > 1"
+            )
+        try:
+            future_to_index = {
+                offspring_executor.submit(_build_offspring_worker, job): int(
+                    job["index"]
+                )
+                for job in jobs
+            }
+            for future in as_completed(future_to_index):
+                try:
+                    _consume_result(future.result())
+                except expected_worker_errors as exc:
+                    _handle_exc(exc, job_index=future_to_index[future])
+        except BrokenProcessPool as exc:
+            state.pool_broken = True
+            logger.warning(
+                "Generation %s: offspring process pool broke (%s); "
+                "falling back to serial execution for remaining jobs",
+                generation,
+                exc,
+            )
+            with suppress(Exception):
+                offspring_executor.shutdown(wait=False, cancel_futures=True)
+            remaining = [j for j in jobs if int(j["index"]) not in completed_indices]
+            _run_serial(remaining)
+
+    state.total_crossover_jobs += len(job_results)
+    state.all_job_results.extend(job_results.values())
+    if jobs and not job_results and wave_failures >= len(jobs):
+        state.consecutive_failed_waves += 1
+        if state.consecutive_failed_waves >= _GA_CONSECUTIVE_FAILED_WAVE_ABORT:
+            state.worker_failures_aborted = True
+            logger.warning(
+                "Generation %s: %d consecutive full offspring waves failed "
+                "with 100%% worker exceptions (%s); ending generation early",
+                generation,
+                state.consecutive_failed_waves,
+                state.worker_failure_types,
+            )
+    elif job_results:
+        state.consecutive_failed_waves = 0
+    state.t_parallel_wall_s += perf_counter() - t_parallel
+    if wave_failures:
+        profile_counters["offspring_worker_failures"] = (
+            profile_counters.get("offspring_worker_failures", 0) + wave_failures
+        )
+        if wave_failures >= max(3, len(jobs) // 2) or not job_results:
+            logger.warning(
+                "Generation %s offspring worker failures: %s (%s)",
+                generation,
+                format_count_of(wave_failures, len(jobs)),
+                state.worker_failure_types,
+            )
+    return job_results
+
+
+def _collect_successful_children_from_jobs(
+    *,
+    jobs: list[dict[str, Any]],
+    job_results: dict[int, dict[str, Any]],
+    state: _OffspringWaveState,
+) -> list[tuple[Atoms, str]]:
+    """Accumulate timing and return ``(child, desc)`` pairs up to ``n_offspring``."""
+    pending_inserts: list[tuple[Atoms, str]] = []
+    for idx in range(len(jobs)):
+        if state.created + len(pending_inserts) >= state.n_offspring:
+            break
+        result = job_results.get(idx)
+        if result is None:
+            continue
+        state.t_operator_setup_s += float(result["operator_setup_s"])
+        state.t_crossover_s += float(result["crossover_s"])
+        state.t_mutation_s += float(result["mutation_s"])
+        state.pairing_cuts += int(result.get("pairing_attempt_count", 0))
+        child = result.pop("child", None)
+        if child is None:
+            reason = result.get("failure_reason") or "unknown"
+            state.retry_failure_reasons[reason] = (
+                state.retry_failure_reasons.get(reason, 0) + 1
+            )
+            continue
+        operator_name = result.get("mutation_operator")
+        if operator_name:
+            set_tags(child, mutation_operator=str(operator_name))
+        pending_inserts.append((child, result["desc"]))
+    return pending_inserts
+
+
+def _insert_unrelaxed_offspring(
+    da: DataConnection,
+    pending_inserts: list[tuple[Atoms, str]],
+    state: _OffspringWaveState,
+    *,
+    run_id: str | None = None,
+) -> list[Atoms]:
+    """Insert successful children as unrelaxed candidates; return DB-linked atoms."""
+    remaining_slots = max(0, state.n_offspring - state.created)
+    to_insert = pending_inserts[:remaining_slots]
+    if not to_insert:
+        return []
+
+    def _insert_batch_under_connection() -> list[Atoms]:
+        batch_inserted: list[Atoms] = []
+        with da.c:
+            for child, desc in to_insert:
+                cand = copy_atoms(child)
+                if run_id is not None:
+                    set_tags(cand, run_id=run_id)
+                da.add_unrelaxed_candidate(cand, description=desc)
+                batch_inserted.append(cand)
+        return batch_inserted
+
+    t0 = perf_counter()
+    inserted: list[Atoms] = database_retry(
+        _insert_batch_under_connection,
+        config=PRESET_HPC,
+        operation_name="add_unrelaxed_offspring",
+    )
+    state.created += len(inserted)
+    state.t_db_unrelaxed_s += perf_counter() - t0
+    return inserted
+
+
+def _run_offspring_wave(
+    *,
+    state: _OffspringWaveState,
+    population: Population,
+    offspring_ctx: OffspringBuildContext,
+    rng: np.random.Generator,
+    da: DataConnection,
+    n_jobs_offspring: int,
+    offspring_executor: ProcessPoolExecutor | None,
+    generation: int,
+    adaptive_config: dict[str, Any],
+    current_mutation_probability: float,
+    profile_counters: dict[str, int],
+    wave_target: int,
+    run_id: str | None = None,
+) -> list[Atoms]:
+    """Build, filter, and insert one wave of offspring; return inserted atoms.
+
+    Continues submitting job batches until ``wave_target`` successes are
+    inserted, production limits are hit, or a job batch yields no parents.
+    """
+    inserted_total: list[Atoms] = []
+    while len(inserted_total) < wave_target and not state.production_done:
+        need = wave_target - len(inserted_total)
+        attempts_remaining = state.max_attempts - state.attempts
+        if attempts_remaining <= 0:
+            break
+        jobs_target = min(need, attempts_remaining, state.n_offspring - state.created)
+        if jobs_target <= 0:
+            break
+        jobs = _build_offspring_jobs_for_wave(
+            state=state,
+            population=population,
+            offspring_ctx=offspring_ctx,
+            rng=rng,
+            jobs_target=jobs_target,
+            generation=generation,
+            adaptive_config=adaptive_config,
+            current_mutation_probability=current_mutation_probability,
+        )
+        if not jobs:
+            if state.parents_exhausted or state.production_done:
+                break
+            if state.parent_selection_misses > 0:
+                continue
+            break
+        job_results = _execute_offspring_jobs(
+            jobs=jobs,
+            state=state,
+            n_jobs_offspring=n_jobs_offspring,
+            offspring_executor=offspring_executor,
+            generation=generation,
+            profile_counters=profile_counters,
+        )
+        pending = _collect_successful_children_from_jobs(
+            jobs=jobs,
+            job_results=job_results,
+            state=state,
+        )
+        remaining = min(
+            wave_target - len(inserted_total),
+            state.n_offspring - state.created,
+        )
+        inserted = _insert_unrelaxed_offspring(
+            da, pending[:remaining], state, run_id=run_id
+        )
+        inserted_total.extend(inserted)
+    return inserted_total
+
+
+@dataclass
+class _PipelineGenerationHooks:
+    """Bound callbacks for :func:`run_double_buffered_with_worker`."""
+
+    wave_state: _OffspringWaveState
+    population: Population
+    offspring_ctx: OffspringBuildContext
+    rng: np.random.Generator
+    da: DataConnection
+    n_jobs_offspring: int
+    offspring_executor: ProcessPoolExecutor | None
+    generation: int
+    adaptive_config: dict[str, Any]
+    current_mutation_probability: float
+    profile_counters: dict[str, int]
+    wave_target: int
+    relaxer: Any
+    profile_timings: dict[str, Any]
+    commit_kwargs: dict[str, Any]
+    eligible_count: int = 0
+    ineligible_count: int = 0
+    ineligible_reasons: dict[str, int] = field(default_factory=dict)
+    eligible_relaxed: list[Atoms] = field(default_factory=list)
+
+    def produce(self) -> list[Atoms] | None:
+        state = self.wave_state
+        if state.production_done:
+            return None
+        before_attempts = state.attempts
+        before_created = state.created
+        inserted = _run_offspring_wave(
+            state=state,
+            population=self.population,
+            offspring_ctx=self.offspring_ctx,
+            rng=self.rng,
+            da=self.da,
+            n_jobs_offspring=self.n_jobs_offspring,
+            offspring_executor=self.offspring_executor,
+            generation=self.generation,
+            adaptive_config=self.adaptive_config,
+            current_mutation_probability=self.current_mutation_probability,
+            profile_counters=self.profile_counters,
+            wave_target=self.wave_target,
+            run_id=self.commit_kwargs.get("run_id"),
+        )
+        if inserted:
+            return inserted
+        if state.production_done or (
+            state.attempts == before_attempts and state.created == before_created
+        ):
+            return None
+        return []
+
+    def prepare(self, batch: list[Atoms]) -> list[Atoms]:
+        return _prepare_candidates_for_relax(batch, self.commit_kwargs["write_ctx"])
+
+    def commit(self, result: GpuRelaxResult) -> None:
+        _record_relax_batch_steps(
+            self.relaxer,
+            self.profile_timings,
+            self.profile_counters,
+            len(result.originals),
+            steps_override=result.relax_steps,
+        )
+        ok, bad, reasons = _commit_relaxed_batch(
+            self.da,
+            result.originals,
+            result.relaxed_results,
+            population=None,
+            profiling=self.profile_timings,
+            generation=self.generation,
+            eligible_out=self.eligible_relaxed,
+            **self.commit_kwargs,
+        )
+        self.eligible_count += ok
+        self.ineligible_count += bad
+        _merge_counts(self.ineligible_reasons, reasons)
+
+
+@contextmanager
+def _configured_relaxer(
+    active_relaxer: Any,
+    *,
+    caller_supplied: bool,
+    max_steps: int,
+    force_tol: float,
+    preserve_frame: bool,
+    exact_pg: str | None,
+    symmetry_tol: float,
+    n_slab: int,
+    adsorbate_definition: AdsorbateDefinition | None,
+    surface_mode: bool,
+) -> Iterator[None]:
+    """Apply run-scoped relaxer overrides and restore caller-supplied attributes on exit."""
+    updates: dict[str, Any] = {}
+    if caller_supplied:
+        updates["max_steps"] = max_steps
+        if hasattr(active_relaxer, "force_tol"):
+            updates["force_tol"] = force_tol
+        if hasattr(active_relaxer, "preserve_frame"):
+            updates["preserve_frame"] = preserve_frame
+    if exact_pg is not None or hasattr(active_relaxer, "target_point_group"):
+        updates["target_point_group"] = exact_pg
+    if exact_pg is not None:
+        updates["symmetry_tol"] = symmetry_tol
+    if isinstance(active_relaxer, (AseBatchRelaxer, TorchSimBatchRelaxer)):
+        updates.update(
+            n_slab=n_slab,
+            adsorbate_definition=adsorbate_definition,
+            surface_mode=surface_mode,
+        )
+    missing = object()
+    saved = (
+        {name: getattr(active_relaxer, name, missing) for name in updates}
+        if caller_supplied
+        else {}
+    )
+    try:
+        for name, val in updates.items():
+            setattr(active_relaxer, name, val)
+        yield
+    finally:
+        for name, val in saved.items():
+            if val is missing:
+                if hasattr(active_relaxer, name):
+                    delattr(active_relaxer, name)
+            else:
+                setattr(active_relaxer, name, val)
+
+
+@dataclass(slots=True)
+class _GATelemetry:
+    """Run-scoped timing, counter, and output metadata shared across GA stages."""
+
+    t0: float
+    output_dir: str
+    timing_output_dir: str | None
+    write_timing_json: bool
+    timing_collector: list[dict[str, Any]] | None
+    run_id: str | None
+    verbosity: int
+    per_generation: list[dict[str, Any]] | None
+    timings: dict[str, Any] = field(default_factory=dict)
+    retry_failures: dict[str, int] = field(default_factory=dict)
+    offspring_executor: ProcessPoolExecutor | None = None
+    offspring_pool_disabled: bool = False
+    counters: dict[str, int] = field(
+        default_factory=lambda: {
+            "offspring_created": 0,
+            "offspring_relaxed": 0,
+            "offspring_worker_failures": 0,
+            "offspring_attempts_total": 0,
+        }
+    )
+
+
+def _build_ga_relaxer(
+    calculator: Any,
+    optimizer: type[Optimizer],
+    relaxer: TorchSimBatchRelaxer | AseBatchRelaxer | None,
+    torchsim_dtype: str | None,
+    torchsim_params: dict[str, Any] | None,
+    fmax: float,
+    max_steps: int,
+    expected_max_atoms: int,
+    surface_mode: bool,
+    n_slab: int,
+    exact_pg: str | None,
+    validation: StructureValidationPolicy,
+    adsorbate_definition: AdsorbateDefinition | None,
+    freeze_core_geometry: bool,
+) -> TorchSimBatchRelaxer | AseBatchRelaxer:
+    """Resolve and configure the GA batch relaxer."""
+    if torchsim_dtype is not None:
+        if torchsim_dtype not in ("float32", "float64"):
+            raise SCGOValidationError(
+                f"torchsim_dtype must be 'float32' or 'float64', got {torchsim_dtype!r}"
+            )
+        if torch is None:
+            raise SCGOValidationError(
+                "torchsim_dtype requires PyTorch. Install an MLIP extra (scgo[mace], "
+                "scgo[uma], or scgo[upet])."
+            )
+    if relaxer is not None:
+        active_relaxer: TorchSimBatchRelaxer | AseBatchRelaxer = relaxer
+    else:
+        use_torchsim_auto = is_ml_calculator(calculator)
+        if use_torchsim_auto:
+            from scgo.calculators.mace_helpers import is_mace_committee_calculator
+
+            if is_mace_committee_calculator(calculator):
+                logger.warning(
+                    "Detected a multi-model MACE committee calculator; TorchSim only "
+                    "supports single-model MACE checkpoints. Falling back to "
+                    "AseBatchRelaxer so committee ensemble averaging is preserved."
+                )
+                use_torchsim_auto = False
+        if use_torchsim_auto:
+            merged_ts_params: dict[str, Any] = dict(torchsim_params or {})
+            merged_ts_params.update(
+                {
+                    "surface_mode": surface_mode,
+                    "n_slab": n_slab,
+                    "adsorbate_definition": adsorbate_definition,
+                }
+            )
+            active_relaxer = build_torchsim_relaxer(
+                calculator,
+                fmax=fmax,
+                max_steps=max_steps,
+                expected_max_atoms=expected_max_atoms,
+                torchsim_params=merged_ts_params,
+                dtype=(
+                    getattr(torch, torchsim_dtype)
+                    if torchsim_dtype is not None
+                    else None
+                ),
+            )
+        else:
+            active_relaxer = AseBatchRelaxer(
+                calculator,
+                optimizer=optimizer,
+                force_tol=fmax,
+                max_steps=max_steps,
+                surface_mode=surface_mode,
+                n_slab=n_slab,
+                target_point_group=exact_pg,
+                symmetry_tol=validation.symmetry_tol,
+                adsorbate_definition=adsorbate_definition,
+                preserve_frame=freeze_core_geometry,
+            )
+    if isinstance(active_relaxer, TorchSimBatchRelaxer):
+        active_relaxer.ensure_workload_probe_cap(expected_max_atoms)
+    return active_relaxer
+
+
+def _initialize_and_relax_ga_population(
+    da: DataConnection,
+    ctx: GAWriteContext,
+    active_relaxer: TorchSimBatchRelaxer | AseBatchRelaxer,
+    telemetry: _GATelemetry,
+    part_plan: Any,
+    slab_ref: Atoms | None,
+    policy: Any,
+    blmin: dict[Any, float],
+    comp: EnergyAndStructureComparator,
+    population_size: int,
+    batch_size: int | None,
+    vacuum: float,
+    previous_search_glob: str,
+    n_jobs_population_init: int | None,
+    cluster_adsorbate_config: ClusterAdsorbateConfig | None,
+    diversity_update_interval: int,
+    resolved_go_target: str,
+    reference_core: Atoms | None,
+    clean: bool,
+    rng: np.random.Generator,
+) -> tuple[Any, np.ndarray | None] | None:
+    """Generate, validate, batch-relax, and hydrate the generation-0 GA population."""
+    comp_list = list(ctx.composition or ())
+    run_id, verbosity = telemetry.run_id, telemetry.verbosity
+    fixed_core: Atoms | None = None
+    ref_core_pos: np.ndarray | None = None
+    if ctx.freeze_core_geometry:
+        fixed_core = _resolve_frozen_core_template(
+            reference_core=reference_core,
+            adsorbate_definition=ctx.adsorbate_definition,
+            surface_mode=ctx.surface_mode,
+            surface_config=ctx.surface_config,
+            slab_ref=slab_ref,
+            n_slab=ctx.n_slab,
+            blmin=blmin,
+            vacuum=vacuum,
+            rng=rng,
+            active_relaxer=active_relaxer,
+        )
+        ref_core_pos = fixed_core.get_positions().copy()
+
+    t0_batch = perf_counter()
+    common_gen_kw: dict[str, Any] = {
+        "rng": rng,
+        "calculator": None,
+        "population_size": population_size,
+        "previous_search_glob": previous_search_glob,
+        "n_jobs": n_jobs_population_init,
+        "adsorbate_definition": ctx.adsorbate_definition,
+        "adsorbate_fragment_template": ctx.adsorbate_fragment_templates,
+        "cluster_adsorbate_config": cluster_adsorbate_config,
+        "verbosity": verbosity,
+        "target_point_group": ctx.validation.target_point_group,
+        "symmetry_tol": ctx.validation.symmetry_tol,
+        "symmetry_rmsd_max": ctx.validation.symmetry_rmsd_max,
+        "sites_per_core": (
+            4
+            if not ctx.freeze_core_geometry
+            and resolved_go_target == "adsorbate_repositioning"
+            else 1
+        ),
+    }
+    if ctx.surface_mode and ctx.surface_config is not None and slab_ref is not None:
+        start_gen: Any = (
+            SurfaceSlabStartGenerator(
+                slab_ref,
+                n_fixed=ctx.n_frozen_prefix,
+                surface_normal_axis=ctx.surface_config.surface_normal_axis,
+                rng=rng,
+                calculator=None,
+                population_size=population_size,
+                verbosity=verbosity,
+            )
+            if (policy.slab_is_search_target and not policy.has_adsorbate)
+            else SurfaceClusterStartGenerator(
+                part_plan.deposit_composition,
+                slab_ref,
+                ctx.surface_config,
+                blmin,
+                fixed_deposited_core=fixed_core,
+                **common_gen_kw,
+            )
+        )
+    else:
+        start_gen = ClusterStartGenerator(
+            comp_list,
+            vacuum,
+            mode="smart",
+            system_type=ctx.system_type,
+            fixed_core=fixed_core,
+            **common_gen_kw,
+        )
+    telemetry.timings["initial_population_batch_build_s"] = perf_counter() - t0_batch
+    t0 = perf_counter()
+    initial_pop = [start_gen.get_new_candidate() for _ in range(population_size)]
+    telemetry.timings["initial_population_generation_s"] = perf_counter() - t0
+    workers = resolve_n_jobs_for_tasks(n_jobs_population_init, population_size)
+    log_info_v(
+        logger,
+        "Generated initial population of %d candidates (batched, parallel: %s)",
+        population_size,
+        f"{workers} workers",
+        verbosity=verbosity,
+    )
+    log_info_v(
+        logger,
+        "Relaxing initial population of up to %d candidates",
+        population_size,
+        verbosity=verbosity,
+    )
+    logger.debug(
+        "Using GA database at %s", os.path.join(telemetry.output_dir, "ga_go.db")
+    )
+
+    t0 = perf_counter()
+    valid_initial: list[Atoms] = []
+    discarded = 0
+    for cand in initial_pop:
+        if ctx.adsorbate_definition is None and not ctx.surface_mode:
+            cand = reorder_cluster_to_composition(cand, comp_list)
+        maybe_apply_mobile_core_ads_tags(
+            cand, ctx.n_slab, comp_list, ctx.adsorbate_definition, ctx.system_type
+        )
+        _enforce_cand_frozen_geometries(
+            cand,
+            n_slab=ctx.n_slab,
+            surface_mode=ctx.surface_mode,
+            freeze_core_geometry=ctx.freeze_core_geometry,
+            reference_core_positions=ref_core_pos,
+            freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
+            adsorbate_definition=ctx.adsorbate_definition,
+            adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
+        )
+        err = validate_structure_for_ga_storage(
+            cand,
+            surface_mode=ctx.surface_mode,
+            n_slab=ctx.n_slab,
+            system_type=ctx.system_type,
+            surface_config=ctx.surface_config,
+            adsorbate_definition=ctx.adsorbate_definition,
+            validation=ctx.validation,
+            preserve_frame=ctx.freeze_core_geometry,
+        )
+        if err is not None:
+            discarded += 1
+            logger.debug(
+                "Discarding invalid initial candidate before DB insert: %s", err
+            )
+            continue
+        valid_initial.append(cand)
+
+    inserted: list[Atoms] = []
+    if valid_initial:
+        kvp: dict[str, Any] = {
+            "origin": "StartingCandidateUnrelaxed",
+            "relaxed": 0,
+            "generation": 0,
+            "extinct": 0,
+            "description": "initial",
+            **({"run_id": run_id} if run_id is not None else {}),
+        }
+
+        def _insert_initial_batch() -> list[Atoms]:
+            out: list[Atoms] = []
+            with da.c:
+                for cand in valid_initial:
+                    row = copy_atoms(cand)
+                    row.info.setdefault("data", {})
+                    if run_id is not None:
+                        set_tags(row, run_id=run_id)
+                    gaid = da.c.write(row, **kvp)
+                    da.c.update(gaid, gaid=gaid)
+                    row.info["confid"] = gaid
+                    out.append(row)
+            return out
+
+        inserted = database_retry(
+            _insert_initial_batch,
+            config=PRESET_HPC,
+            operation_name="insert_unrelaxed_candidate",
+        )
+    telemetry.timings["initial_unrelaxed_insert_s"] = perf_counter() - t0
+    if not inserted:
+        logger.error(
+            "No valid initial GA population after validation (%d discarded)", discarded
+        )
+        return None
+
+    b_size = batch_size or len(inserted)
+    telemetry.timings["initial_relax_batch_s"] = 0.0
+    telemetry.timings["initial_relaxed_write_s"] = 0.0
+    inelig_count = 0
+    inelig_reasons: dict[str, int] = {}
+    for i in range(0, len(inserted), b_size):
+        batch = inserted[i : i + b_size]
+        t_s = perf_counter()
+        relaxed = active_relaxer.relax_batch(_prepare_candidates_for_relax(batch, ctx))
+        accumulate_timing(
+            telemetry.timings, "initial_relax_batch_s", perf_counter() - t_s
+        )
+        _record_relax_batch_steps(
+            active_relaxer, telemetry.timings, telemetry.counters, len(batch)
+        )
+        t_s = perf_counter()
+        _, b_inelig, b_reasons = _commit_relaxed_batch(
+            da,
+            batch,
+            relaxed,
+            write_ctx=ctx,
+            population=None,
+            generation=0,
+            run_id=run_id,
+            is_initial=True,
+        )
+        inelig_count += b_inelig
+        _merge_counts(inelig_reasons, b_reasons)
+        accumulate_timing(
+            telemetry.timings, "initial_relaxed_write_s", perf_counter() - t_s
+        )
+    logger.debug("Tagged %s GA population members with generation=0", len(inserted))
+
+    log_file = os.path.join(telemetry.output_dir, "population.log")
+    if clean:
+        with suppress(FileNotFoundError):
+            os.remove(log_file)
+    if ctx.fitness_strategy != FitnessStrategy.LOW_ENERGY:
+        log_info_v(
+            logger,
+            "Using FitnessStrategyPopulation with fitness_strategy='%s'",
+            ctx.fitness_strategy,
+            verbosity=verbosity,
+        )
+        population: Population = FitnessStrategyPopulation(
+            data_connection=da,
+            population_size=population_size,
+            comparator=comp,
+            logfile=log_file,
+            rng=rng,  # type: ignore[arg-type]
+            run_id=run_id,
+            fitness_strategy=ctx.fitness_strategy,
+            diversity_scorer=ctx.diversity_scorer,
+            diversity_update_interval=diversity_update_interval,
+        )
+    else:
+        population = Population(
+            data_connection=da,
+            population_size=population_size,
+            comparator=comp,
+            logfile=log_file,
+            rng=rng,  # type: ignore[arg-type]
+            run_id=run_id,
+        )
+    population._write_log()
+    log_initial_population_summary(
+        logger,
+        verbosity=verbosity,
+        population_size=len(population.pop),
+        eligible=len(inserted) - inelig_count,
+        discarded=discarded,
+        ineligible=inelig_count,
+        reasons=inelig_reasons,
+    )
+    log_debug_v(
+        logger,
+        "Initial population confids=%s",
+        [a.info.get("confid") for a in population.pop],
+        verbosity=verbosity,
+    )
+    return population, ref_core_pos
+
+
+def _run_ga_generation_step(
+    generation: int,
+    da: DataConnection,
+    population: Any,
+    active_relaxer: TorchSimBatchRelaxer | AseBatchRelaxer,
+    offspring_ctx: OffspringBuildContext,
+    telemetry: _GATelemetry,
+    gpu_relax_worker: GpuRelaxWorker | None,
+    adaptive_config: dict[str, Any],
+    current_mutation_probability: float,
+    population_size: int,
+    n_offspring: int,
+    batch_size: int | None,
+    n_jobs_offspring: int | None,
+    retry_cfg: tuple[bool, int, int],
+    recent_acceptance_ratios: list[float],
+    relax_commit_kwargs: dict[str, Any],
+    rng: np.random.Generator,
+) -> None:
+    """Produce, relax, commit, and record metrics for one GA generation."""
+    verbosity = telemetry.verbosity
+    retry_enabled, floor_mult, ceil_mult = retry_cfg
+    max_attempts = max(10, n_offspring * 10)
+    if retry_enabled:
+        recent_ratio = (
+            float(np.mean(recent_acceptance_ratios[-_GA_RETRY_WINDOW:]))
+            if recent_acceptance_ratios
+            else _GA_RETRY_DEFAULT_ACCEPTANCE_RATIO
+        )
+        floor_att = max(10, n_offspring * int(floor_mult))
+        ceil_att = max(floor_att, n_offspring * int(ceil_mult))
+        max_attempts = max(
+            floor_att,
+            min(
+                math.ceil(
+                    n_offspring
+                    / max(_GA_RETRY_RATIO_MIN, min(_GA_RETRY_RATIO_MAX, recent_ratio))
+                ),
+                ceil_att,
+            ),
+        )
+
+    t_loop = perf_counter()
+    wave_state = _OffspringWaveState(
+        max_attempts=max_attempts,
+        n_offspring=n_offspring,
+        max_parent_selection_misses=max(20, 2 * n_offspring),
+    )
+    log_phase_subheader(logger, f"Generation {generation}", verbosity=verbosity)
+    n_workers = (
+        1
+        if telemetry.offspring_pool_disabled
+        else resolve_n_jobs_for_tasks(n_jobs_offspring, max(1, n_offspring))
+    )
+    if n_workers > 1 and telemetry.offspring_executor is None:
+        telemetry.offspring_executor = ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_offspring_worker_bootstrap_init,
+            initargs=(offspring_ctx,),
+        )
+    offspring_executor = telemetry.offspring_executor
+    _ensure_offspring_worker_state(offspring_ctx)
+
+    timings, counters = telemetry.timings, telemetry.counters
+    pre_t = {
+        k: float(timings.get(k, 0.0))
+        for k in ("db_read_s", "relax_batch_s", "db_write_s", "population_update_s")
+    }
+    gen_overlapped_s = 0.0
+    operator_credit = relax_commit_kwargs["operator_credit"]
+    shared_wave_kw: dict[str, Any] = {
+        "population": population,
+        "offspring_ctx": offspring_ctx,
+        "rng": rng,
+        "da": da,
+        "n_jobs_offspring": 1
+        if telemetry.offspring_pool_disabled
+        else n_jobs_offspring,
+        "offspring_executor": offspring_executor,
+        "generation": generation,
+        "adaptive_config": adaptive_config,
+        "current_mutation_probability": current_mutation_probability,
+        "profile_counters": counters,
+    }
+    if gpu_relax_worker is not None and batch_size is not None:
+        hooks = _PipelineGenerationHooks(
+            wave_state=wave_state,
+            wave_target=max(1, min(n_offspring, int(batch_size))),
+            relaxer=active_relaxer,
+            profile_timings=timings,
+            commit_kwargs=relax_commit_kwargs,
+            **shared_wave_kw,
+        )
+        t0_rel = perf_counter()
+        pipe_t = run_double_buffered_with_worker(
+            worker=gpu_relax_worker,
+            produce_wave=hooks.produce,
+            prepare_batch=hooks.prepare,
+            commit_result=hooks.commit,
+        )
+        if hooks.eligible_count > 0 or hooks.ineligible_count > 0:
+            _update_population_and_credit(
+                population, hooks.eligible_relaxed, operator_credit, timings
+            )
+        relax_wall_s = perf_counter() - t0_rel
+        queue_s = float(pipe_t["produce_s"])
+        elig, inelig, reasons = (
+            hooks.eligible_count,
+            hooks.ineligible_count,
+            hooks.ineligible_reasons,
+        )
+        if elig + inelig != wave_state.created:
+            raise SCGORuntimeError(
+                f"Generation {generation} pipeline accounting mismatch: "
+                f"{elig} eligible + {inelig} ineligible != {wave_state.created} created offspring"
+            )
+        accumulate_timing(timings, "relax_batch_s", float(pipe_t["relax_s"]))
+        gen_overlapped_s = float(pipe_t["overlapped_s"])
+        accumulate_timing(timings, "pipeline_overlapped_s", gen_overlapped_s)
+    else:
+        _run_offspring_wave(
+            state=wave_state,
+            wave_target=n_offspring,
+            run_id=telemetry.run_id,
+            **shared_wave_kw,
+        )
+        queue_s = perf_counter() - t_loop
+        per_gen_max = (
+            batch_size if batch_size is not None else max(n_offspring, population_size)
+        )
+        t0_rel = perf_counter()
+        elig, inelig, reasons = _relax_unrelaxed_candidates(
+            da,
+            active_relaxer,
+            population=population,
+            max_batch=per_gen_max,
+            generation=generation,
+            profiling=timings,
+            counters=counters,
+            **relax_commit_kwargs,
+        )
+        if elig + inelig != wave_state.created:
+            raise SCGORuntimeError(
+                f"Generation {generation} serial accounting mismatch: "
+                f"{elig} eligible + {inelig} ineligible != {wave_state.created} created offspring"
+            )
+        relax_wall_s = perf_counter() - t0_rel
+
+    if wave_state.pool_broken:
+        telemetry.offspring_executor = None
+        telemetry.offspring_pool_disabled = True
+
+    created, attempts = wave_state.created, wave_state.attempts
+    if created == 0 and n_offspring > 0:
+        if wave_state.worker_failure_types and wave_state.total_crossover_jobs == 0:
+            raise SCGORuntimeError(
+                f"Generation {generation} produced 0/{n_offspring} offspring: "
+                f"all worker attempts failed ({wave_state.worker_failure_types})"
+            )
+        logger.warning(
+            "Generation %s produced 0/%s offspring after %s attempts "
+            "(worker_failures=%s, retry_reasons=%s)",
+            generation,
+            n_offspring,
+            attempts,
+            wave_state.worker_failure_types,
+            wave_state.retry_failure_reasons,
+        )
+
+    gen_acc = created / max(attempts, 1)
+    recent_acceptance_ratios.append(gen_acc)
+    counters["offspring_attempts_total"] += attempts
+    counters["pairing_cut_attempts_total"] = (
+        counters.get("pairing_cut_attempts_total", 0) + wave_state.pairing_cuts
+    )
+    _merge_counts(telemetry.retry_failures, wave_state.retry_failure_reasons)
+    wave_timings = (
+        ("offspring_parent_select_s", "parent_select_s", wave_state.t_parent_select_s),
+        (
+            "offspring_operator_setup_s",
+            "operator_setup_s",
+            wave_state.t_operator_setup_s,
+        ),
+        ("offspring_crossover_s", "crossover_s", wave_state.t_crossover_s),
+        ("offspring_mutation_s", "mutation_s", wave_state.t_mutation_s),
+        (
+            "offspring_unrelaxed_insert_s",
+            "db_unrelaxed_insert_s",
+            wave_state.t_db_unrelaxed_s,
+        ),
+        (
+            "offspring_parallel_wall_s",
+            "offspring_parallel_wall_s",
+            wave_state.t_parallel_wall_s,
+        ),
+    )
+    accumulate_timing(timings, "offspring_mutation_queue_s", queue_s)
+    for acc_key, _, val in wave_timings:
+        accumulate_timing(timings, acc_key, val)
+    counters["offspring_created"] += created
+    for r_key, c_key in (
+        ("mutation_requested", "offspring_mutations_requested"),
+        ("mutation_applied", "offspring_mutations_applied"),
+    ):
+        counters[c_key] = counters.get(c_key, 0) + sum(
+            1 for r in wave_state.all_job_results if r.get(r_key)
+        )
+
+    log_generation_offspring_summaries(
+        logger,
+        verbosity=verbosity,
+        job_results=wave_state.all_job_results,
+        total_jobs=wave_state.total_crossover_jobs,
+        created=created,
+        n_offspring=n_offspring,
+        attempts=attempts,
+    )
+    if operator_credit is not None:
+        log_mutation_structure_yield(logger, operator_credit, verbosity=verbosity)
+    log_relaxation_summary(
+        logger, verbosity=verbosity, eligible=elig, ineligible=inelig, reasons=reasons
+    )
+    counters["offspring_relaxed"] += int(elig)
+
+    if telemetry.per_generation is not None:
+        d_t = {k: max(0.0, float(timings.get(k, 0.0)) - v) for k, v in pre_t.items()}
+        telemetry.per_generation.append(
+            {
+                "generation": int(generation),
+                "n_offspring_target": int(n_offspring),
+                "offspring_created": int(created),
+                "attempts": int(attempts),
+                "acceptance_ratio": float(gen_acc),
+                "offspring_relaxed_this_call": int(elig),
+                "retry_failures": dict(wave_state.retry_failure_reasons),
+                "timings_s": {
+                    **{gen_key: val for _, gen_key, val in wave_timings},
+                    "torchsim_db_read_s": d_t["db_read_s"],
+                    "torchsim_relax_s": d_t["relax_batch_s"],
+                    "torchsim_db_write_s": d_t["db_write_s"],
+                    "torchsim_relax_call_wall_s": relax_wall_s,
+                    "population_update_s": d_t["population_update_s"],
+                    "offspring_loop_wall_s": perf_counter() - t_loop,
+                    "pipeline_overlapped_s": gen_overlapped_s,
+                },
+            }
+        )
+
+
+def _update_ga_generation_metrics(
+    population: Any,
+    fitness_strategy: str,
+    best_value: float | None,
+    last_diversity_epoch: int,
+    generations_without_improvement: int,
+    early_stopping_niter: int,
+    use_adaptive_mutations: bool,
+    resolved_ga_energy_tol: float,
+    verbosity: int,
+) -> tuple[float | None, int, int, bool]:
+    """Update best-value/stagnation counters and evaluate GA early-stopping criterion."""
+    if early_stopping_niter <= 0 and not use_adaptive_mutations:
+        return best_value, last_diversity_epoch, generations_without_improvement, False
+    cur_epoch = int(getattr(population, "_diversity_epoch", 0))
+    min_delta = (
+        max(
+            _GA_MIN_DELTA_ENERGY_FLOOR_EV,
+            _GA_MIN_DELTA_ENERGY_TOL_FRAC * resolved_ga_energy_tol,
+        )
+        if fitness_strategy == FitnessStrategy.LOW_ENERGY
+        else _GA_MIN_DELTA_FITNESS
+    )
+    if (
+        fitness_strategy == FitnessStrategy.DIVERSITY
+        and cur_epoch != last_diversity_epoch
+    ):
+        prev_epoch = last_diversity_epoch
+        last_diversity_epoch = cur_epoch
+        pre_refresh_max = getattr(population, "_last_pre_refresh_max_fitness", None)
+        pre_refresh_epoch = getattr(population, "_last_pre_refresh_epoch", None)
+        same_epoch_baseline = (
+            pre_refresh_epoch is None or int(pre_refresh_epoch) == prev_epoch
+        )
+        if best_value is not None and same_epoch_baseline:
+            if (
+                pre_refresh_max is not None
+                and math.isfinite(float(pre_refresh_max))
+                and float(pre_refresh_max) > float(best_value) + min_delta
+            ):
+                generations_without_improvement = 0
+            else:
+                generations_without_improvement += 1
+        epoch_scores = [
+            float(val)
+            for a in population.pop
+            if (val := get_fitness_from_atoms(a, default=None)) is not None
+            and math.isfinite(float(val))
+        ]
+        best_value = max(epoch_scores) if epoch_scores else None
+        stop_now = bool(
+            early_stopping_niter > 0
+            and generations_without_improvement >= early_stopping_niter
+        )
+        if stop_now:
+            log_info_v(
+                logger,
+                "Early stopping triggered: no fitness improvement for %d generations (best fitness: %.6f)",
+                generations_without_improvement,
+                best_value if best_value is not None else float("nan"),
+                verbosity=verbosity,
+            )
+        return (
+            best_value,
+            last_diversity_epoch,
+            generations_without_improvement,
+            stop_now,
+        )
+    best_value, generations_without_improvement, should_stop = (
+        update_early_stopping_state_unified(
+            population=population,
+            fitness_strategy=fitness_strategy,
+            best_value=best_value,
+            generations_without_improvement=generations_without_improvement,
+            early_stopping_niter=early_stopping_niter,
+            min_delta=min_delta,
+        )
+    )
+    stop_now = bool(early_stopping_niter > 0 and should_stop)
+    if stop_now:
+        metric = (
+            "fitness" if fitness_strategy != FitnessStrategy.LOW_ENERGY else "energy"
+        )
+        log_info_v(
+            logger,
+            "Early stopping triggered: no %s improvement for %d generations (best %s: %.6f)",
+            metric,
+            generations_without_improvement,
+            metric,
+            best_value,
+            verbosity=verbosity,
+        )
+    return best_value, last_diversity_epoch, generations_without_improvement, stop_now
+
+
+def _finalize_ga_run(
+    da: DataConnection | None, telemetry: _GATelemetry, write_ctx: GAWriteContext
+) -> list[tuple[float, Atoms]]:
+    """Collect, sort final GA minima, and emit timing summary/JSON."""
+    all_minima: list[tuple[float, Atoms]] = []
+    if da is not None:
+        all_minima = collect_run_minima(
+            da,
+            run_id=telemetry.run_id,
+            ga_eligible_default=False,
+            operation_name="get_final_all_relaxed_candidates",
+        )
+        log_info_v(
+            logger,
+            "GA evolution complete: found %d minima",
+            len(all_minima),
+            verbosity=telemetry.verbosity,
+        )
+        drain_inductor_filelock_summary(logger)
+        sort_minima_by_fitness(
+            all_minima=all_minima,
+            fitness_strategy=write_ctx.fitness_strategy,
+            logger=logger,
+            verbosity=telemetry.verbosity,
+            diversity_scorer=write_ctx.diversity_scorer,
+        )
+    extra_payload: dict[str, Any] = {
+        "counters": telemetry.counters,
+        "retry_failures": telemetry.retry_failures,
+    }
+    if telemetry.per_generation is not None:
+        extra_payload["per_generation"] = telemetry.per_generation
+    emit_search_timing(
+        backend="torchsim_ga",
+        kind="ga",
+        profile_t0=telemetry.t0,
+        profile_timings=telemetry.timings,
+        extra_payload=extra_payload,
+        output_dir=telemetry.output_dir,
+        timing_output_dir=telemetry.timing_output_dir,
+        write_timing_json=telemetry.write_timing_json,
+        timing_collector=telemetry.timing_collector,
+        log=logger,
+        verbosity=telemetry.verbosity,
+        extra_timings={
+            "relax_total_s": ga_relax_seconds_from_timings(telemetry.timings)
+        },
+    )
+    return all_minima
 
 
 def ga_go(
@@ -855,41 +2714,40 @@ def ga_go(
     rng: np.random.Generator | None,
     calculator: Any,
     *,
-    niter: int = 10,
+    niter: int | str = 10,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    niter_local_relaxation: int = 250,
+    niter_local_relaxation: int | str = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = FIRE,
-    energy_tolerance: float = DEFAULT_ENERGY_TOLERANCE,
+    energy_tolerance: float | str = "auto",
     comparator_tol: float = DEFAULT_COMPARATOR_TOL,
-    comparator_pair_cor_max: float = DEFAULT_PAIR_COR_MAX,
+    comparator_pair_cor_max: float | str | None = "auto",
     comparator_n_top: int | None = None,
     comparator_component_weights: dict[str, float] | None = None,
-    comparator_cross_weight: float = 1.0,
-    mutation_probability: float = 0.4,
-    population_size: int = 10,
-    offspring_fraction: float = 0.5,
+    comparator_cross_weight: float = DEFAULT_CROSS_WEIGHT,
+    mutation_probability: float = DEFAULT_GA_MUTATION_PROBABILITY,
+    population_size: int | str = 10,
+    offspring_fraction: float = DEFAULT_GA_OFFSPRING_FRACTION,
     n_jobs_population_init: int | None = None,
     n_jobs_offspring: int | None = None,
-    vacuum: float = 10.0,
-    previous_search_glob: str = "**/*.db",
+    vacuum: float = VACUUM_DEFAULT,
+    previous_search_glob: str = DEFAULT_DB_GLOB,
     use_adaptive_mutations: bool = True,
-    stagnation_trigger: int = 4,
-    stagnation_full_trigger: int = 8,
-    recovery_window: int = 2,
-    aggressive_burst_multiplier: float = 1.8,
-    max_mutation_probability: float = 0.65,
-    early_stopping_niter: int = 10,
-    relaxer: TorchSimBatchRelaxer | None = None,
+    stagnation_trigger: int = DEFAULT_GA_STAGNATION_TRIGGER,
+    stagnation_full_trigger: int = DEFAULT_GA_STAGNATION_FULL_TRIGGER,
+    aggressive_burst_multiplier: float = DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER,
+    max_mutation_probability: float = DEFAULT_GA_MAX_MUTATION_PROBABILITY,
+    early_stopping_niter: int = DEFAULT_GA_EARLY_STOPPING_NITER,
+    relaxer: TorchSimBatchRelaxer | AseBatchRelaxer | None = None,
+    torchsim_params: dict[str, Any] | None = None,
     batch_size: int | None = None,
     torchsim_dtype: str | None = None,
     verbosity: int = 1,
-    elite_fraction: float = 0.1,
     run_id: str | None = None,
     clean: bool = False,
     fitness_strategy: str = "low_energy",
     diversity_reference_db: str | None = None,
-    diversity_max_references: int = 100,
-    diversity_update_interval: int = 5,
+    diversity_max_references: int = DEFAULT_DIVERSITY_MAX_REFERENCES,
+    diversity_update_interval: int = DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     surface_config: SurfaceSystemConfig | None = None,
     system_type: SystemType = "gas_cluster",
     write_timing_json: bool = False,
@@ -906,1231 +2764,531 @@ def ga_go(
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
     freeze_adsorbate_internal_geometry: bool = False,
+    freeze_core_geometry: bool = False,
+    go_target_mode: str = "any",
+    reference_core: Atoms | None = None,
+    target_point_group: str | None = None,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     ga_adaptive_retry_enabled: bool = True,
     ga_retry_floor_multiplier: int = 4,
     ga_retry_ceiling_multiplier: int = 15,
     ga_fast_prefilter_enabled: bool = True,
     db_enable_expression_indexes: bool = False,
 ) -> list[tuple[float, Atoms]]:
-    """Run the GA using TorchSim for batched relaxations.
+    """Genetic algorithm global optimization with batched relaxations.
 
-    Genetic algorithm with batched relaxations (TorchSim for MLIPs, ASE batch otherwise).
-    The ``relaxer`` argument controls batching; when omitted the function builds a
-    :class:`TorchSimBatchRelaxer` for MLIP calculators and an
-    :class:`~scgo.calculators.ase_batch_relaxer.AseBatchRelaxer` otherwise, using
-    ``fmax`` as the force tolerance and ``niter_local_relaxation`` as the step cap.
-
-    Args:
-        composition: List of element symbols defining the cluster composition.
-        calculator: ASE calculator for energy/force evaluations.
-        previous_search_glob: Glob pattern used to discover previous database
-            files for seed-based initialization.
-        n_jobs_population_init: Parallel workers for population initialization.
-            ``None`` uses the project default (single worker; opt in with ``-1``
-            for all CPUs or ``-2`` for all but one). ``>= 1`` sets an explicit
-            worker count.
-        n_jobs_offspring: Parallel workers for offspring construction, with the
-            same semantics as ``n_jobs_population_init``.
-        early_stopping_niter: Number of consecutive generations with no improvement
-                              before stopping early. Uses fitness for non-low_energy
-                              strategies, energy for low_energy. If 0, no early stopping
-                              is applied. Default 10.
-        verbosity: Verbosity level (0=quiet, 1=normal, 2=debug, 3=trace). Defaults to 1.
-        elite_fraction: Fraction of population to preserve as elite candidates
-                         (top performers by fitness). Default 0.1 (top 10%).
-        run_id: Optional run ID for tracking.
-        clean: If True, remove an existing GA database and auxiliary files in the
-            output directory.
-        fitness_strategy: Fitness strategy to use. One of: "low_energy", "high_energy", "diversity".
-            Defaults to "low_energy" (minimize energy).
-        diversity_reference_db: Glob pattern for reference structure databases (for diversity strategy).
-            Required when fitness_strategy="diversity", ignored otherwise.
-        diversity_max_references: Maximum number of reference structures to load (for performance).
-        diversity_update_interval: Number of generations between reference updates (for diversity strategy).
-        surface_config: Optional slab + adsorbate configuration for surface GA runs.
-        write_timing_json: If True, write ``timing.json`` (see ``timing_output_dir``).
-            Set in ``optimizer_params['ga']`` inside ``go_params``/``params``.
-        detailed_timing: If True, include ``per_generation`` rows in ``timing.json``.
-            Requires ``write_timing_json=True``.
-        timing_output_dir: Directory for ``timing.json`` (defaults to ``output_dir``).
-            ``run_trials`` sets this to the run directory alongside ``metadata.json``.
-        timing_collector: Optional list appended with the timing payload after the run.
-        torchsim_dtype: Optional TorchSim compute dtype, ``"float32"`` or ``"float64"``.
-            Defaults to ``None``, which keeps the :class:`TorchSimBatchRelaxer`
-            default of ``float32``. Set ``"float64"`` for ASE MACE wrapper parity.
-            Only applies when this function builds the relaxer; ignored when
-            ``relaxer`` is supplied.
+    Uses :class:`~scgo.calculators.TorchSimBatchRelaxer` for MLIP calculators and
+    :class:`~scgo.calculators.ase_batch_relaxer.AseBatchRelaxer` otherwise when
+    ``relaxer`` is omitted.
     """
     profile_t0 = perf_counter()
-    profile_timings: dict[str, float] = {}
-    profile_counters: dict[str, int] = {
-        "offspring_created": 0,
-        "offspring_relaxed": 0,
-        "offspring_worker_failures": 0,
-        "offspring_attempts_total": 0,
-    }
-    profile_retry_failures: dict[str, int] = {}
-    per_generation: list[dict[str, Any]] | None = [] if detailed_timing else None
-
     run_ctx = validate_and_resolve_run_context(
         system_type=system_type,
         surface_config=surface_config,
         connectivity_factor=connectivity_factor,
         cluster_adsorbate_config=cluster_adsorbate_config,
         fitness_strategy=fitness_strategy,
+        diversity_update_interval=diversity_update_interval,
     )
-    connectivity_factor = run_ctx.connectivity_factor
-    policy = run_ctx.policy
-    fitness_strategy = run_ctx.fitness_strategy
-    # Bare ``surface`` uses an empty cluster composition; search-mobile symbols
-    # come from the top slab layers via ``resolve_search_mobile_composition``.
+    connectivity_factor, policy, fitness_strategy = (
+        run_ctx.connectivity_factor,
+        run_ctx.policy,
+        run_ctx.fitness_strategy,
+    )
     validate_composition(
         composition,
         allow_empty=policy.slab_is_search_target and not policy.has_adsorbate,
         allow_tuple=False,
     )
-    # Weave the project-wide parallelism default in once, here at the top-level
-    # knob, so every downstream helper receives a concrete worker setting.
     n_jobs_population_init = resolve_n_jobs(
         n_jobs_population_init, "n_jobs_population_init"
     )
     n_jobs_offspring = resolve_n_jobs(n_jobs_offspring, "n_jobs_offspring")
-    validate_ga_common_params(
+    validate_positive("fmax", fmax, strict=True)
+    niter, niter_local_relaxation, population_size = resolve_auto_search_budgets(
+        algorithm="ga",
         niter=niter,
+        niter_local_relaxation=niter_local_relaxation,
         population_size=population_size,
-        n_jobs_population_init=n_jobs_population_init,
-        calculator=calculator,
-        mutation_probability=mutation_probability,
-        offspring_fraction=offspring_fraction,
-        vacuum=vacuum,
-        fmax=fmax,
+        composition=composition,
+        system_type=system_type,
+        fmax=float(fmax),
+        surface_config=surface_config,
+        adsorbate_definition=adsorbate_definition,
+        min_surface_steps=SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
     )
+    if calculator is None:
+        raise SCGOValidationError("calculator is required for genetic algorithm")
+    validate_in_range("mutation_probability", mutation_probability, 0.0, 1.0)
+    validate_in_range("offspring_fraction", offspring_fraction, 0.0, 1.0)
+    validate_positive("offspring_fraction", offspring_fraction, strict=True)
+    validate_positive("vacuum", vacuum, strict=True)
+    if batch_size is not None:
+        validate_int_bounds("batch_size", batch_size, min_val=1)
 
-    if batch_size is not None and batch_size < 1:
-        raise SCGOValidationError(
-            f"batch_size must be a positive integer or None, got {batch_size}"
-        )
-
-    # Resolve TorchSim dtype for the auto-built relaxer (None -> float32 default).
-    if torchsim_dtype is not None and torchsim_dtype not in ("float32", "float64"):
-        raise SCGOValidationError(
-            f"torchsim_dtype must be 'float32' or 'float64', got {torchsim_dtype!r}"
-        )
-    torchsim_dtype_resolved = (
-        getattr(torch, torchsim_dtype) if torchsim_dtype is not None else None
-    )
-
-    # Normalize RNG early and enforce Generator-only policy
     rng = ensure_rng_or_create(rng)
-    surface_mode = uses_surface(system_type)
-    n_fixed = 0
-    search_composition = list(composition)
-    deposit_composition = list(composition)
-    n_mobile_slab = 0
-
-    if surface_mode:
-        if not isinstance(surface_config, SurfaceSystemConfig):
-            raise SCGOValidationError(
-                "surface_config must be a SurfaceSystemConfig instance or None"
-            )
-        if policy.slab_is_search_target:
-            from scgo.surface.partition import prepare_slab_search_surface_config
-
-            surface_config, partition = prepare_slab_search_surface_config(
-                surface_config
-            )
-            n_fixed = partition.n_fixed
-            n_mobile_slab = partition.n_mobile_slab
-            search_composition = resolve_search_mobile_composition(
-                system_type=system_type,
-                composition=list(composition),
-                surface_config=surface_config,
-                adsorbate_definition=adsorbate_definition,
-            )
-            if policy.has_adsorbate:
-                ads = (
-                    adsorbate_definition.adsorbate_symbols
-                    if adsorbate_definition
-                    else []
-                )
-                deposit_composition = (
-                    [str(s) for s in ads] if isinstance(ads, list) else []
-                )
-            else:
-                deposit_composition = []
-        slab_ref = surface_config.slab.copy()
-        n_slab = len(slab_ref)
-        if not policy.slab_is_search_target:
-            n_fixed = n_slab
-            search_composition = list(composition)
-            deposit_composition = list(composition)
-        n_to_optimize = len(search_composition)
+    for flag_name, flag_val in (
+        ("freeze_adsorbate_internal_geometry", freeze_adsorbate_internal_geometry),
+        ("freeze_core_geometry", freeze_core_geometry),
+    ):
+        if flag_val and adsorbate_definition is None:
+            raise SCGOValidationError(f"{flag_name} requires adsorbate_definition.")
+    resolved_go_target = validate_cluster_adsorbate_targeting(
+        system_type=system_type,
+        target_mode=go_target_mode,
+        freeze_core_geometry=freeze_core_geometry,
+        reference_core=reference_core,
+        param_prefix="go",
+    )
+    if reference_core is not None:
+        extract_constraint_index_lists(reference_core)
+    surface_mode = policy.uses_surface
+    part_plan = resolve_surface_search_partition(
+        system_type=system_type,
+        policy=policy,
+        surface_config=surface_config,
+        composition=composition,
+        adsorbate_definition=adsorbate_definition,
+        prepare_slab_config=True,
+    )
+    surface_config = part_plan.surface_config
+    n_slab, n_fixed = part_plan.n_slab, part_plan.n_fixed
+    search_composition = part_plan.search_composition
+    n_to_optimize = len(search_composition)
+    validation = StructureValidationPolicy(
+        connectivity_factor=connectivity_factor,
+        cluster_adsorbate_config=cluster_adsorbate_config,
+        allow_cluster_fragmentation=allow_cluster_fragmentation,
+        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+        enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+        n_slab_deposit=part_plan.n_slab_deposit,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
+    )
+    exact_pg = resolve_exact_point_group(system_type, target_point_group)
+    slab_ref: Atoms | None = None
+    if surface_mode and surface_config is not None:
         if n_to_optimize < 1:
             raise SCGOValidationError(
                 f"system_type={system_type!r} has no search-mobile atoms."
             )
-        if policy.slab_is_search_target and not policy.has_adsorbate:
-            atoms_template = slab_ref.copy()
-        elif policy.slab_is_search_target:
-            ads_syms = list(search_composition[n_mobile_slab:])
-            if ads_syms:
-                dummy_top = [[0.0, 0.0, 0.0] for _ in range(len(ads_syms))]
-                atoms_template = Atoms(
-                    symbols=list(slab_ref.get_chemical_symbols()) + ads_syms,
-                    positions=np.vstack(
-                        [slab_ref.get_positions(), np.asarray(dummy_top)]
-                    ),
-                    cell=slab_ref.get_cell(),
-                    pbc=slab_ref.get_pbc(),
-                )
-            else:
-                atoms_template = slab_ref.copy()
-        else:
-            dummy_top = [[0.0, 0.0, 0.0] for _ in range(n_to_optimize)]
-            atoms_template = Atoms(
-                symbols=list(slab_ref.get_chemical_symbols()) + list(composition),
-                positions=np.vstack([slab_ref.get_positions(), np.asarray(dummy_top)]),
+        slab_ref = surface_config.slab.copy()
+        extract_constraint_index_lists(slab_ref)
+        extra_syms = (
+            list(search_composition[part_plan.n_mobile_slab :])
+            if policy.slab_is_search_target
+            else list(composition)
+        )
+        atoms_template = (
+            Atoms(
+                symbols=list(slab_ref.get_chemical_symbols()) + extra_syms,
+                positions=np.vstack(
+                    [slab_ref.get_positions(), np.zeros((len(extra_syms), 3))]
+                ),
                 cell=slab_ref.get_cell(),
                 pbc=slab_ref.get_pbc(),
             )
+            if extra_syms
+            else slab_ref.copy()
+        )
     else:
-        n_slab = 0
-        slab_ref = None
-        n_to_optimize = len(composition)
-        search_composition = list(composition)
-        cell_side = compute_cell_side(composition, vacuum=vacuum)
         atoms_template = Atoms(
             symbols=composition,
-            positions=[[0, 0, 0] for _ in range(n_to_optimize)],  # Dummy positions
-            cell=[cell_side] * 3,
+            positions=np.zeros((n_to_optimize, 3)),
+            cell=[compute_cell_side(composition, vacuum=vacuum)] * 3,
             pbc=False,
         )
-
-    expected_max_atoms = (n_to_optimize + n_fixed) * population_size
-
-    if relaxer is None:
-        if is_ml_calculator(calculator):
-            relaxer = build_torchsim_relaxer(
-                calculator,
-                fmax=fmax,
-                max_steps=niter_local_relaxation,
-                expected_max_atoms=expected_max_atoms,
-                dtype=torchsim_dtype_resolved,
-            )
-        else:
-            relaxer = AseBatchRelaxer(
-                calculator,
-                optimizer=optimizer,
-                force_tol=fmax,
-                max_steps=niter_local_relaxation,
-                surface_mode=surface_mode,
-                n_slab=n_fixed,
-            )
-    elif (
-        isinstance(niter_local_relaxation, int) and niter_local_relaxation > 0
-    ) or relaxer.max_steps is None:
-        relaxer.max_steps = niter_local_relaxation
-
-    if isinstance(relaxer, TorchSimBatchRelaxer):
-        atoms_template.calc = None
-    else:
-        atoms_template.calc = calculator
-
-    # Diversity scorer needs surface-aware mic; set up after operators / comp_mic.
-    if surface_mode and slab_ref is not None:
-        slab_for_pairing = slab_ref[:n_fixed].copy() if n_fixed > 0 else slab_ref.copy()
-    else:
-        slab_for_pairing = None
-
-    adaptive_config = get_adaptive_mutation_config(
-        composition=search_composition,
-        current_generation=0,
-        total_generations=niter,
-        use_adaptive=use_adaptive_mutations,
-        generations_without_improvement=0,
-        stagnation_trigger=stagnation_trigger,
-        stagnation_full_trigger=stagnation_full_trigger,
-        recovery_window=recovery_window,
-        aggressive_burst_multiplier=aggressive_burst_multiplier,
-        max_mutation_probability=max_mutation_probability,
-        system_type=system_type,
-        adsorbate_definition=adsorbate_definition,
+    probe_batch = (
+        min(population_size, batch_size) if batch_size is not None else population_size
     )
-
-    idx_top = (
-        range(n_fixed, n_fixed + n_to_optimize)
-        if surface_mode
-        else range(n_to_optimize)
+    active_relaxer = _build_ga_relaxer(
+        calculator,
+        optimizer,
+        relaxer,
+        torchsim_dtype,
+        torchsim_params,
+        fmax,
+        niter_local_relaxation,
+        (n_to_optimize + n_fixed) * probe_batch,
+        surface_mode,
+        n_slab,
+        exact_pg,
+        validation,
+        adsorbate_definition,
+        freeze_core_geometry,
     )
-    top_z = list({int(atoms_template[i].number) for i in idx_top})
-    all_atom_types = get_all_atom_types(atoms_template, top_z)
-    blmin = build_blmin_from_zs(all_atom_types, ratio=BLMIN_RATIO_DEFAULT)
-
+    atoms_template.calc = None
+    surface_normal_axis = (
+        surface_config.surface_normal_axis if surface_config is not None else 2
+    )
+    adaptive_base_kw: dict[str, Any] = {
+        "composition": search_composition,
+        "total_generations": niter,
+        "stagnation_trigger": stagnation_trigger,
+        "stagnation_full_trigger": stagnation_full_trigger,
+        "aggressive_burst_multiplier": aggressive_burst_multiplier,
+        "max_mutation_probability": max_mutation_probability,
+        "system_type": system_type,
+        "adsorbate_definition": adsorbate_definition,
+        "allow_adsorbate_surface_detachment": allow_adsorbate_surface_detachment,
+        "freeze_adsorbate_internal_geometry": freeze_adsorbate_internal_geometry,
+        "freeze_core_geometry": freeze_core_geometry,
+        "go_target_mode": resolved_go_target,
+        "target_point_group": target_point_group,
+        "base_mutation_probability": mutation_probability,
+    }
+    adaptive_config = (
+        {}
+        if use_adaptive_mutations
+        else get_adaptive_mutation_config(
+            current_generation=0,
+            generations_without_improvement=0,
+            use_adaptive=False,
+            **adaptive_base_kw,
+        )
+    )
+    blmin = build_blmin_from_zs(atoms_template.numbers, ratio=BLMIN_RATIO_DEFAULT)
     operators_list, name_map = create_mutation_operators(
         composition=search_composition,
         n_to_optimize=n_to_optimize,
         blmin=blmin,
         rng=rng,
-        use_adaptive=use_adaptive_mutations,
         system_type=system_type,
         n_slab=n_fixed if policy.slab_is_search_target else n_slab,
-        surface_normal_axis=(surface_config.surface_normal_axis if surface_mode else 2),
+        surface_normal_axis=surface_normal_axis,
         adsorbate_definition=adsorbate_definition,
         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        freeze_core_geometry=freeze_core_geometry,
         adsorbate_fragment_template=adsorbate_fragment_template,
         cluster_adsorbate_config=cluster_adsorbate_config,
         connectivity_factor=connectivity_factor,
+        allow_cluster_fragmentation=allow_cluster_fragmentation,
+        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+        enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+        layer_cluster_threshold_ang=(
+            surface_config.layer_cluster_threshold_ang
+            if surface_config is not None
+            else "auto"
+        ),
+        adsorption_height_min=(
+            surface_config.adsorption_height_min if surface_config is not None else None
+        ),
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
     )
-
-    _ = update_mutation_weights(
-        operators_list=operators_list,
-        name_map=name_map,
-        adaptive_config=adaptive_config,
-        rng=rng,
-    )
-    # Use user-provided mutation_probability when adaptive mutations are disabled
-    current_mutation_probability = (
-        mutation_probability
-        if not use_adaptive_mutations
-        else adaptive_config["mutation_probability"]
-    )
-
-    comp_mic = resolve_structure_mic(system_type, surface_config)
-    uniqueness_n_top = (
-        int(comparator_n_top) if comparator_n_top is not None else n_to_optimize
-    )
-    if comparator_n_top is None:
-        if policy.slab_is_search_target:
-            # search_composition already contains the mobile top-layer atoms.
-            n_total = int(n_fixed) + len(search_composition)
-        elif surface_mode:
-            n_total = len(surface_config.slab) + len(search_composition)
-        else:
-            n_total = len(composition)
-    else:
-        n_total = uniqueness_n_top
-    structure_comparator, geometry, uniqueness_blocks = (
-        resolve_run_uniqueness_comparator(
-            system_type=system_type,
-            n_atoms=n_total,
-            surface_config=surface_config,
-            adsorbate_definition=adsorbate_definition,
-            comparator_tol=comparator_tol,
-            comparator_pair_cor_max=comparator_pair_cor_max,
-            comparator_component_weights=comparator_component_weights,
-            comparator_cross_weight=comparator_cross_weight,
-            comparator_n_top=comparator_n_top,
-            effective_n_top=uniqueness_n_top,
-            mic=comp_mic,
-        )
-    )
-    diversity_scorer = setup_diversity_scorer(
+    current_mutation_probability = mutation_probability
+    structure_comparator, diversity_scorer = build_comparator_and_diversity(
+        atoms=atoms_template,
+        system_type=system_type,
+        surface_config=surface_config,
+        adsorbate_definition=adsorbate_definition,
+        comparator_tol=comparator_tol,
+        comparator_pair_cor_max=comparator_pair_cor_max,
+        comparator_component_weights=comparator_component_weights,
+        comparator_cross_weight=comparator_cross_weight,
+        comparator_n_top=comparator_n_top,
+        n_top_default=n_to_optimize,
+        mobile_composition=search_composition,
         fitness_strategy=fitness_strategy,
         diversity_reference_db=diversity_reference_db,
-        composition=search_composition,
-        n_to_optimize=uniqueness_n_top,
         diversity_max_references=diversity_max_references,
-        logger=logger,
-        base_dir=output_dir,
-        mic=comp_mic,
-        uniqueness=geometry,
-        blocks=uniqueness_blocks,
-    )
-    comp = EnergyAndStructureComparator(energy_tolerance, structure_comparator)
-
-    t0_batch_build = perf_counter()
-    if surface_mode:
-        if policy.slab_is_search_target and not policy.has_adsorbate:
-            start_generator = SurfaceSlabStartGenerator(
-                slab_ref,
-                n_fixed=n_fixed,
-                rng=rng,
-                calculator=None,
-                population_size=population_size,
-                verbosity=verbosity,
-            )
-        else:
-            start_generator = SurfaceClusterStartGenerator(
-                deposit_composition,
-                slab_ref,
-                surface_config,
-                blmin,
-                rng=rng,
-                calculator=None,
-                population_size=population_size,
-                previous_search_glob=previous_search_glob,
-                n_jobs=n_jobs_population_init,
-                adsorbate_definition=adsorbate_definition,
-                adsorbate_fragment_template=adsorbate_fragment_template,
-                cluster_adsorbate_config=cluster_adsorbate_config,
-                verbosity=verbosity,
-            )
-    else:
-        start_generator = ClusterStartGenerator(
-            composition,
-            vacuum,
-            rng=rng,
-            calculator=None,  # Do not attach calculator to initial population to avoid pickling issues
-            population_size=population_size,
-            mode="smart",
-            previous_search_glob=previous_search_glob,
-            n_jobs=n_jobs_population_init,
-            system_type=system_type,
-            adsorbate_definition=adsorbate_definition,
-            adsorbate_fragment_template=adsorbate_fragment_template,
-            cluster_adsorbate_config=cluster_adsorbate_config,
-            verbosity=verbosity,
-        )
-    profile_timings["initial_population_batch_build_s"] = (
-        perf_counter() - t0_batch_build
-    )
-    t0 = perf_counter()
-    initial_population = [
-        start_generator.get_new_candidate() for _ in range(population_size)
-    ]
-    profile_timings["initial_population_generation_s"] = perf_counter() - t0
-
-    log_info_v(
-        logger,
-        "Generated initial population of %d candidates (batched, parallel: %s)",
-        population_size,
-        f"{resolve_n_jobs_for_tasks(n_jobs_population_init, population_size)} workers",
-        verbosity=verbosity,
-    )
-
-    # Do not pass initial_population to setup_database (avoids formula keys in
-    # key_value_pairs). Insert unrelaxed starters via the low-level API, then
-    # batch-relax them and tag generation=0.
-    da = setup_database(
         output_dir=output_dir,
-        db_filename="ga_go.db",
-        atoms_template=atoms_template,
-        remove_existing=clean,
-        remove_aux_files=clean,
-        enable_expression_indexes=db_enable_expression_indexes,
+        verbosity=verbosity,
+        logger=logger,
+    )
+    eff_n_mobile_tol = (
+        max(1, n_to_optimize - int(adsorbate_definition.n_core))
+        if (freeze_core_geometry and adsorbate_definition is not None)
+        else n_to_optimize
+    )
+    resolved_ga_energy_tol = resolve_energy_tolerance(
+        energy_tolerance, fmax=fmax, n_mobile=eff_n_mobile_tol
+    )
+    comp = EnergyAndStructureComparator(resolved_ga_energy_tol, structure_comparator)
+    ga_write_ctx = _build_ga_write_context(
+        n_slab=n_slab,
+        n_frozen_prefix=n_fixed,
+        composition=composition,
+        adsorbate_definition=adsorbate_definition,
+        system_type=system_type,
+        surface_mode=surface_mode,
+        surface_config=surface_config,
+        validation=validation,
+        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        freeze_core_geometry=freeze_core_geometry,
+        adsorbate_fragment_templates=adsorbate_fragment_template,
+        fitness_strategy=fitness_strategy,
+        diversity_scorer=diversity_scorer,
+    )
+    telemetry = _GATelemetry(
+        t0=profile_t0,
+        output_dir=output_dir,
+        timing_output_dir=timing_output_dir,
+        write_timing_json=write_timing_json,
+        timing_collector=timing_collector,
         run_id=run_id,
+        verbosity=verbosity,
+        per_generation=[] if detailed_timing else None,
     )
 
-    # Declared before the `try` so the `finally` cleanup below can never raise
-    # UnboundLocalError (which would mask an earlier failure, e.g. one raised
-    # during the initial population relaxation). Created lazily in the loop.
-    offspring_executor: ProcessPoolExecutor | None = None
+    gpu_relax_worker: GpuRelaxWorker | None = None
 
-    try:
-        log_info_v(
-            logger,
-            "Relaxing initial population of up to %d candidates",
-            population_size,
-            verbosity=verbosity,
+    def _shutdown_gpu_worker() -> None:
+        if gpu_relax_worker is not None:
+            gpu_relax_worker.shutdown()
+
+    def _shutdown_offspring_executor() -> None:
+        if telemetry.offspring_executor is not None:
+            telemetry.offspring_executor.shutdown(wait=True)
+            telemetry.offspring_executor = None
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            _configured_relaxer(
+                active_relaxer,
+                caller_supplied=relaxer is not None,
+                max_steps=niter_local_relaxation,
+                force_tol=fmax,
+                preserve_frame=freeze_core_geometry,
+                exact_pg=exact_pg,
+                symmetry_tol=symmetry_tol,
+                n_slab=n_slab,
+                adsorbate_definition=adsorbate_definition,
+                surface_mode=surface_mode,
+            )
         )
-
-        logger.debug(
-            "Using GA database at %s",
-            os.path.join(output_dir, "ga_go.db"),
-        )
-
-        initial_pop_count = 0
-        initial_discarded_count = 0
-        initial_ineligible_relaxed_count = 0
-        initial_ineligible_reasons: dict[str, int] = {}
-        inserted_initial_population: list[Atoms] = []
-
-        def _insert_unrelaxed(cand):
-            cand.info.setdefault("data", {})
-            gaid = da.c.write(
-                cand,
-                origin="StartingCandidateUnrelaxed",
-                relaxed=0,
-                generation=0,
-                extinct=0,
-                description="initial",
-            )
-            da.c.update(gaid, gaid=gaid)
-            cand.info["confid"] = gaid
-
-        t0 = perf_counter()
-        with da.c:
-            for cand in initial_population:
-                if adsorbate_definition is None and not surface_mode:
-                    cand = reorder_cluster_to_composition(cand, list(composition))
-                maybe_apply_mobile_core_ads_tags(
-                    cand,
-                    n_slab,
-                    composition,
-                    adsorbate_definition,
-                    system_type,
-                )
-                if freeze_adsorbate_internal_geometry:
-                    enforce_frozen_adsorbate_geometry(
-                        cand,
-                        n_slab=n_slab,
-                        adsorbate_definition=adsorbate_definition,
-                        fragment_templates=adsorbate_fragment_template,
-                    )
-                validation_error = validate_structure_for_ga_storage(
-                    cand,
-                    surface_mode=surface_mode,
-                    n_slab=n_slab,
-                    n_slab_deposit=(n_fixed if policy.slab_is_search_target else None),
-                    system_type=system_type,
-                    surface_config=surface_config,
-                    adsorbate_definition=adsorbate_definition,
-                    connectivity_factor=connectivity_factor,
-                    cluster_adsorbate_config=cluster_adsorbate_config,
-                    allow_cluster_fragmentation=allow_cluster_fragmentation,
-                    allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                    enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-                )
-                if validation_error is not None:
-                    initial_discarded_count += 1
-                    logger.debug(
-                        "Discarding invalid initial candidate before DB insert: %s",
-                        validation_error,
-                    )
-                    continue
-                database_retry(
-                    lambda _cand=cand: _insert_unrelaxed(_cand),
-                    config=PRESET_HPC,
-                    operation_name="insert_unrelaxed_candidate",
-                )
-                inserted_initial_population.append(cand)
-        profile_timings["initial_unrelaxed_insert_s"] = perf_counter() - t0
-
-        if not inserted_initial_population:
-            logger.error(
-                "No valid initial GA population after validation (%d discarded)",
-                initial_discarded_count,
-            )
-            return []
-
-        # Write a relaxed batch under one connection. Per-attempt counters reset
-        # inside the writer so SQLite retries do not double-count.
-        def _write_relaxed_batch(batch, relaxed_results):
-            nonlocal batch_ineligible_count, batch_ineligible_reasons
-            batch_ineligible_count = 0
-            batch_ineligible_reasons = {}
-            with da.c:
-                for original, (energy, relaxed) in zip(
-                    batch, relaxed_results, strict=True
-                ):
-                    validation_error = _write_relaxed_candidate(
-                        da,
-                        original,
-                        relaxed,
-                        energy,
-                        GAWriteContext(
-                            n_slab=n_slab,
-                            n_frozen_prefix=n_fixed,
-                            composition=composition,
-                            adsorbate_definition=adsorbate_definition,
-                            system_type=system_type,
-                            surface_mode=surface_mode,
-                            surface_config=surface_config,
-                            connectivity_factor=connectivity_factor,
-                            cluster_adsorbate_config=cluster_adsorbate_config,
-                            allow_cluster_fragmentation=allow_cluster_fragmentation,
-                            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                            enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-                            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                            adsorbate_fragment_templates=adsorbate_fragment_template,
-                        ),
-                        generation=0,
-                        run_id=run_id,
-                    )
-                    if validation_error is not None:
-                        batch_ineligible_count += 1
-                        reason = compact_ga_ineligible_reason(validation_error)
-                        batch_ineligible_reasons[reason] = (
-                            batch_ineligible_reasons.get(reason, 0) + 1
-                        )
-                        logger.debug(
-                            "Initial candidate failed validation after "
-                            "relaxation; storing but excluding from GA "
-                            "population: %s",
-                            validation_error,
-                        )
-
-        # Process starting population in batches (only candidates inserted above).
-        batch_size_internal = batch_size or len(inserted_initial_population)
-        t0_relax = 0.0
-        t0_write = 0.0
-        batch_ineligible_count = 0
-        batch_ineligible_reasons: dict[str, int] = {}
-        for i in range(0, len(inserted_initial_population), batch_size_internal):
-            batch = inserted_initial_population[i : i + batch_size_internal]
-            t_start = perf_counter()
-            relaxed_results = relaxer.relax_batch(
-                [
-                    prepare_atoms_for_local_relax(
-                        c,
-                        surface_mode=surface_mode,
-                        surface_config=surface_config,
-                        n_slab=n_slab,
-                        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                        adsorbate_definition=adsorbate_definition,
-                        adsorbate_fragment_templates=adsorbate_fragment_template,
-                    )
-                    for c in batch
-                ]
-            )
-            t0_relax += perf_counter() - t_start
-            _record_relax_batch_steps(
-                relaxer, profile_timings, profile_counters, len(batch)
-            )
-            if len(relaxed_results) != len(batch):
-                raise SCGORuntimeError(
-                    "TorchSim relaxer returned mismatched batch size"
-                )
-
-            t_start = perf_counter()
-            database_retry(
-                lambda _batch=batch, _results=relaxed_results: _write_relaxed_batch(
-                    _batch, _results
-                ),
-                config=PRESET_HPC,
-                operation_name="write_initial_relaxed_batch",
-            )
-            initial_ineligible_relaxed_count += batch_ineligible_count
-            for reason, count in batch_ineligible_reasons.items():
-                initial_ineligible_reasons[reason] = (
-                    initial_ineligible_reasons.get(reason, 0) + count
-                )
-            t0_write += perf_counter() - t_start
-
-            initial_pop_count += len(batch)
-        profile_timings["initial_relax_batch_s"] = t0_relax
-        profile_timings["initial_relaxed_write_s"] = t0_write
-
-        if initial_pop_count > 0:
-            logger.debug(
-                "Tagged %s GA population members with generation=0",
-                initial_pop_count,
-            )
-
-        log_file = os.path.join(output_dir, "population.log")
-
-        with suppress(FileNotFoundError):
-            os.remove(log_file)
-
-        # Select appropriate Population class based on fitness strategy
-        PopulationClass, population_kwargs = select_population_class(
-            fitness_strategy=fitness_strategy,
-            diversity_scorer=diversity_scorer,
-            diversity_update_interval=diversity_update_interval,
-            logger=logger,
-        )
-
-        population = PopulationClass(
-            data_connection=da,
-            population_size=population_size,
-            comparator=comp,
-            logfile=log_file,
-            rng=rng,  # type: ignore[arg-type]
-            elite_fraction=elite_fraction,
+        da = setup_database(
+            output_dir=output_dir,
+            db_filename="ga_go.db",
+            atoms_template=atoms_template,
+            remove_existing=clean,
+            remove_aux_files=clean,
+            enable_expression_indexes=db_enable_expression_indexes,
             run_id=run_id,
-            **population_kwargs,
         )
-        population._write_log()
-        eligible_initial = initial_pop_count - initial_ineligible_relaxed_count
-        ineligible_detail = format_count_summary(initial_ineligible_reasons)
-        ineligible_suffix = f" ({ineligible_detail})" if ineligible_detail else ""
+        stack.enter_context(open_search_db(da))
+        # Register teardown callbacks separately so a failure in one cannot skip the others.
+        stack.callback(_OFFSPRING_WORKER_STATE.clear)
+        stack.callback(_shutdown_offspring_executor)
+        stack.callback(_shutdown_gpu_worker)
+
+        init_result = _initialize_and_relax_ga_population(
+            da,
+            ga_write_ctx,
+            active_relaxer,
+            telemetry,
+            part_plan,
+            slab_ref,
+            policy,
+            blmin,
+            comp,
+            population_size,
+            batch_size,
+            vacuum,
+            previous_search_glob,
+            n_jobs_population_init,
+            cluster_adsorbate_config,
+            diversity_update_interval,
+            resolved_go_target,
+            reference_core,
+            clean,
+            rng,
+        )
+        if init_result is None:
+            return _finalize_ga_run(None, telemetry, ga_write_ctx)
+        population, reference_core_positions = init_result
         log_info_v(
             logger,
-            "Initial population: size=%d, %d GA-eligible, %d discarded "
-            "pre-relax, %d ineligible post-relax%s",
-            len(population.pop),
-            eligible_initial,
-            initial_discarded_count,
-            initial_ineligible_relaxed_count,
-            ineligible_suffix,
+            "Starting GA evolution with %d generations",
+            niter,
             verbosity=verbosity,
         )
-        log_debug_v(
+        log_info_v(
             logger,
-            "Initial population confids=%s",
-            [a.info.get("confid") for a in population.pop],
+            "Using fitness_strategy='%s'",
+            fitness_strategy,
             verbosity=verbosity,
         )
+        if early_stopping_niter > 0:
+            stopping_metric = (
+                "fitness"
+                if fitness_strategy != FitnessStrategy.LOW_ENERGY
+                else "energy"
+            )
+            log_info_v(
+                logger,
+                "Early stopping enabled: will stop after %d generations with no %s improvement",
+                early_stopping_niter,
+                stopping_metric,
+                verbosity=verbosity,
+            )
 
-        log_early_stopping_info(
-            verbosity=verbosity,
-            fitness_strategy=fitness_strategy,
-            early_stopping_niter=early_stopping_niter,
-            niter=niter,
-            logger=logger,
-        )
-
-        # Track best value for early stopping (energy or fitness)
-        best_value = None  # Energy for low_energy, fitness for others
+        best_value: float | None = None
         generations_without_improvement = 0
         recent_acceptance_ratios: list[float] = []
+        operator_credit: dict[str, dict[str, float | int]] | None = (
+            {} if use_adaptive_mutations else None
+        )
+        relax_commit_kwargs: dict[str, Any] = {
+            "run_id": run_id,
+            "operator_credit": operator_credit,
+            "write_ctx": ga_write_ctx,
+        }
+        use_cpu_gpu_pipeline = bool(
+            relaxer_supports_cpu_gpu_pipeline(active_relaxer) and batch_size is not None
+        )
+        if not clean:
+            pre_max_batch = batch_size if batch_size is not None else population_size
+            pre_elig, pre_inelig, pre_reasons = _relax_unrelaxed_candidates(
+                da,
+                active_relaxer,
+                population=population,
+                max_batch=pre_max_batch,
+                generation=None,
+                profiling=telemetry.timings,
+                counters=telemetry.counters,
+                run_id=run_id,
+                operator_credit=None,
+                write_ctx=ga_write_ctx,
+            )
+            if pre_elig or pre_inelig:
+                log_relaxation_summary(
+                    logger,
+                    verbosity=verbosity,
+                    eligible=pre_elig,
+                    ineligible=pre_inelig,
+                    reasons=pre_reasons,
+                )
+                telemetry.counters["offspring_relaxed"] += int(pre_elig)
+        last_diversity_epoch = int(getattr(population, "_diversity_epoch", 0))
+        if use_cpu_gpu_pipeline:
+            gpu_relax_worker = GpuRelaxWorker(active_relaxer)
+            gpu_relax_worker.start()
+            log_info_v(
+                logger,
+                "CPU/GPU offspring pipeline enabled (batch_size=%d)",
+                batch_size,
+                verbosity=verbosity,
+            )
 
-        # The offspring ProcessPoolExecutor is hoisted above the `try` and created
-        # lazily below, so it is forked + pickled once instead of every generation.
-        # Workers reload their pairing/operator state per generation via
-        # `_build_offspring_worker` (keyed on `operators_epoch`), so reuse is
-        # correctness-preserving.
+        slab_for_pairing = (
+            copy_atoms(slab_ref[:n_fixed])
+            if (surface_mode and slab_ref is not None)
+            else None
+        )
+        if slab_for_pairing is not None:
+            slab_for_pairing.set_constraint()
+        offspring_ctx = OffspringBuildContext(
+            atoms_template=copy_atoms(atoms_template),
+            n_to_optimize=n_to_optimize,
+            composition=composition,
+            blmin=blmin,
+            system_type=system_type,
+            n_slab=n_slab,
+            n_frozen_prefix=n_fixed,
+            use_mic=resolve_physical_mic(system_type, surface_config),
+            slab_for_pairing=slab_for_pairing,
+            surface_normal_axis=surface_normal_axis,
+            adsorbate_definition=adsorbate_definition,
+            validation=validation,
+            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            adsorbate_fragment_templates=normalize_adsorbate_fragment_templates(
+                adsorbate_fragment_template
+            ),
+            surface_config=surface_config,
+            operators_list=operators_list,
+            name_map=name_map,
+            fast_prefilter_enabled=ga_fast_prefilter_enabled,
+            freeze_core_geometry=freeze_core_geometry,
+            reference_core_positions=reference_core_positions,
+        )
+        n_offspring = max(1, math.ceil(population_size * offspring_fraction))
+        if not isinstance(ga_adaptive_retry_enabled, bool):
+            raise SCGOValidationError(
+                f"ga_adaptive_retry_enabled must be a bool, got {ga_adaptive_retry_enabled!r}"
+            )
+        if (
+            isinstance(ga_retry_floor_multiplier, bool)
+            or not isinstance(ga_retry_floor_multiplier, int)
+            or ga_retry_floor_multiplier < 1
+        ):
+            raise SCGOValidationError(
+                f"ga_retry_floor_multiplier must be an int >= 1, got {ga_retry_floor_multiplier!r}"
+            )
+        if (
+            isinstance(ga_retry_ceiling_multiplier, bool)
+            or not isinstance(ga_retry_ceiling_multiplier, int)
+            or ga_retry_ceiling_multiplier < ga_retry_floor_multiplier
+        ):
+            raise SCGOValidationError(
+                f"ga_retry_ceiling_multiplier ({ga_retry_ceiling_multiplier!r}) must be "
+                f"an int >= ga_retry_floor_multiplier ({ga_retry_floor_multiplier!r})"
+            )
+        retry_cfg = (
+            ga_adaptive_retry_enabled,
+            ga_retry_floor_multiplier,
+            ga_retry_ceiling_multiplier,
+        )
 
-        for generation in tqdm(
+        for gen_idx in tqdm(
             range(niter),
             desc=f"  GA generations for {n_to_optimize} mobile atoms",
             disable=not should_show_progress(verbosity),
         ):
+            generation = gen_idx + 1
             if use_adaptive_mutations:
                 adaptive_config = get_adaptive_mutation_config(
-                    composition=search_composition,
-                    current_generation=generation,
-                    total_generations=niter,
-                    use_adaptive=True,
+                    current_generation=gen_idx,
                     generations_without_improvement=generations_without_improvement,
-                    stagnation_trigger=stagnation_trigger,
-                    stagnation_full_trigger=stagnation_full_trigger,
-                    recovery_window=recovery_window,
-                    aggressive_burst_multiplier=aggressive_burst_multiplier,
-                    max_mutation_probability=max_mutation_probability,
-                    system_type=system_type,
-                    adsorbate_definition=adsorbate_definition,
-                )
-                _ = update_mutation_weights(
-                    operators_list=operators_list,
-                    name_map=name_map,
-                    adaptive_config=adaptive_config,
-                    rng=rng,
+                    use_adaptive=True,
+                    **adaptive_base_kw,
                 )
                 current_mutation_probability = adaptive_config["mutation_probability"]
-
-            # Create up to `n_offspring` unrelaxed candidates for this generation;
-            # TorchSim will handle batching/relaxation later.
-            n_offspring = max(1, math.ceil(population_size * offspring_fraction))
-            created = 0
-            attempts = 0
-            max_attempts = max(10, n_offspring * 10)
-            if ga_adaptive_retry_enabled:
-                recent_ratio = (
-                    float(np.mean(recent_acceptance_ratios[-5:]))
-                    if recent_acceptance_ratios
-                    else 0.35
-                )
-                target_ratio = max(0.05, min(0.95, recent_ratio))
-                estimated_needed = int(math.ceil(n_offspring / target_ratio))
-                floor_attempts = max(10, n_offspring * int(ga_retry_floor_multiplier))
-                ceil_attempts = max(
-                    floor_attempts, n_offspring * int(ga_retry_ceiling_multiplier)
-                )
-                max_attempts = max(floor_attempts, min(estimated_needed, ceil_attempts))
-
-            t_loop = perf_counter()
-            t_parent_select_gen = 0.0
-            t_operator_setup_gen = 0.0
-            t_crossover_gen = 0.0
-            t_mutation_gen = 0.0
-            t_db_unrelaxed_gen = 0.0
-            t_offspring_parallel_wall_gen = 0.0
-            worker_failures_gen = 0
-            worker_failure_types_gen: dict[str, int] = {}
-            retry_failure_reasons_gen: dict[str, int] = {}
-            pairing_cuts_gen = 0
-            generation_all_job_results: list[dict[str, Any]] = []
-            total_crossover_jobs_gen = 0
-
-            log_phase_subheader(
-                logger,
-                f"Generation {generation}",
-                verbosity=verbosity,
-            )
-
-            clear_blmin_threshold_cache()
-            offspring_ctx = OffspringBuildContext(
-                atoms_template=_picklable_atoms_copy(atoms_template),
-                n_to_optimize=n_to_optimize,
-                composition=composition,
-                blmin=blmin if ga_fast_prefilter_enabled else {},
-                system_type=system_type,
-                n_slab=n_slab,
-                n_frozen_prefix=n_fixed,
-                use_mic=comp_mic,
-                slab_for_pairing=_picklable_atoms_copy(slab_for_pairing),
-                surface_normal_axis=(
-                    surface_config.surface_normal_axis if surface_mode else 2
-                ),
-                adsorbate_definition=adsorbate_definition,
-                connectivity_factor=connectivity_factor,
-                cluster_adsorbate_config=cluster_adsorbate_config,
-                allow_cluster_fragmentation=allow_cluster_fragmentation,
-                allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                adsorbate_fragment_templates=_picklable_fragment_templates(
-                    adsorbate_fragment_template
-                ),
-                surface_config=surface_config,
-                adaptive_config=adaptive_config,
-                current_mutation_probability=current_mutation_probability,
-                operators_list=operators_list,
-                name_map=name_map,
-                operators_epoch=generation,
-            )
-            n_workers_offspring = resolve_n_jobs_for_tasks(
-                n_jobs_offspring, max(1, n_offspring)
-            )
-            # Create the (hoisted) pool once on first need; reuse across generations.
-            if n_workers_offspring > 1 and offspring_executor is None:
-                offspring_executor = ProcessPoolExecutor(
-                    max_workers=n_workers_offspring,
-                    initializer=_offspring_worker_bootstrap_init,
-                    initargs=(offspring_ctx,),
-                )
-            # The parent process also needs its own state: a batch that yields a
-            # single job falls back to the in-process path below, which calls
-            # ``_build_offspring_worker`` here rather than in a pool worker.
-            _ensure_offspring_worker_state(offspring_ctx)
-
-            try:
-                parents_exhausted = False
-                parent_selection_misses = 0
-                max_parent_selection_misses = max(20, 2 * n_offspring)
-                while (
-                    created < n_offspring
-                    and attempts < max_attempts
-                    and not parents_exhausted
-                ):
-                    attempts_remaining = max_attempts - attempts
-                    if attempts_remaining <= 0:
-                        break
-                    jobs_target = min(n_offspring - created, attempts_remaining)
-                    jobs: list[dict[str, Any]] = []
-                    for _ in range(jobs_target):
-                        t0 = perf_counter()
-                        candidates = population.get_two_candidates()
-                        t_parent_select_gen += perf_counter() - t0
-                        if candidates is None:
-                            # Empty selections consume no adaptive attempt
-                            # budget; a sustained run of them means the
-                            # population cannot supply parents at all.
-                            parent_selection_misses += 1
-                            if parent_selection_misses >= max_parent_selection_misses:
-                                logger.warning(
-                                    "Generation %s: %d consecutive empty parent "
-                                    "selections; ending generation early",
-                                    generation,
-                                    parent_selection_misses,
-                                )
-                                parents_exhausted = True
-                                break
-                            continue
-                        parent_selection_misses = 0
-                        attempts += 1
-                        a1, a2 = candidates
-                        task_seed = int(rng.integers(0, 2**31 - 1))
-                        _nfp = offspring_ctx.n_frozen_prefix
-                        if _nfp > 0:
-                            _a1 = _mobile_only_copy(a1, _nfp)
-                            _a2 = _mobile_only_copy(a2, _nfp)
-                        else:
-                            _a1 = a1.copy()
-                            _a1.calc = None
-                            _a2 = a2.copy()
-                            _a2.calc = None
-                        jobs.append(
-                            {
-                                "index": len(jobs),
-                                "a1": _a1,
-                                "a2": _a2,
-                                "mobile_only": _nfp > 0,
-                                "task_seed": task_seed,
-                                "operators_epoch": offspring_ctx.operators_epoch,
-                                "adaptive_config": offspring_ctx.adaptive_config,
-                                "current_mutation_probability": (
-                                    offspring_ctx.current_mutation_probability
-                                ),
-                            }
-                        )
-                    if not jobs:
-                        continue
-
-                    n_workers = resolve_n_jobs_for_tasks(n_jobs_offspring, len(jobs))
-
-                    t_parallel = perf_counter()
-                    job_results: dict[int, dict[str, Any]] = {}
-                    worker_exceptions: list[BaseException] = []
-                    if n_workers == 1:
-                        for job in jobs:
-                            try:
-                                result = _build_offspring_worker(job)
-                            except (RuntimeError, ValueError, TypeError) as exc:
-                                worker_failures_gen += 1
-                                err_name = type(exc).__name__
-                                worker_failure_types_gen[err_name] = (
-                                    worker_failure_types_gen.get(err_name, 0) + 1
-                                )
-                                reason = f"worker_exception_{err_name}"
-                                retry_failure_reasons_gen[reason] = (
-                                    retry_failure_reasons_gen.get(reason, 0) + 1
-                                )
-                                worker_exceptions.append(exc)
-                                logger.exception(
-                                    "Offspring crossover/mutation worker failed (%s)",
-                                    err_name,
-                                )
-                                continue
-                            job_results[result["index"]] = result
-                    else:
-                        if offspring_executor is None:
-                            raise SCGORuntimeError(
-                                "offspring_executor is None but n_jobs_offspring > 1"
-                            )
-                        futures = [
-                            offspring_executor.submit(_build_offspring_worker, job)
-                            for job in jobs
-                        ]
-                        for future in as_completed(futures):
-                            try:
-                                result = future.result()
-                            except (RuntimeError, ValueError, TypeError) as exc:
-                                worker_failures_gen += 1
-                                err_name = type(exc).__name__
-                                worker_failure_types_gen[err_name] = (
-                                    worker_failure_types_gen.get(err_name, 0) + 1
-                                )
-                                reason = f"worker_exception_{err_name}"
-                                retry_failure_reasons_gen[reason] = (
-                                    retry_failure_reasons_gen.get(reason, 0) + 1
-                                )
-                                worker_exceptions.append(exc)
-                                logger.exception(
-                                    "Offspring crossover/mutation worker failed (%s)",
-                                    err_name,
-                                )
-                                continue
-                            job_results[result["index"]] = result
-                    total_crossover_jobs_gen += len(job_results)
-                    generation_all_job_results.extend(job_results.values())
-                    if len(jobs) > 0 and len(job_results) == 0 and worker_exceptions:
-                        first = worker_exceptions[0]
-                        if not all(
-                            isinstance(e, ValueError) for e in worker_exceptions
-                        ):
-                            raise SCGORuntimeError(
-                                f"All {len(jobs)} parallel offspring workers failed"
-                            ) from first
-                    t_offspring_parallel_wall_gen += perf_counter() - t_parallel
-                    if worker_failures_gen:
-                        profile_counters["offspring_worker_failures"] += (
-                            worker_failures_gen
-                        )
-                        failure_limit = max(3, len(jobs) // 2)
-                        if worker_failures_gen >= failure_limit:
-                            logger.warning(
-                                "Generation %s offspring worker failures: %d/%d (%s)",
-                                generation,
-                                worker_failures_gen,
-                                len(jobs),
-                                worker_failure_types_gen,
-                            )
-
-                    pending_inserts: list[tuple[Atoms, str]] = []
-                    for idx in range(len(jobs)):
-                        if created >= n_offspring:
-                            break
-                        result = job_results.get(idx)
-                        if result is None:
-                            continue
-                        t_operator_setup_gen += float(result["operator_setup_s"])
-                        t_crossover_gen += float(result["crossover_s"])
-                        t_mutation_gen += float(result["mutation_s"])
-                        pairing_cuts_gen += int(result.get("pairing_attempt_count", 0))
-                        child = result["child"]
-                        if child is None:
-                            reason = result.get("failure_reason") or "unknown"
-                            retry_failure_reasons_gen[reason] = (
-                                retry_failure_reasons_gen.get(reason, 0) + 1
-                            )
-                            continue
-                        pending_inserts.append((child, result["desc"]))
-                    if pending_inserts:
-                        t0 = perf_counter()
-                        with da.c:
-                            for child, desc in pending_inserts:
-                                database_retry(
-                                    lambda _a3=child, _desc=desc: (
-                                        da.add_unrelaxed_candidate(
-                                            _a3, description=_desc
-                                        )
-                                    ),
-                                    config=PRESET_HPC,
-                                    operation_name="add_unrelaxed_offspring",
-                                )
-                                created += 1
-                        t_db_unrelaxed_gen += perf_counter() - t0
-            finally:
-                # The pool is reused across generations; only clear the cached
-                # worker state. Shutdown happens once after the generational loop.
-                _OFFSPRING_WORKER_STATE.clear()
-
-            generation_acceptance = created / max(attempts, 1)
-            recent_acceptance_ratios.append(generation_acceptance)
-            profile_counters["offspring_attempts_total"] += attempts
-            profile_counters["pairing_cut_attempts_total"] = (
-                profile_counters.get("pairing_cut_attempts_total", 0) + pairing_cuts_gen
-            )
-            for reason, count in retry_failure_reasons_gen.items():
-                profile_retry_failures[reason] = (
-                    profile_retry_failures.get(reason, 0) + count
-                )
-            profile_timings["offspring_mutation_queue_s"] = profile_timings.get(
-                "offspring_mutation_queue_s", 0.0
-            ) + (perf_counter() - t_loop)
-            profile_timings["offspring_parent_select_s"] = (
-                profile_timings.get("offspring_parent_select_s", 0.0)
-                + t_parent_select_gen
-            )
-            profile_timings["offspring_operator_setup_s"] = (
-                profile_timings.get("offspring_operator_setup_s", 0.0)
-                + t_operator_setup_gen
-            )
-            profile_timings["offspring_crossover_s"] = (
-                profile_timings.get("offspring_crossover_s", 0.0) + t_crossover_gen
-            )
-            profile_timings["offspring_mutation_s"] = (
-                profile_timings.get("offspring_mutation_s", 0.0) + t_mutation_gen
-            )
-            profile_timings["offspring_unrelaxed_insert_s"] = (
-                profile_timings.get("offspring_unrelaxed_insert_s", 0.0)
-                + t_db_unrelaxed_gen
-            )
-            profile_timings["offspring_parallel_wall_s"] = (
-                profile_timings.get("offspring_parallel_wall_s", 0.0)
-                + t_offspring_parallel_wall_gen
-            )
-            profile_counters["offspring_created"] += created
-            profile_counters["offspring_mutations_requested"] = profile_counters.get(
-                "offspring_mutations_requested", 0
-            ) + sum(
-                1 for r in generation_all_job_results if r.get("mutation_requested")
-            )
-            profile_counters["offspring_mutations_applied"] = profile_counters.get(
-                "offspring_mutations_applied", 0
-            ) + sum(1 for r in generation_all_job_results if r.get("mutation_applied"))
-
-            log_generation_offspring_summaries(
-                logger,
-                verbosity=verbosity,
-                job_results=generation_all_job_results,
-                total_jobs=total_crossover_jobs_gen,
-                created=created,
-                n_offspring=n_offspring,
-                attempts=attempts,
-            )
-
-            # Ask TorchSim relaxer to process available unrelaxed candidates now.
-            # Enforce a per-generation limit: when `batch_size` is None, target the
-            # full population so a single relax_batch submission keeps the autobatcher's
-            # in-flight swap reservoir full (its budget tracks the systems handed to
-            # one call). This maximizes GPU utilization; a user-set `batch_size`
-            # (non-None) still caps the call as before.
-            per_gen_max = (
-                batch_size
-                if batch_size is not None
-                else max(n_offspring, population_size)
-            )
-            pre_db_read = float(profile_timings.get("db_read_s", 0.0))
-            pre_relax = float(profile_timings.get("relax_batch_s", 0.0))
-            pre_db_write = float(profile_timings.get("db_write_s", 0.0))
-            pre_pop_update = float(profile_timings.get("population_update_s", 0.0))
-            t0_relax_call = perf_counter()
-            eligible_count, ineligible_count, ineligible_reasons = (
-                _relax_unrelaxed_candidates(
-                    da,
-                    relaxer,
-                    population=population,
-                    max_batch=per_gen_max,
-                    generation=generation,
-                    run_id=run_id,
-                    surface_config=surface_config,
-                    n_slab=n_slab,
-                    n_frozen_prefix=n_fixed,
-                    system_type=system_type,
-                    profiling=profile_timings,
-                    counters=profile_counters,
-                    composition=composition,
-                    adsorbate_definition=adsorbate_definition,
-                    connectivity_factor=connectivity_factor,
-                    cluster_adsorbate_config=cluster_adsorbate_config,
-                    allow_cluster_fragmentation=allow_cluster_fragmentation,
-                    allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                    enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-                    freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                    adsorbate_fragment_templates=adsorbate_fragment_template,
-                )
-            )
-            offspring_count = eligible_count
-            relax_call_wall_s = perf_counter() - t0_relax_call
-            post_db_read = float(profile_timings.get("db_read_s", 0.0))
-            post_relax = float(profile_timings.get("relax_batch_s", 0.0))
-            post_db_write = float(profile_timings.get("db_write_s", 0.0))
-            post_pop_update = float(profile_timings.get("population_update_s", 0.0))
-            gen_db_read_s = max(0.0, post_db_read - pre_db_read)
-            gen_relax_s = max(0.0, post_relax - pre_relax)
-            gen_db_write_s = max(0.0, post_db_write - pre_db_write)
-            gen_pop_update_s_from_relax = max(0.0, post_pop_update - pre_pop_update)
-            pop_update_s = gen_pop_update_s_from_relax
-            if verbosity >= 1 and (eligible_count + ineligible_count) > 0:
-                reason_detail = format_count_summary(ineligible_reasons)
-                reason_suffix = f" ({reason_detail})" if reason_detail else ""
-                log_info_v(
-                    logger,
-                    "Relaxation: %d/%d GA-eligible, %d ineligible%s",
-                    eligible_count,
-                    eligible_count + ineligible_count,
-                    ineligible_count,
-                    reason_suffix,
-                    verbosity=verbosity,
-                )
-            if offspring_count > 0:
-                profile_counters["offspring_relaxed"] += int(offspring_count)
-
-            if per_generation is not None:
-                per_generation.append(
-                    {
-                        "generation": int(generation),
-                        "n_offspring_target": int(n_offspring),
-                        "offspring_created": int(created),
-                        "attempts": int(attempts),
-                        "acceptance_ratio": float(generation_acceptance),
-                        "offspring_relaxed_this_call": int(offspring_count),
-                        "retry_failures": dict(retry_failure_reasons_gen),
-                        "timings_s": {
-                            "parent_select_s": t_parent_select_gen,
-                            "operator_setup_s": t_operator_setup_gen,
-                            "crossover_s": t_crossover_gen,
-                            "mutation_s": t_mutation_gen,
-                            "db_unrelaxed_insert_s": t_db_unrelaxed_gen,
-                            "offspring_parallel_wall_s": t_offspring_parallel_wall_gen,
-                            "torchsim_db_read_s": gen_db_read_s,
-                            "torchsim_relax_s": gen_relax_s,
-                            "torchsim_db_write_s": gen_db_write_s,
-                            "torchsim_relax_call_wall_s": relax_call_wall_s,
-                            "population_update_s": pop_update_s,
-                            "population_update_s_from_relax": gen_pop_update_s_from_relax,
-                            "offspring_loop_wall_s": perf_counter() - t_loop,
-                        },
-                    }
-                )
-
-            if early_stopping_niter > 0:
-                best_value, generations_without_improvement, should_stop = (
-                    update_early_stopping_state_unified(
-                        population=population,
-                        fitness_strategy=fitness_strategy,
-                        best_value=best_value,
-                        generations_without_improvement=generations_without_improvement,
-                        early_stopping_niter=early_stopping_niter,
+                if operator_credit is not None:
+                    decay_operator_credit(operator_credit)
+                    adaptive_config["operator_credit"] = snapshot_operator_credit(
+                        operator_credit
                     )
-                )
-                if should_stop:
-                    stopping_metric = (
-                        "fitness"
-                        if fitness_strategy != FitnessStrategy.LOW_ENERGY
-                        else "energy"
-                    )
-                    log_info_v(
-                        logger,
-                        "Early stopping triggered: no %s improvement for %d generations (best %s: %.6f)",
-                        stopping_metric,
-                        generations_without_improvement,
-                        stopping_metric,
-                        best_value,
-                        verbosity=verbosity,
-                    )
-                    break
 
-        _relax_unrelaxed_candidates(
-            da,
-            relaxer,
-            population=population,
-            max_batch=batch_size,
-            force=True,
-            run_id=run_id,
-            surface_config=surface_config,
-            n_slab=n_slab,
-            n_frozen_prefix=n_fixed,
-            system_type=system_type,
-            profiling=profile_timings,
-            counters=profile_counters,
-            composition=composition,
-            adsorbate_definition=adsorbate_definition,
-            connectivity_factor=connectivity_factor,
-            cluster_adsorbate_config=cluster_adsorbate_config,
-            allow_cluster_fragmentation=allow_cluster_fragmentation,
-            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-            enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            adsorbate_fragment_templates=adsorbate_fragment_template,
-        )
+            _run_ga_generation_step(
+                generation,
+                da,
+                population,
+                active_relaxer,
+                offspring_ctx,
+                telemetry,
+                gpu_relax_worker,
+                adaptive_config,
+                current_mutation_probability,
+                population_size,
+                n_offspring,
+                batch_size,
+                n_jobs_offspring,
+                retry_cfg,
+                recent_acceptance_ratios,
+                relax_commit_kwargs,
+                rng,
+            )
+            (
+                best_value,
+                last_diversity_epoch,
+                generations_without_improvement,
+                should_stop,
+            ) = _update_ga_generation_metrics(
+                population,
+                fitness_strategy,
+                best_value,
+                last_diversity_epoch,
+                generations_without_improvement,
+                early_stopping_niter,
+                use_adaptive_mutations,
+                resolved_ga_energy_tol,
+                verbosity,
+            )
+            if should_stop:
+                break
 
-        all_candidates = database_retry(
-            da.get_all_relaxed_candidates,
-            config=PRESET_HPC,
-            operation_name="get_final_all_relaxed_candidates",
-        )
-        if run_id is not None:
-            all_candidates = filter_by_tags(all_candidates, run_id=run_id)
-        all_candidates = [
-            cand
-            for cand in all_candidates
-            if bool(get_tag(cand, "ga_eligible", default=False))
-        ]
-        all_minima = extract_minima_from_database(all_candidates)
-
-        log_info_v(
-            logger,
-            "GA evolution complete: found %d minima",
-            len(all_minima),
-            verbosity=verbosity,
-        )
-        drain_inductor_filelock_summary(logger)
-
-        # Sort by fitness (highest first) for non-default strategies
-        sort_minima_by_fitness(
-            all_minima=all_minima,
-            fitness_strategy=fitness_strategy,
-            logger=logger,
-        )
-        profile_timings["total_wall_s"] = perf_counter() - profile_t0
-        profile_timings["kind"] = "ga"
-        relax_total = ga_relax_seconds_from_timings(profile_timings)
-        profile_timings["relax_total_s"] = relax_total
-        profile_timings["cpu_non_relax_s"] = cpu_non_relax_seconds_from_timings(
-            profile_timings
-        )
-        log_timing_summary(logger, "torchsim_ga", profile_timings, verbosity=verbosity)
-        extra_payload: dict[str, Any] = {
-            "counters": profile_counters,
-            "retry_failures": profile_retry_failures,
-        }
-        if per_generation is not None:
-            extra_payload["per_generation"] = per_generation
-        timing_dir = timing_output_dir if timing_output_dir is not None else output_dir
-        run_id_for_timing = os.path.basename(str(timing_dir).rstrip(os.sep))
-        out_payload = build_timing_payload(
-            backend="torchsim_ga",
-            timings_s=profile_timings,
-            run_id=run_id_for_timing,
-            extra=extra_payload,
-        )
-        emit_timing_data(
-            out_payload,
-            write_timing_json=write_timing_json,
-            output_dir=output_dir,
-            timing_output_dir=timing_output_dir,
-            timing_collector=timing_collector,
-        )
-
-        return all_minima
-
-    finally:
-        # Shut down the hoisted offspring pool once (it was created lazily and
-        # reused across generations) before closing the data connection.
-        if offspring_executor is not None:
-            offspring_executor.shutdown(wait=True)
-        close_data_connection(da, log_errors=False)
+        return _finalize_ga_run(da, telemetry, ga_write_ctx)

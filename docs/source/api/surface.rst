@@ -10,12 +10,13 @@ see :doc:`/surface_slab_guide`.
 Deposition and adsorbate initialization
 ---------------------------------------
 
-:func:`~scgo.surface.create_deposited_cluster` builds initial
+:func:`~scgo.surface.deposition.create_deposited_cluster` builds initial
 structures for ``surface_cluster`` and ``surface_cluster_adsorbate``:
 
 - **Plain cluster**: gas-phase seed via :mod:`scgo.initialization` (``init_mode``
   on :class:`~scgo.surface.config.SurfaceSystemConfig`), then rotate/translate
-  above the slab with covalent-radius connectivity height heuristics.
+  above the slab. Height is the covalent window of the lowest cluster atom,
+  intersected with any adsorption-height override.
 - **Cluster + adsorbate**: hierarchical core + fragment placement (hull sites,
   ranked steric candidates), then deposit with surface-biased rotation.
 - **Adsorbate-only mobile region** (empty ``core_symbols``): fragments placed
@@ -24,29 +25,19 @@ structures for ``surface_cluster`` and ``surface_cluster_adsorbate``:
 
 For ``surface`` / ``surface_adsorbate``, GA/BH search the top slab layers
 (see :mod:`scgo.surface.partition`). Bare ``surface`` seeds rattle top-layer
-atoms; ``surface_adsorbate`` deposits adsorbate fragments onto the slab and
-searches top layers plus adsorbates. Planar graphite/graphene top layers use
-:func:`~scgo.cluster_adsorbate.sites.planar_layer_site_candidates` when the
-3D convex hull has no sites.
+atoms (and diversify chemical orderings across mobile lattice sites on
+multimetallic slabs via :class:`~scgo.algorithms.start_generators.SurfaceSlabStartGenerator`);
+``surface_adsorbate`` deposits adsorbate fragments onto the slab and searches
+top layers plus adsorbates. Planar metal and graphite/graphene top layers use
+:func:`~scgo.cluster_adsorbate.sites.planar_layer_site_candidates` (including
+Voronoi-ridge long bridges on open facets such as ``fcc(110)`` and an
+unoccluded-atom fallback in :func:`~scgo.surface.deposition.slab_surface_layer`
+on stepped surfaces such as ``fcc(211)``).
 
 .. autoclass:: scgo.surface.config.SurfaceSystemConfig
    :members:
    :show-inheritance:
    :exclude-members: _*
-
-.. autofunction:: scgo.surface.make_surface_config
-.. autofunction:: scgo.surface.make_graphite_surface_config
-.. autofunction:: scgo.surface.make_hopg_5x5_graphite_surface_config
-.. autofunction:: scgo.surface.make_defected_graphite_surface_config
-.. autofunction:: scgo.surface.make_hopg_5x5_defected_graphite_surface_config
-.. autofunction:: scgo.surface.make_n_doped_graphite_surface_config
-.. autofunction:: scgo.surface.build_graphene_slab
-.. autofunction:: scgo.surface.build_monovacancy_graphene_slab
-.. autofunction:: scgo.surface.make_graphene_surface_config
-.. autofunction:: scgo.surface.describe_surface_config
-.. autofunction:: scgo.surface.create_deposited_cluster
-.. autofunction:: scgo.surface.create_deposited_cluster_batch
-.. autofunction:: scgo.surface.adsorption_energy
 
 Slab search partitioning
 ------------------------

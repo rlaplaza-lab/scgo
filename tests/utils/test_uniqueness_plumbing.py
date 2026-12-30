@@ -13,7 +13,7 @@ from scgo.constants import (
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
-from scgo.ts_search.transition_state import calculate_structure_similarity
+from scgo.ts_search.neb_alignment import calculate_structure_similarity
 from scgo.utils.comparators import (
     ComparatorBlocks,
     PureInteratomicDistanceComparator,
@@ -64,9 +64,10 @@ def test_filter_unique_minima_resolved_geometry_supported_cluster() -> None:
         surface_config=cfg,
         counts=(n_deposit, 0),
     )
-    # Frozen support → single deposit role → no blocks; compare the deposit
-    # window only (production search_mobile_count), not the fixed slab.
-    assert geo.blocks is None
+    # Frozen support stays in the fingerprint as the registry block. Intra-slab
+    # pairs of an identical slab add nothing; a moved deposit atom does not match.
+    assert geo.blocks is not None
+    assert [b.role for b in geo.blocks.blocks] == ["mobile_slab", "deposit"]
     rng = np.random.default_rng(4)
     base = np.vstack(
         [cfg.slab.get_positions(), rng.uniform(0, 3, (n_deposit, 3)) + [0, 0, 10]]
@@ -116,22 +117,37 @@ def test_diversity_scorer_weighted_slab_slices() -> None:
 
     score_moved_uniform = scorer_uniform.score(moved_b)
     score_moved_low = scorer_low.score(moved_b)
-    # Support-only differences contribute less when the slab is downweighted.
+    # Support-only perturbations vanish completely when mobile_slab and cross weights are 0.
+    assert score_moved_low == pytest.approx(0.0)
     assert score_moved_low < score_moved_uniform
     # Deposit-identical structure scores exactly zero at weight zero.
     assert scorer_low.score(ref_b) == pytest.approx(0.0)
+    # Deposit-distorted structure must score strictly positive even under scorer_low.
+    distorted = ref_a.copy()
+    dpos = distorted.get_positions()
+    dpos[9, 0] += 0.6
+    distorted.set_positions(dpos)
+    assert scorer_low.score(distorted) > 0.0
 
 
 def test_diversity_scorer_block_descriptors_match_comparator() -> None:
-    _, ref_b = _pt_support_plus_tetramer(None, tetramer_shift=1.0)
+    ref_a, ref_b = _pt_support_plus_tetramer(None, tetramer_shift=1.0)
     blocks = ComparatorBlocks.from_ranges([("mobile_slab", 0, 9), ("deposit", 9, 13)])
     comparator = PureInteratomicDistanceComparator(n_top=13, blocks=blocks)
     scorer = DiversityScorer([ref_b], comparator)
 
     assert comparator.get_differences(ref_b, ref_b) == (0.0, 0.0)
-    # Descriptor extraction must not raise and must stay length-stable.
-    desc = scorer._atoms_to_descriptor(ref_b)
-    assert len(desc) == len(scorer._atoms_to_descriptor(ref_b.copy()))
+    assert scorer.score(ref_b) == pytest.approx(0.0)
+    cum_diff, _max_diff = comparator.get_differences(ref_b, ref_a)
+    assert cum_diff > 0.0
+    vec_score = scorer.score(ref_a)
+    pair_score = scorer._score_pairwise(ref_a)
+    assert vec_score > 0.0 and pair_score > 0.0
+    assert vec_score == pytest.approx(pair_score, rel=1e-12)
+    desc, layout = scorer._atoms_to_descriptor_with_layout(ref_b)
+    desc_copy, layout_copy = scorer._atoms_to_descriptor_with_layout(ref_b.copy())
+    assert len(desc) == len(desc_copy)
+    assert layout == layout_copy
 
 
 def test_calculate_structure_similarity_with_blocks_skips_slicing() -> None:
@@ -173,3 +189,13 @@ def test_calculate_structure_similarity_with_blocks_skips_slicing() -> None:
     # terms must see the registry difference.
     assert mx > 0.1
     assert similar is False
+
+
+def test_uniqueness_settings_from_mapping_rejects_non_mapping_weights() -> None:
+    from scgo.exceptions import SCGOValidationError
+    from scgo.utils.comparators import uniqueness_settings_from_mapping
+
+    with pytest.raises(
+        SCGOValidationError, match="comparator_component_weights.*mapping"
+    ):
+        uniqueness_settings_from_mapping({"comparator_component_weights": "bad"})

@@ -8,7 +8,6 @@ modules have their own pages under ``api/``.
 Surface and adsorption
 ----------------------
 
-.. autofunction:: scgo.adsorption_energy
 .. autofunction:: scgo.is_true_minimum
 .. autofunction:: scgo.perform_local_relaxation
 
@@ -21,12 +20,9 @@ Database
 Surface configuration builders
 ------------------------------
 
-.. autofunction:: scgo.make_surface_config
 .. autofunction:: scgo.make_graphite_surface_config
-.. autofunction:: scgo.make_hopg_5x5_graphite_surface_config
 .. autofunction:: scgo.make_graphene_surface_config
 .. autofunction:: scgo.make_defected_graphite_surface_config
-.. autofunction:: scgo.make_hopg_5x5_defected_graphite_surface_config
 .. autofunction:: scgo.make_n_doped_graphite_surface_config
 
 Parameter resolution
@@ -34,6 +30,11 @@ Parameter resolution
 
 .. autofunction:: scgo.get_ts_search_params
 .. autofunction:: scgo.get_system_path_key
+
+Runtime
+-------
+
+.. autofunction:: scgo.configure
 
 Logging
 -------

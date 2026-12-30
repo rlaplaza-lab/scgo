@@ -1,33 +1,40 @@
 """Connectivity-factor specs: global float or per-element / per-pair multipliers.
 
-Bonded means ``distance <= threshold``. Thresholds:
+Bonded means ``distance <= threshold``. The default global factor is
+``CONNECTIVITY_FACTOR`` (1.2). Thresholds:
 
 - float ``f``: ``(r_i + r_j) * f``
 - element dict: ``r_i * f_i + r_j * f_j`` (missing symbols use ``CONNECTIVITY_FACTOR``)
 - pair entry ``("Pt", "C")`` / ``"Pt-C"``: ``(r_i + r_j) * f_ij`` (order-independent)
 - mixed dict: pair entries override the element-derived threshold
-
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Real
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, Literal, TypeAlias
 
 import numpy as np
 
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+from scgo.initialization.atomic_radii import get_covalent_radius
+from scgo.initialization.initialization_config import (
+    CLASH_HARD_CAP_FACTOR,
+    CONNECTIVITY_FACTOR,
+)
+from scgo.utils.validation import validate_element_symbol
 
-# User-facing input: real scalar (incl. numpy floats) or element/pair mapping.
-ConnectivityFactorInput = Real | Mapping[Any, float]
+# User-facing input: real scalar or element/pair mapping.
+ConnectivityFactorInput: TypeAlias = int | float | Mapping[Any, float]  # noqa: UP040
 
 # Canonical pair key after normalize: sorted chemical symbols.
-PairKey = tuple[str, str]
+PairKey: TypeAlias = tuple[str, str]  # noqa: UP040
 
-SpecKind = Literal["global", "element", "pair", "mixed"]
+SpecKind: TypeAlias = Literal["global", "element", "pair", "mixed"]  # noqa: UP040
 
 
 @dataclass(frozen=True)
@@ -47,6 +54,76 @@ class NormalizedConnectivityFactor:
     global_factor: float | None
     element_items: tuple[tuple[str, float], ...]
     pair_items: tuple[tuple[PairKey, float], ...]
+    _element_dict: dict[str, float] = field(init=False, repr=False, compare=False)
+    _pair_dict: dict[PairKey, float] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        has_global = self.global_factor is not None
+        has_overrides = bool(self.element_items or self.pair_items)
+        if has_global == has_overrides:
+            raise SCGOValidationError(
+                "NormalizedConnectivityFactor requires either global_factor alone "
+                "or element_items/pair_items with global_factor=None."
+            )
+        if has_global:
+            validated = _validate_positive_factor("global_factor", self.global_factor)
+            object.__setattr__(self, "global_factor", validated)
+            object.__setattr__(self, "_element_dict", {})
+            object.__setattr__(self, "_pair_dict", {})
+            return
+
+        element_dict: dict[str, float] = {}
+        for el_entry in self.element_items:
+            if not isinstance(el_entry, tuple) or len(el_entry) != 2:
+                raise SCGOValidationError(
+                    f"element_items entries must be (symbol, factor) pairs, got {el_entry!r}."
+                )
+            sym, raw_val = el_entry
+            if not isinstance(sym, str):
+                raise SCGOValidationError(
+                    f"element_items key must be a chemical element symbol, got {sym!r}."
+                )
+            _record_element_entry(
+                element_dict, sym, raw_val, context_prefix="element_items"
+            )
+
+        pair_dict: dict[PairKey, float] = {}
+        for pair_entry in self.pair_items:
+            if not isinstance(pair_entry, tuple) or len(pair_entry) != 2:
+                raise SCGOValidationError(
+                    f"pair_items entries must be ((sym_a, sym_b), factor) pairs, got {pair_entry!r}."
+                )
+            raw_pair, raw_val = pair_entry
+            pair = _parse_pair_key(raw_pair)
+            if pair is None or not isinstance(raw_pair, tuple):
+                raise SCGOValidationError(
+                    f"pair_items key must be a (sym_a, sym_b) tuple, got {raw_pair!r}."
+                )
+            _record_pair_entry(
+                pair_dict, pair, raw_pair, raw_val, context_prefix="pair_items"
+            )
+
+        object.__setattr__(self, "element_items", tuple(sorted(element_dict.items())))
+        object.__setattr__(self, "pair_items", tuple(sorted(pair_dict.items())))
+        object.__setattr__(self, "_element_dict", element_dict)
+        object.__setattr__(self, "_pair_dict", pair_dict)
+
+    @classmethod
+    def _from_validated(
+        cls,
+        *,
+        global_factor: float | None,
+        element_dict: dict[str, float],
+        pair_dict: dict[PairKey, float],
+    ) -> NormalizedConnectivityFactor:
+        """Fast-path constructor when caller already validated elements/pairs."""
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "global_factor", global_factor)
+        object.__setattr__(obj, "element_items", tuple(sorted(element_dict.items())))
+        object.__setattr__(obj, "pair_items", tuple(sorted(pair_dict.items())))
+        object.__setattr__(obj, "_element_dict", element_dict)
+        object.__setattr__(obj, "_pair_dict", pair_dict)
+        return obj
 
     def is_global(self) -> bool:
         return (
@@ -67,12 +144,12 @@ class NormalizedConnectivityFactor:
         return "element"
 
     @property
-    def element_factors(self) -> dict[str, float]:
-        return dict(self.element_items)
+    def element_factors(self) -> Mapping[str, float]:
+        return MappingProxyType(self._element_dict)
 
     @property
-    def pair_factors(self) -> dict[PairKey, float]:
-        return dict(self.pair_items)
+    def pair_factors(self) -> Mapping[PairKey, float]:
+        return MappingProxyType(self._pair_dict)
 
 
 def _parse_pair_key(key: object) -> PairKey | None:
@@ -90,18 +167,65 @@ def _parse_pair_key(key: object) -> PairKey | None:
     return None
 
 
-def _validate_positive_factor(name: str, value: object) -> float:
-    try:
-        f = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as e:
+def _validate_positive_factor(name: str, value: Any) -> float:
+    label = name if "connectivity_factor" in name else f"connectivity_factor {name}"
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, Real)
+        or not math.isfinite(float(value))
+        or float(value) <= 0.0
+    ):
         raise SCGOValidationError(
-            f"connectivity_factor {name} must be a positive number, got {value!r}"
-        ) from e
-    if not np.isfinite(f) or f <= 0.0:
-        raise SCGOValidationError(
-            f"connectivity_factor {name} must be a positive finite number, got {f}"
+            f"{label} must be a positive finite number, got {value!r}"
         )
-    return f
+    return float(value)
+
+
+def _record_element_entry(
+    element_dict: dict[str, float],
+    sym: str,
+    raw_val: object,
+    *,
+    context_prefix: str,
+) -> None:
+    label = f"{context_prefix}[{sym!r}]"
+    validate_element_symbol(sym, label=label)
+    val = _validate_positive_factor(label, raw_val)
+    if sym in element_dict and element_dict[sym] != val:
+        raise SCGOValidationError(
+            f"{context_prefix} has conflicting values for {sym!r}: "
+            f"{element_dict[sym]} vs {val}."
+        )
+    element_dict[sym] = val
+
+
+def _record_pair_entry(
+    pair_dict: dict[PairKey, float],
+    pair: PairKey,
+    raw_key: object,
+    raw_val: object,
+    *,
+    context_prefix: str,
+) -> None:
+    label = f"{context_prefix}[{raw_key!r}]"
+    validate_element_symbol(pair[0], label=label)
+    validate_element_symbol(pair[1], label=label)
+    val = _validate_positive_factor(label, raw_val)
+    if pair in pair_dict and pair_dict[pair] != val:
+        raise SCGOValidationError(
+            f"{context_prefix} has conflicting values for pair {pair[0]}-{pair[1]}: "
+            f"{pair_dict[pair]} vs {val}."
+        )
+    pair_dict[pair] = val
+
+
+_DEFAULT_CONNECTIVITY_FACTOR: NormalizedConnectivityFactor = (
+    NormalizedConnectivityFactor._from_validated(
+        global_factor=float(CONNECTIVITY_FACTOR),
+        element_dict={},
+        pair_dict={},
+    )
+)
 
 
 def normalize_connectivity_factor(
@@ -116,15 +240,15 @@ def normalize_connectivity_factor(
     if isinstance(spec, NormalizedConnectivityFactor):
         return spec
     if spec is None:
-        return NormalizedConnectivityFactor(
-            global_factor=float(CONNECTIVITY_FACTOR),
-            element_items=(),
-            pair_items=(),
+        return _DEFAULT_CONNECTIVITY_FACTOR
+    if isinstance(spec, (bool, np.bool_)):
+        raise SCGOValidationError(
+            f"{name} must be a float or a mapping, got {type(spec).__name__}"
         )
-    if isinstance(spec, Real) and not isinstance(spec, bool):
+    if isinstance(spec, Real):
         f = _validate_positive_factor(name, spec)
-        return NormalizedConnectivityFactor(
-            global_factor=f, element_items=(), pair_items=()
+        return NormalizedConnectivityFactor._from_validated(
+            global_factor=f, element_dict={}, pair_dict={}
         )
     if not isinstance(spec, Mapping):
         raise SCGOValidationError(
@@ -139,19 +263,19 @@ def normalize_connectivity_factor(
     for key, raw in spec.items():
         pair = _parse_pair_key(key)
         if pair is not None:
-            pair_factors[pair] = _validate_positive_factor(f"{name}[{key!r}]", raw)
+            _record_pair_entry(pair_factors, pair, key, raw, context_prefix=name)
             continue
         if isinstance(key, str) and key and "-" not in key:
-            element_factors[key] = _validate_positive_factor(f"{name}[{key!r}]", raw)
+            _record_element_entry(element_factors, key, raw, context_prefix=name)
             continue
         raise SCGOValidationError(
             f"{name} key {key!r} must be an element symbol (e.g. 'Pt') or a "
             "pair ('Pt-C' or ('Pt', 'C'))"
         )
-    return NormalizedConnectivityFactor(
+    return NormalizedConnectivityFactor._from_validated(
         global_factor=None,
-        element_items=tuple(sorted(element_factors.items())),
-        pair_items=tuple(sorted(pair_factors.items())),
+        element_dict=element_factors,
+        pair_dict=pair_factors,
     )
 
 
@@ -159,9 +283,9 @@ def _element_scales_array(
     symbols: Sequence[str], spec: NormalizedConnectivityFactor
 ) -> np.ndarray:
     """Per-atom element scales (length ``len(symbols)``)."""
-    if spec.global_factor is not None and not spec.element_items:
+    if spec.global_factor is not None:
         return np.full(len(symbols), float(spec.global_factor), dtype=float)
-    lookup = spec.element_factors
+    lookup = spec._element_dict
     default = float(CONNECTIVITY_FACTOR)
     return np.array([float(lookup.get(s, default)) for s in symbols], dtype=float)
 
@@ -175,53 +299,15 @@ def pair_bond_threshold(
 ) -> float:
     """Bond distance threshold for one atom pair under ``spec``."""
     pair: PairKey = (sym_i, sym_j) if sym_i <= sym_j else (sym_j, sym_i)
-    if pair in spec.pair_factors:
-        return (r_i + r_j) * float(spec.pair_factors[pair])
-    if spec.global_factor is not None and not spec.element_items:
+    pair_map = spec._pair_dict
+    if pair in pair_map:
+        return (r_i + r_j) * float(pair_map[pair])
+    if spec.global_factor is not None:
         return (r_i + r_j) * float(spec.global_factor)
-    f_i = float(spec.element_factors.get(sym_i, CONNECTIVITY_FACTOR))
-    f_j = float(spec.element_factors.get(sym_j, CONNECTIVITY_FACTOR))
+    el_map = spec._element_dict
+    f_i = float(el_map.get(sym_i, CONNECTIVITY_FACTOR))
+    f_j = float(el_map.get(sym_j, CONNECTIVITY_FACTOR))
     return r_i * f_i + r_j * f_j
-
-
-def _element_threshold_matrix(radii: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    """``thresh[i,j] = r_i * s_i + r_j * s_j`` (equiv. ``(r_i+r_j)*f`` when scales equal)."""
-    return radii[:, None] * scales[:, None] + radii[None, :] * scales[None, :]
-
-
-def _apply_pair_overrides_matrix(
-    thresh: np.ndarray,
-    radii: np.ndarray,
-    symbols: Sequence[str],
-    pair_factors: Mapping[PairKey, float],
-) -> None:
-    """In-place: set ``thresh[i,j] = (r_i+r_j)*f_ij`` for matching symbol pairs."""
-    if not pair_factors:
-        return
-    by_sym: dict[str, list[int]] = {}
-    for i, sym in enumerate(symbols):
-        by_sym.setdefault(sym, []).append(i)
-    for (a, b), factor in pair_factors.items():
-        f = float(factor)
-        idx_a = by_sym.get(a)
-        idx_b = by_sym.get(b)
-        if not idx_a or not idx_b:
-            continue
-        if a == b:
-            ia = np.asarray(idx_a, dtype=int)
-            for i in ia:
-                js = ia[ia > i]
-                if js.size == 0:
-                    continue
-                vals = (radii[i] + radii[js]) * f
-                thresh[i, js] = vals
-                thresh[js, i] = vals
-        else:
-            ia = np.asarray(idx_a, dtype=int)
-            ib = np.asarray(idx_b, dtype=int)
-            vals = (radii[ia][:, None] + radii[ib][None, :]) * f
-            thresh[np.ix_(ia, ib)] = vals
-            thresh[np.ix_(ib, ia)] = vals.T
 
 
 def bond_threshold_matrix(
@@ -229,30 +315,37 @@ def bond_threshold_matrix(
     symbols: Sequence[str],
     spec: NormalizedConnectivityFactor,
 ) -> np.ndarray:
-    """Return an ``(n, n)`` matrix of pair bond thresholds.
-
-    Specializes by :meth:`NormalizedConnectivityFactor.kind`:
-
-    - ``global``: one multiply ``(r_i + r_j) * f``
-    - ``element``: ``r_i*s_i + r_j*s_j`` from a scales vector
-    - ``pair`` / ``mixed``: element (or unit-scale) base, then sparse pair overrides
-    """
-    n = len(radii)
-    if n == 0:
-        return np.zeros((0, 0), dtype=float)
-
-    kind = spec.kind()
-    if kind == "global":
-        thresh = (radii[:, None] + radii[None, :]) * float(spec.global_factor)
+    """Return an ``(n, n)`` matrix of pair bond thresholds (zero diagonal)."""
+    thresh = bond_threshold_cross_matrix(radii, symbols, radii, symbols, spec)
+    if thresh.size:
         np.fill_diagonal(thresh, 0.0)
-        return thresh
-
-    scales = _element_scales_array(symbols, spec)
-    thresh = _element_threshold_matrix(radii, scales)
-    if kind in ("pair", "mixed"):
-        _apply_pair_overrides_matrix(thresh, radii, symbols, spec.pair_factors)
-    np.fill_diagonal(thresh, 0.0)
     return thresh
+
+
+def _apply_pair_factor_overrides_to_1d(
+    out: np.ndarray,
+    radii_a: np.ndarray,
+    radii_b: np.ndarray,
+    symbols_a: Sequence[str],
+    symbols_b: Sequence[str],
+    i_idx: np.ndarray,
+    j_idx: np.ndarray,
+    pair_map: Mapping[PairKey, float],
+) -> None:
+    """Override 1-D thresholds in-place for pairs listed in ``pair_map``."""
+    if not pair_map or i_idx.size == 0:
+        return
+    sym_a_arr = np.asarray(symbols_a)
+    sym_b_arr = np.asarray(symbols_b)
+    sa = sym_a_arr[i_idx]
+    sb = sym_b_arr[j_idx]
+    for (a, b), factor in pair_map.items():
+        if a == b:
+            mask = (sa == a) & (sb == a)
+        else:
+            mask = ((sa == a) & (sb == b)) | ((sa == b) & (sb == a))
+        if np.any(mask):
+            out[mask] = (radii_a[i_idx[mask]] + radii_b[j_idx[mask]]) * float(factor)
 
 
 def bond_thresholds_for_pairs(
@@ -263,23 +356,9 @@ def bond_thresholds_for_pairs(
     spec: NormalizedConnectivityFactor,
 ) -> np.ndarray:
     """Thresholds for explicit ``(i, j)`` index arrays (vectorized by kind)."""
-    if i_idx.size == 0:
-        return np.empty(0, dtype=float)
-
-    kind = spec.kind()
-    if kind == "global":
-        return (radii[i_idx] + radii[j_idx]) * float(spec.global_factor)
-
-    scales = _element_scales_array(symbols, spec)
-    out = radii[i_idx] * scales[i_idx] + radii[j_idx] * scales[j_idx]
-    if kind in ("pair", "mixed") and spec.pair_factors:
-        pair_map = spec.pair_factors
-        for k, (i, j) in enumerate(zip(i_idx.tolist(), j_idx.tolist(), strict=True)):
-            sym_i, sym_j = symbols[i], symbols[j]
-            pair: PairKey = (sym_i, sym_j) if sym_i <= sym_j else (sym_j, sym_i)
-            if pair in pair_map:
-                out[k] = (radii[i] + radii[j]) * float(pair_map[pair])
-    return out
+    return bond_thresholds_for_cross_pairs(
+        radii, symbols, i_idx, radii, symbols, j_idx, spec
+    )
 
 
 def bond_threshold_cross_matrix(
@@ -300,19 +379,19 @@ def bond_threshold_cross_matrix(
 
     kind = spec.kind()
     if kind == "global":
-        return (radii_a[:, None] + radii_b[None, :]) * float(spec.global_factor)
+        return (radii_a[:, None] + radii_b[None, :]) * _require_global_factor(spec)
 
     scales_a = _element_scales_array(symbols_a, spec)
     scales_b = _element_scales_array(symbols_b, spec)
     thresh = radii_a[:, None] * scales_a[:, None] + radii_b[None, :] * scales_b[None, :]
-    if kind in ("pair", "mixed") and spec.pair_factors:
+    if spec._pair_dict:
         by_a: dict[str, list[int]] = {}
         by_b: dict[str, list[int]] = {}
         for i, sym in enumerate(symbols_a):
             by_a.setdefault(sym, []).append(i)
         for j, sym in enumerate(symbols_b):
             by_b.setdefault(sym, []).append(j)
-        for (a, b), factor in spec.pair_factors.items():
+        for (a, b), factor in spec._pair_dict.items():
             f = float(factor)
             for sym_left, sym_right in ((a, b), (b, a)) if a != b else ((a, b),):
                 ia = by_a.get(sym_left)
@@ -323,8 +402,6 @@ def bond_threshold_cross_matrix(
                 ib_arr = np.asarray(ib, dtype=int)
                 vals = (radii_a[ia_arr][:, None] + radii_b[ib_arr][None, :]) * f
                 thresh[np.ix_(ia_arr, ib_arr)] = vals
-                if a == b:
-                    break
     return thresh
 
 
@@ -343,58 +420,143 @@ def bond_thresholds_for_cross_pairs(
 
     kind = spec.kind()
     if kind == "global":
-        return (radii_a[i_idx] + radii_b[j_idx]) * float(spec.global_factor)
+        return (radii_a[i_idx] + radii_b[j_idx]) * _require_global_factor(spec)
 
     scales_a = _element_scales_array(symbols_a, spec)
     scales_b = _element_scales_array(symbols_b, spec)
     out = radii_a[i_idx] * scales_a[i_idx] + radii_b[j_idx] * scales_b[j_idx]
-    if kind in ("pair", "mixed") and spec.pair_factors:
-        pair_map = spec.pair_factors
-        for k, (i, j) in enumerate(zip(i_idx.tolist(), j_idx.tolist(), strict=True)):
-            sym_i, sym_j = symbols_a[i], symbols_b[j]
-            pair: PairKey = (sym_i, sym_j) if sym_i <= sym_j else (sym_j, sym_i)
-            if pair in pair_map:
-                out[k] = (radii_a[i] + radii_b[j]) * float(pair_map[pair])
+    if spec._pair_dict:
+        _apply_pair_factor_overrides_to_1d(
+            out,
+            radii_a,
+            radii_b,
+            symbols_a,
+            symbols_b,
+            i_idx,
+            j_idx,
+            spec._pair_dict,
+        )
     return out
 
 
+def effective_clash_factor(requested: float) -> float:
+    """Return ``requested``, or ``CLASH_HARD_CAP_FACTOR`` when that is larger."""
+    return max(float(requested), float(CLASH_HARD_CAP_FACTOR))
+
+
 def clash_threshold_matrix(radii: np.ndarray, min_distance_factor: float) -> np.ndarray:
-    """Steric clash threshold matrix: ``(r_i + r_j) * min_distance_factor``."""
-    return (radii[:, None] + radii[None, :]) * float(min_distance_factor)
+    """Steric clash thresholds ``(r_i + r_j) * effective_clash_factor``."""
+    factor = effective_clash_factor(min_distance_factor)
+    return (radii[:, None] + radii[None, :]) * factor
 
 
-def max_connectivity_scale(spec: NormalizedConnectivityFactor) -> float:
-    """Largest multiplier in the spec (KDTree query radius / conservative bounds)."""
+def bond_thresholds_to_atom(
+    neighbor_radii: np.ndarray,
+    neighbor_symbols: Sequence[str],
+    atom_radius: float,
+    atom_symbol: str,
+    spec: NormalizedConnectivityFactor,
+) -> np.ndarray:
+    """Bond threshold between one atom and each neighbor under ``spec``.
+
+    Uses the pair formula (global, per-element, or per-pair), not the largest
+    multiplier in the spec.
+    """
+    n = len(neighbor_radii)
+    if n == 0:
+        return np.empty(0, dtype=float)
+    r_arr = np.asarray(neighbor_radii, dtype=float)
     if spec.is_global():
-        assert spec.global_factor is not None
-        return float(spec.global_factor)
-    values: list[float] = []
-    if spec.global_factor is not None:
-        values.append(float(spec.global_factor))
-    values.extend(float(v) for _, v in spec.element_items)
-    values.extend(float(v) for _, v in spec.pair_items)
-    if spec.element_items and spec.global_factor is None:
-        values.append(float(CONNECTIVITY_FACTOR))
-    if spec.pair_items and not spec.element_items:
-        values.append(float(CONNECTIVITY_FACTOR))
-    return max(values) if values else float(CONNECTIVITY_FACTOR)
+        return (r_arr + float(atom_radius)) * _require_global_factor(spec)
+    return bond_thresholds_for_cross_pairs(
+        r_arr,
+        list(neighbor_symbols),
+        np.arange(n, dtype=int),
+        np.asarray([float(atom_radius)], dtype=float),
+        [str(atom_symbol)],
+        np.zeros(n, dtype=int),
+        spec,
+    )
 
 
-def min_connectivity_scale(spec: NormalizedConnectivityFactor) -> float:
-    """Smallest multiplier in the spec (steric-floor comparisons)."""
+def _require_global_factor(spec: NormalizedConnectivityFactor) -> float:
+    factor = spec.global_factor
+    if factor is None:
+        raise SCGOValidationError("Global connectivity spec is missing global_factor.")
+    return float(factor)
+
+
+def _scale_values(
+    spec: NormalizedConnectivityFactor,
+    symbols: Sequence[str] | None = None,
+) -> list[float]:
     if spec.is_global():
-        assert spec.global_factor is not None
-        return float(spec.global_factor)
-    values: list[float] = []
-    if spec.global_factor is not None:
-        values.append(float(spec.global_factor))
-    values.extend(float(v) for _, v in spec.element_items)
-    values.extend(float(v) for _, v in spec.pair_items)
-    if spec.element_items and spec.global_factor is None:
+        return [_require_global_factor(spec)]
+    if symbols is None:
+        values: list[float] = [float(v) for _, v in spec.element_items]
+        values.extend(float(v) for _, v in spec.pair_items)
         values.append(float(CONNECTIVITY_FACTOR))
-    if spec.pair_items and not spec.element_items:
-        values.append(float(CONNECTIVITY_FACTOR))
-    return min(values) if values else float(CONNECTIVITY_FACTOR)
+        return values
+
+    counts: dict[str, int] = {}
+    for raw in symbols:
+        sym = str(raw)
+        counts[sym] = counts.get(sym, 0) + 1
+    unique = sorted(counts)
+    if not unique:
+        return [float(CONNECTIVITY_FACTOR)]
+
+    scoped: list[float] = []
+    for i, a in enumerate(unique):
+        for b in unique[i:]:
+            if a == b and counts[a] < 2 and len(unique) > 1:
+                continue
+            pair_key = (a, b) if a <= b else (b, a)
+            if pair_key in spec._pair_dict:
+                scoped.append(float(spec._pair_dict[pair_key]))
+            else:
+                scoped.append(
+                    float(spec._element_dict.get(a, float(CONNECTIVITY_FACTOR)))
+                )
+                if b != a:
+                    scoped.append(
+                        float(spec._element_dict.get(b, float(CONNECTIVITY_FACTOR)))
+                    )
+    return scoped or [float(CONNECTIVITY_FACTOR)]
+
+
+def max_connectivity_scale(
+    spec: NormalizedConnectivityFactor,
+    symbols: Sequence[str] | None = None,
+) -> float:
+    """Largest multiplier in the spec (scoped to ``symbols`` when provided)."""
+    return max(_scale_values(spec, symbols))
+
+
+def min_connectivity_scale(
+    spec: NormalizedConnectivityFactor,
+    symbols: Sequence[str] | None = None,
+) -> float:
+    """Smallest multiplier in the spec (scoped to ``symbols`` when provided)."""
+    return min(_scale_values(spec, symbols))
+
+
+def max_pair_bond_threshold(
+    syms_a: Sequence[str],
+    syms_b: Sequence[str],
+    spec: NormalizedConnectivityFactor,
+) -> float:
+    """Maximum ``pair_bond_threshold`` across all element pairs in ``syms_a x syms_b``."""
+    uniq_a = set(syms_a)
+    uniq_b = set(syms_b)
+    if not uniq_a or not uniq_b:
+        return 0.0
+    radii = {s: get_covalent_radius(s) for s in (uniq_a | uniq_b)}
+    return max(
+        pair_bond_threshold(radii[sa], radii[sb], sa, sb, spec)
+        for sa in uniq_a
+        for sb in uniq_b
+    )
 
 
 def format_connectivity_factor(spec: NormalizedConnectivityFactor) -> str:
@@ -412,20 +574,5 @@ def format_connectivity_factor(spec: NormalizedConnectivityFactor) -> str:
 def connectivity_factor_cache_key(spec: NormalizedConnectivityFactor) -> tuple:
     """Hashable cache key for template / placement caches."""
     if spec.is_global():
-        assert spec.global_factor is not None
-        return ("global", float(spec.global_factor))
+        return ("global", _require_global_factor(spec))
     return ("dict", spec.element_items, spec.pair_items)
-
-
-def connectivity_factor_for_json(
-    spec: ConnectivityFactorInput | NormalizedConnectivityFactor | None,
-) -> float | dict[str, float]:
-    """JSON-serializable form (pair keys as ``'A-B'``)."""
-    norm = normalize_connectivity_factor(spec)
-    if norm.is_global():
-        assert norm.global_factor is not None
-        return float(norm.global_factor)
-    out: dict[str, float] = {sym: float(v) for sym, v in norm.element_items}
-    for (a, b), v in norm.pair_items:
-        out[f"{a}-{b}"] = float(v)
-    return out

@@ -19,91 +19,85 @@ deposition:
    * - Mode
      - Behavior
    * - ``smart`` (default)
-     - Metropolis allocation across templates, seed+growth, and random_spherical.
-       Batch generation discovers strategies once, then assigns per-structure
-       seeds for reproducible parallel runs.
+     - Weighted four-tier allocation across ``exact`` reuse of prior
+       same-formula minima, ``template``, ``seed+growth``, and
+       ``random_spherical`` (log-scaled proportional slot targets with
+       guarantees and caps in batches; weighted probabilistic selection for
+       single structures). Exact-match reuse rebuilds clean ``Atoms``
+       coordinates—stripping stale database tags, calculators, and PBC—before
+       recentering in the fresh cubic cell and stamping
+       ``scgo_reused_from_previous_search`` provenance. Batch generation
+       discovers candidates once and assigns per-structure seeds for
+       reproducible parallel runs.
    * - ``seed+growth``
      - Grow from low-energy candidates in prior ``*.db`` searches (Boltzmann
        sampling by composition counts). Chain: DB combine+grow → random-seed
        growth → ``random_spherical`` when earlier stages yield no suitable
-       structure.
+       structure. When ``target_point_group`` is set, compatible seeds aligned
+       in the Cotton frame grow in ``target_point_group`` Wyckoff orbits,
+       small low-symmetry seeds (including ``C1`` seeds and relaxed dimers)
+       are rescued via Wyckoff coset replication (plus optional Wyckoff
+       completion), and incompatible seeds are discarded.
    * - ``random_spherical``
      - Iterative random placement with clash and connectivity checks; retries
        relax placement radii within user bounds.
    * - ``template``
-     - Icosahedral / decahedral / octahedral templates when available for the
-       target size. Exact magic-number shells are preferred; near-match
-       adjustment from the nearest magic number is only attempted when the
-       size is within ``MAGIC_NUMBER_TOLERANCE`` (default ±2). Falls back to
-       ``random_spherical`` when no usable template is produced.
+     - Classic polyhedra at magic sizes (± ``MAGIC_NUMBER_TOLERANCE``, default
+       2, with deterministic tie-breaking, coordination-balanced core-shell
+       alloy placement by default, and validated Janus/inverted/random homotop
+       variants on exact multi-element templates) plus one Wyckoff-assembled
+       seed per selected finite point group (``symmetry:<PG>``). Discovery uses order ≥2 (order ≥4 above 24
+       atoms) and a high-yield allowlist above 48 atoms. Explicit
+       ``symmetry:<PG>`` still accepts any finite group molsymm can plan with
+       bounded L-BFGS-B packing fallback. Under ``target_point_group``, only
+       PG-compliant exact polyhedra (including center-singleton alloys) and
+       ``symmetry:<target_point_group>`` are retained. Falls back to
+       ``random_spherical`` when nothing usable is produced.
+
+Template slot reserve
+---------------------
+
+In ``smart`` mode, polyhedra and Wyckoff templates share a capped template
+budget. At least 25% of the init population
+(``NON_TEMPLATE_MIN_FRACTION``) stays open for seed, exact-match, and random
+slots so a large Wyckoff catalog cannot fill every seat.
 
 Atom ordering (multi-element GA)
 --------------------------------
 
-Genetic-algorithm cut-and-splice crossover requires parents to share identical
-per-index atomic numbers (``a1.numbers == a2.numbers``), not merely the same
-composition.
-
-SCGO therefore:
-
-- Keeps the **campaign composition list** as the canonical symbol order (e.g.
-  ``["Ir", "O", "O", "O"]``, not alphabetical ``O``-first).
-- Reorders validated structures with
-  :func:`~scgo.initialization.geometry_helpers.reorder_cluster_to_composition`
-  when ``validate_cluster(..., sort_atoms=True, composition=...)`` runs.
-- Applies the same reordering when inserting gas-phase candidates into the GA
-  database.
-
-All structures in a batch for one composition therefore share the same
-``.numbers`` vector, which avoids stoichiometry pairing errors in multi-element
-runs.
+Cut-and-splice needs identical per-index atomic numbers, not only the same
+composition. SCGO keeps the campaign composition list as the symbol order,
+then reorders validated structures with
+:func:`~scgo.initialization.geometry_helpers.reorder_cluster_to_composition`
+(also on GA insert). One composition batch therefore shares one ``.numbers``
+vector.
 
 Placement order and diversity
 -----------------------------
 
-For ``random_spherical`` and seed growth, atoms are added one at a time. The
-order is sampled on each attempt (mass-biased by default, exploratory otherwise);
-see :mod:`scgo.initialization.initialization_config`.
-
-- **Mass-biased** (default ~65% of attempts): heavier element groups are placed
-  first (ASE atomic masses); order within each element group is shuffled. This
-  favours metal-first growth for oxides and bimetallics without fixing the same
-  sequence for every structure.
-- **Exploratory** (~35%): mixed growth-order strategies (random shuffle,
-  size-based, composition-aware, and similar) preserve batch diversity.
-
-The bias probability is ``MASS_FIRST_PLACEMENT_PROB`` in
-:mod:`scgo.initialization.initialization_config` (not exposed in GO presets).
+For ``random_spherical`` and seed growth, atoms are added one at a time. Each
+attempt samples the order: mass-biased (~65%, heavier elements first) or
+exploratory (~35%, mixed strategies). The bias is
+``MASS_FIRST_PLACEMENT_PROB`` in
+:mod:`scgo.initialization.initialization_config` (not a GO preset knob).
 
 Reproducibility
 ---------------
 
-All placement randomness flows through a single ``numpy.random.Generator``:
-
-- **Single structure:** pass ``rng`` to :func:`~scgo.initialization.create_initial_cluster`
-  or set ``seed`` on ``run_go`` / ``run_go_campaign`` (converted to a generator
-  at the API boundary).
-- **Batch / GA population:** ``create_initial_cluster_batch`` derives an
-  independent, deterministic per-structure seed from the parent generator, so
-  ``n_jobs=1`` and parallel workers produce identical populations for the same
-  parent seed.
-- **Campaigns:** ``run_go_campaign`` draws a reproducible per-composition seed
-  from the campaign generator; failed compositions are logged and skipped (see
-  below) without aborting the rest of the scan.
-
-Use the same ``seed`` everywhere it appears (``seed=``, ``go_params['seed']``,
-``ts_params['seed']``) when more than one is set.
+Placement uses one ``numpy.random.Generator``. Pass ``rng`` to
+:func:`~scgo.initialization.create_initial_cluster`, or set ``seed`` on
+``run_go`` / ``run_go_campaign``. Batch init derives per-structure seeds so
+serial and parallel workers match. Campaigns draw one seed per composition and
+skip failures without aborting the scan. Keep ``seed=``, ``go_params['seed']``,
+and ``ts_params['seed']`` the same when more than one is set.
 
 Connectivity and steric checks
 ------------------------------
 
-- ``connectivity_factor`` (default ``1.4`` in GO presets) is the shared
-  connectivity spec for initialization, post-operator GA checks, per-minimum
-  algorithm gates, the ``run_trials`` final structural gate, and TS. It accepts
-  a global float or a dict of per-element and/or per-pair multipliers (see
-  :doc:`/validation_and_constraints` and :doc:`/parameters`).
-- Placement clash tables use ``BLMIN_RATIO_DEFAULT`` (``0.7``), aligned with GA
-  ``blmin`` tables via :func:`~scgo.initialization.atomic_radii.build_blmin`.
+- ``connectivity_factor`` (default ``1.2``) is the bond cutoff. It accepts a
+  float or a per-element/pair dict (see :doc:`/validation_and_constraints`).
+- Clash checks use ``BLMIN_RATIO_DEFAULT`` (``0.7``). The prefilter uses the
+  ``0.4`` hard cap. Placement lengths target the covalent sum.
 
 Difficult stoichiometries (e.g. O-rich oxides) may fail initialization; filter
 composition scans or relax ``connectivity_factor`` / placement parameters rather
@@ -116,13 +110,7 @@ Module reference
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: _*, initialization_config
-
-.. autoclass:: scgo.initialization.BatchInitPlan
-   :members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
+   :exclude-members: initialization_config
 
 .. automodule:: scgo.initialization.initialization_config
    :members:

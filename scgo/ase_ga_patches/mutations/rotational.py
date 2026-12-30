@@ -1,331 +1,465 @@
 """Mutation that applies random rotations to multi-atom moieties."""
 
-# fmt: off
-
 from __future__ import annotations
 
+import math
+from typing import Any, Unpack
 
 import numpy as np
 from ase import Atoms
-from ase_ga.offspring_creator import OffspringCreator
-from ase_ga.utilities import (
-    atoms_too_close,
-    atoms_too_close_two_sets,
-    get_rotation_matrix,
-)
 
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-)
-from scgo.ase_ga_patches.mutations._common import (
+from scgo.ase_ga_patches._slab_clash import build_mobile_units, unwrap_ga_mobile_pbc
+from scgo.ase_ga_patches.mutations._context import _MutationContext
+from scgo.ase_ga_patches.mutations._geometry import (
+    _NORM_EPS,
+    _analytical_axis_clearance_shift,
+    _closest_atom_pair,
     _filter_unique_tags,
-    _append_unique_unit_vector,
-    _ensure_rng,
-    _preserves_mobile_connectivity,
-    _resolve_op_connectivity_factor,
-    _random_unit_vector,
-    _reanchor_mobile_to_slab,
+    _geometry_candidate_directions,
+    _pca_sorted_eigenvectors,
+    _reanchor_positions_to_slab,
+    center_positions_in_cell,
+    moved_past_identity,
+    split_slab_and_mobile,
 )
-from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
-from scgo.initialization.steric_scoring import steric_deficit as _steric_deficit
-from scgo.initialization.steric_scoring import (
-    steric_deficit_two_sets as _steric_deficit_two_sets,
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _MutationOperatorKwargs,
+    _prepare_unwrapped_mobile,
 )
-from scgo.system_types import SystemType, get_system_policy
+from scgo.system_types import SystemType
+from scgo.utils.geometry_math import (
+    append_unique_unit_vector as _append_unique_unit_vector,
+    random_unit_vector as _random_unit_vector,
+    rotate_positions_about_point,
+    rotation_matrix_axis_angle,
+)
 
 __all__ = ["RotationalMutation"]
 
 
-class RotationalMutation(OffspringCreator):
-    """Mutates a candidate by rotating a random subset of the
-    multi-atom moieties in the structure (atoms with
-    the same tag are considered part of one such moiety).
+class RotationalMutation(MutationOperator):
+    """Whole-moiety rotational mutation with untagged cap-twist fallback (Zhu et al., 2012)."""
 
-    The moieties to rotate are drawn at random, while the rotation axes
-    are derived from each moiety's geometry (topped up with random
-    directions) and the angles span [min_angle, pi]. The resulting
-    candidate rotations are ranked by steric deficit.
+    descriptor = "RotationalMutation"
 
-    Only performs whole-molecule rotations, no internal
-    rotations.
-
-    For more information, see also:
-
-      * `Zhu Q., Oganov A.R., Glass C.W., Stokes H.T,
-        Acta Cryst. (2012), B68, 215-226.`__
-
-        __ https://dx.doi.org/10.1107/S0108768112017466
-
-    Parameters
-    ----------
-    blmin: dict
-        The closest allowed interatomic distances on the form:
-        {(Z, Z*): dist, ...}, where Z and Z* are atomic numbers.
-
-    n_top: int or None
-        The number of atoms to optimize (None = include all).
-
-    fraction: float
-        Fraction of the eligible multi-atom moieties to be rotated,
-        rounded up.
-
-    tags: None or list of integers
-        Specifies, respectively, whether all moieties or only those
-        with matching tags are eligible for rotation.
-
-    min_angle: float
-        Minimal angle (in radians) for each rotation;
-        should lie in the interval [0, pi].
-
-    test_dist_to_slab: boolean
-        Whether also the distances to the slab
-        should be checked to satisfy the blmin.
-
-    rng: Random number generator
-        Must be an instance of ``np.random.Generator`` or ``None``.
-
-    """
-
-    def __init__(self, blmin, system_type: SystemType, n_top=None, fraction=0.33, tags=None,
-                 min_angle=1.57, test_dist_to_slab=True, target_tags=None,
-                 use_tags=False, rng=None, verbose=False, max_inner_attempts=24,
-                 surface_normal_axis=2):
-        rng = _ensure_rng(rng)
-        OffspringCreator.__init__(self, verbose, rng=rng)
-        self.blmin = blmin
-        self.n_top = n_top
+    def __init__(
+        self,
+        blmin: Any,
+        system_type: SystemType,
+        n_top: int | None = None,
+        fraction: float = 0.33,
+        min_angle: float = math.pi / 2.0,
+        *,
+        max_inner_attempts: int = 24,
+        **kwargs: Unpack[_MutationOperatorKwargs],
+    ) -> None:
+        self._init_common(system_type, n_top=n_top, blmin=blmin, **kwargs)
         self.fraction = fraction
-        self.tags = tags
         self.min_angle = min_angle
-        self.test_dist_to_slab = test_dist_to_slab
-        self.target_tags = target_tags
-        self.use_tags = use_tags
-        self.system_type = system_type
-        self._policy = get_system_policy(system_type)
         self.max_inner_attempts = max_inner_attempts
-        self.surface_normal_axis = surface_normal_axis
-        self.last_attempt_count = 0
-        self.descriptor = "RotationalMutation"
-        self.min_inputs = 1
 
-    def get_new_individual(self, parents):
-        f = parents[0]
-
-        indi = self.mutate(f)
-
-        return _finalize_mutant(self, f, indi, "mutation: rotational")
-
-    def _candidate_rotation_axes(self, positions):
-        candidates = []
+    def _candidate_rotation_axes(self, positions: np.ndarray) -> list[np.ndarray]:
+        candidates: list[np.ndarray] = []
         if len(positions) == 2:
             bond = positions[1] - positions[0]
-            bond /= np.linalg.norm(bond)
-            for alt in (
-                np.array([1.0, 0.0, 0.0]),
-                np.array([0.0, 1.0, 0.0]),
-                np.array([0.0, 0.0, 1.0]),
+            bn = float(np.linalg.norm(bond))
+            if bn > _NORM_EPS:
+                bond = bond / bn
+                for alt in np.eye(3):
+                    axis = np.cross(bond, alt)
+                    an = float(np.linalg.norm(axis))
+                    if an > _NORM_EPS:
+                        _append_unique_unit_vector(candidates, axis / an)
+        elif len(positions) > 2:
+            for axis in _pca_sorted_eigenvectors(
+                positions - np.mean(positions, axis=0)
             ):
-                axis = np.cross(bond, alt)
-                norm = np.linalg.norm(axis)
-                if norm > 1e-12:
-                    _append_unique_unit_vector(candidates, axis / norm)
-        else:
-            centered = positions - np.mean(positions, axis=0)
-            if len(centered) > 1:
-                covariance = np.dot(centered.T, centered)
-                eigenvalues, eigenvectors = np.linalg.eigh(covariance)
-                for index in np.argsort(eigenvalues):
-                    _append_unique_unit_vector(candidates, eigenvectors[:, index])
-
-        attempts = 0
-        while len(candidates) < 3 and attempts < 20:
+                _append_unique_unit_vector(candidates, axis)
+        for _ in range(max(1, int(self.max_inner_attempts))):
+            if len(candidates) >= 3:
+                break
             _append_unique_unit_vector(candidates, _random_unit_vector(self.rng))
-            attempts += 1
-
         return candidates[:3]
 
-    def _candidate_angles(self):
-        min_angle = self.min_angle
-        # Prefer modest angles first so tagged adsorbate fragments stay bonded
-        # to the core; large angles remain available when they still connect.
-        small = max(0.25, 0.25 * min_angle)
-        mid_small = 0.5 * min_angle
-        mid_angle = 0.5 * (min_angle + np.pi)
-        angles = [small, mid_small, min_angle, mid_angle, np.pi]
-        max_angles = max(1, min(int(self.max_inner_attempts), 5))
-        angles = angles[:max_angles]
-        if len(angles) < max_angles:
-            angles.append(min_angle + (np.pi - min_angle) * self.rng.random())
-        return angles
+    def _candidate_angles(self) -> list[float]:
+        ma = self.min_angle
+        angles = [max(0.25, 0.25 * ma), 0.5 * ma, ma, 0.5 * (ma + np.pi), np.pi]
+        return angles[: max(1, min(int(self.max_inner_attempts), 5))]
 
-    def _rotation_configs(self, chosen_tags, indices, positions):
+    def _rotation_configs(
+        self, chosen_tags: Any, indices: dict[Any, np.ndarray], positions: np.ndarray
+    ) -> list[dict[Any, tuple[np.ndarray, float]]]:
         axis_sets = {
             tag: self._candidate_rotation_axes(positions[indices[tag]])
             for tag in chosen_tags
         }
         angles = self._candidate_angles()
-        configs = []
+        configs = [
+            {
+                tag: (axis_sets[tag][ai], ang)
+                for tag in chosen_tags
+                if len(axis_sets[tag]) > ai
+            }
+            for ai in range(3)
+            for ang in angles
+        ]
+        configs = [c for c in configs if len(c) == len(chosen_tags)]
+        return configs[: max(1, min(int(self.max_inner_attempts), 24))]
 
-        for angle in angles:
-            config = {}
-            for tag in chosen_tags:
-                axes = axis_sets[tag]
-                if not axes:
-                    continue
-                config[tag] = (axes[0], angle)
-            if len(config) == len(chosen_tags):
-                configs.append(config)
-
-        for axis_index in range(1, 3):
-            for angle in angles:
-                config = {}
-                for tag in chosen_tags:
-                    axes = axis_sets[tag]
-                    if len(axes) <= axis_index:
-                        continue
-                    config[tag] = (axes[axis_index], angle)
-                if len(config) == len(chosen_tags):
-                    configs.append(config)
-
-        max_configs = max(1, min(int(self.max_inner_attempts), 24))
-        return configs[:max_configs]
-
-    def _apply_rotation_config(self, positions, indices, config):
+    def _apply_rotation_config(
+        self,
+        positions: np.ndarray,
+        indices: dict[Any, np.ndarray],
+        config: dict[Any, tuple[np.ndarray, float]],
+        *,
+        slab_positions: np.ndarray | None = None,
+        cell: Any = None,
+        pbc: Any = None,
+        use_mic: bool = False,
+    ) -> np.ndarray:
         new_positions = np.copy(positions)
+        rotating_indices = np.concatenate([indices[tag] for tag in config])
+        stationary_mask = np.ones(len(positions), dtype=bool)
+        stationary_mask[rotating_indices] = False
+        ref_points = positions[stationary_mask]
+        if slab_positions is not None and len(slab_positions) > 0:
+            ref_points = (
+                np.vstack([ref_points, slab_positions])
+                if len(ref_points) > 0
+                else slab_positions
+            )
+
         for tag, (axis, angle) in config.items():
-            moiety = new_positions[indices[tag]]
-            center = np.mean(moiety, axis=0)
-            rotation = get_rotation_matrix(axis, angle)
-            new_positions[indices[tag]] = np.dot(rotation, (moiety - center).T).T + center
+            moiety_idx = indices[tag]
+            moiety = new_positions[moiety_idx]
+            if len(ref_points) > 0 and int(tag) > 0:
+                # Pivot bound adsorbate moieties around their binding anchor atom.
+                pivot_local, _ = _closest_atom_pair(
+                    moiety, ref_points, cell=cell, pbc=pbc, use_mic=use_mic
+                )
+                pivot = moiety[pivot_local]
+            else:
+                pivot = np.mean(moiety, axis=0)
+            rotation = rotation_matrix_axis_angle(axis, angle)
+            new_positions[moiety_idx] = rotate_positions_about_point(
+                moiety, pivot, rotation
+            )
         return new_positions
 
-    def mutate(self, atoms):
-        """Does the actual mutation."""
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[:len(atoms) - N]
-        atoms = atoms[len(atoms) - N:]
+    def _place_trial(
+        self,
+        ref_positions: np.ndarray,
+        positions: np.ndarray,
+        slab: Atoms,
+        cell: Any,
+        *,
+        movable_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if self._policy.uses_surface:
+            return _reanchor_positions_to_slab(
+                ref_positions,
+                positions,
+                slab,
+                self.surface_normal_axis,
+                movable_mask=movable_mask,
+            )
+        return center_positions_in_cell(positions, cell)
 
-        mutant = atoms.copy()
-        gather_atoms_by_tag(
-            mutant,
-            skip_tag=periodic_sheet_tag_to_skip(self.system_type),
+    def _twist_angles(self) -> list[float]:
+        """Descending twist magnitudes; smaller angles recover when large ones clash."""
+        angles = [float(np.pi), 2.0, 1.0, 0.5, 0.2]
+        limit = max(1, min(len(angles), int(self.max_inner_attempts)))
+        return angles[:limit]
+
+    def _twist_cap(
+        self,
+        positions: np.ndarray,
+        numbers: np.ndarray,
+        normal: np.ndarray,
+        cap: np.ndarray,
+        pivot: np.ndarray,
+        angle: float,
+    ) -> np.ndarray:
+        """Rotate the cap by ``angle`` and lift it clear of blmin along ``normal``."""
+        angle = float(angle)
+        axis = np.asarray(normal, dtype=float)
+        axis /= np.linalg.norm(axis)
+        cap = np.asarray(cap, dtype=int)
+        rotated = rotate_positions_about_point(
+            positions[cap], pivot, rotation_matrix_axis_angle(axis, angle)
         )
+        newpos = positions.copy()
+        newpos[cap] = rotated
+        stationary = np.setdiff1d(np.arange(len(positions)), cap, assume_unique=False)
+        if stationary.size == 0 or not self.blmin:
+            return newpos
+        shift = _analytical_axis_clearance_shift(
+            rotated,
+            numbers[cap],
+            positions[stationary],
+            numbers[stationary],
+            axis,
+            self.blmin,
+        )
+        if shift > 0.0:
+            newpos[cap] = rotated + shift * axis
+        return newpos
+
+    def _update_best_slab_clash(
+        self,
+        ctx: _MutationContext,
+        best_slab: tuple[float, np.ndarray] | None,
+        trial_pos: np.ndarray,
+    ) -> tuple[float, np.ndarray] | None:
+        if (
+            not self._policy.uses_surface
+            or ctx.slab_req_matrix() is None
+            or len(trial_pos) == 0
+        ):
+            return best_slab
+        score = ctx.slab_steric_deficit(trial_pos)
+        return (
+            (score, trial_pos.copy())
+            if (best_slab is None or score < best_slab[0])
+            else best_slab
+        )
+
+    def _finish_or_lift_slab(
+        self,
+        ctx: _MutationContext,
+        best_slab: tuple[float, np.ndarray] | None,
+        movable_mask: np.ndarray,
+    ) -> Atoms | None:
+        return (
+            None
+            if best_slab is None
+            else ctx.try_with_slab_lift(
+                best_slab[1],
+                movable_mask=movable_mask,
+                already_gathered=True,
+                count_attempt=True,
+            )
+        )
+
+    def _eval_trial(
+        self,
+        ctx: _MutationContext,
+        work: Atoms,
+        trial_pos: np.ndarray,
+        best_slab: tuple[float, np.ndarray] | None,
+        *,
+        center_gas: bool = False,
+    ) -> tuple[Atoms | None, tuple[float, np.ndarray] | None]:
+        status = ctx.classify_pos(trial_pos, already_gathered=True)
+        if status == "accepted":
+            out = work.copy()
+            out.set_positions(trial_pos, apply_constraint=False)
+            return ctx.assemble_offspring(out, center_gas=center_gas), best_slab
+        if status == "slab_clash":
+            best_slab = self._update_best_slab_clash(ctx, best_slab, trial_pos)
+        return None, best_slab
+
+    def _twist_mobile(
+        self, slab: Atoms, mobile: Atoms, *, already_unwrapped: bool = False
+    ) -> Atoms | None:
+        """Rotate a few outer atoms or tag groups about the nearest core atom."""
+        self.last_attempt_count = 0
+        if len(mobile) < 3:
+            return None
+        work = mobile.copy()
+        work.set_constraint()
+        if not already_unwrapped:
+            unwrap_ga_mobile_pbc(
+                work, self.system_type, gather_tags=self.use_tags, unwrap_cluster=True
+            )
+        positions = work.get_positions()
+        numbers = work.get_atomic_numbers()
+        orig_tags = work.get_tags()
+
+        unique_tags = _filter_unique_tags(np.unique(orig_tags), self.target_tags)
+        if unique_tags is None:
+            return None
+        if self._policy.slab_is_search_target:
+            unique_tags = unique_tags[unique_tags != 0]
+            if len(unique_tags) == 0:
+                return None
+        eligible_mask = np.isin(orig_tags, unique_tags)
+        eligible_indices = np.flatnonzero(eligible_mask)
+        if len(eligible_indices) < 3:
+            return None
+
+        units = build_mobile_units(
+            orig_tags,
+            eligible_indices,
+            use_tags=self.use_tags,
+            split_core_tag=self.split_core_tag,
+        )
+        if self.use_tags:
+            if len(units) < 2:
+                return None
+            n_cap_units = min(max(1, len(units) // 2), 4, len(units) - 1)
+        else:
+            n_cap_units = max(1, min(4, len(units) - 2))
+
+        unit_centers = np.asarray(
+            [np.mean(positions[unit], axis=0) for unit in units], dtype=float
+        )
+        center = np.mean(positions[eligible_indices], axis=0)
+        angles = self._twist_angles()
+        n_normals = max(1, min(4, int(self.max_inner_attempts) // len(angles)))
+        normals = _geometry_candidate_directions(
+            unit_centers, center, slab, self.rng, n_normals
+        )
+        ctx = _MutationContext.from_operator(self, slab, work)
+        best_slab: tuple[float, np.ndarray] | None = None
+        all_indices = np.arange(len(positions), dtype=int)
+        for normal in normals:
+            signed = np.dot(unit_centers - center, normal)
+            if float(np.ptp(signed)) <= 1e-6:
+                continue
+            order = np.argsort(signed)
+            cap = np.concatenate([units[int(u)] for u in order[-n_cap_units:]])
+            core = np.setdiff1d(all_indices, cap, assume_unique=False)
+            if core.size == 0 or (len(slab) == 0 and core.size <= 1):
+                continue
+            core_index, _ = _closest_atom_pair(
+                positions[core],
+                positions[cap],
+                cell=work.cell,
+                pbc=work.pbc,
+                use_mic=ctx.use_mic,
+            )
+            pivot = positions[int(core[core_index])]
+            # Skip normals collinear with every cap-to-pivot vector (all angles are no-ops).
+            if (
+                float(
+                    np.max(
+                        np.linalg.norm(np.cross(positions[cap] - pivot, normal), axis=1)
+                    )
+                )
+                <= 1e-6
+            ):
+                continue
+            for angle in angles:
+                newpos = self._twist_cap(
+                    positions, numbers, normal, cap, pivot, angle=angle
+                )
+                self.last_attempt_count += 1
+                if not moved_past_identity(
+                    positions, newpos, cell=work.cell, pbc=work.pbc
+                ):
+                    continue
+                trial_pos = self._place_trial(
+                    positions, newpos, slab, work.cell, movable_mask=eligible_mask
+                )
+                if self._policy.uses_surface and not moved_past_identity(
+                    positions, trial_pos, cell=work.cell, pbc=work.pbc
+                ):
+                    continue
+                offspring, best_slab = self._eval_trial(ctx, work, trial_pos, best_slab)
+                if offspring is not None:
+                    return offspring
+
+        return self._finish_or_lift_slab(ctx, best_slab, eligible_mask)
+
+    def mutate_twist(self, atoms: Atoms) -> Atoms | None:
+        """Twist the mobile cluster even when multi-atom tags are present."""
+        self.last_attempt_count = 0
+        slab, mobile, count = split_slab_and_mobile(atoms, self.n_top)
+        if count == 0:
+            return None
+        return self._twist_mobile(slab, mobile)
+
+    def mutate(self, atoms: Atoms) -> Atoms | None:
+        """Does the actual mutation."""
+        self.last_attempt_count = 0
+        slab, mutant, n_mobile = _prepare_unwrapped_mobile(
+            self, atoms, only_when_pbc=False
+        )
+        if n_mobile == 0:
+            return None
         pos = mutant.get_positions()
         tags = mutant.get_tags()
-        numbers = mutant.get_atomic_numbers()
 
         unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
         if unique_tags is None:
             return None
 
-        eligible_tags = self.tags if self.tags is not None else unique_tags
-        # Filter eligible_tags to only include tags we're targeting
-        eligible_tags = [t for t in eligible_tags if t in unique_tags]
-
         indices = {}
-        for tag in eligible_tags:
+        for tag in unique_tags:
+            if int(tag) == 0 and (
+                self._policy.slab_is_search_target or self.split_core_tag
+            ):
+                continue
             hits = np.where(tags == tag)[0]
             if len(hits) > 1:
                 indices[tag] = hits
 
         if len(slab) == 0:
             # Without a slab, rotating a group that spans the whole mobile region
-            # is a rigid-body move of the entire (re-centred) cluster and hence
-            # energy-identical to the parent; drop such groups.
-            n_mobile = len(mutant)
+            # is a rigid-body move of the entire (re-centred) cluster. Untagged
+            # clusters have one such group, so twist a subset instead.
             indices = {
                 tag: hits for tag, hits in indices.items() if len(hits) < n_mobile
             }
-            if not indices:
+
+        if not indices:
+            if self.target_tags is not None and not (
+                self.split_core_tag and 0 in {int(t) for t in self.target_tags}
+            ):
                 return None
+            return self._twist_mobile(slab, mutant, already_unwrapped=True)
 
         n_rot = int(np.ceil(len(indices) * self.fraction))
-        if n_rot > 0 and len(indices) > 0:
-            chosen_tags = self.rng.choice(
-                list(indices.keys()),
-                size=min(n_rot, len(indices)),
-                replace=False,
-            )
-        else:
+        if n_rot <= 0:
             return None
+        chosen_tags = self.rng.choice(
+            list(indices.keys()),
+            size=min(n_rot, len(indices)),
+            replace=False,
+        )
 
         configs = self._rotation_configs(chosen_tags, indices, pos)
         if not configs:
             return None
 
-        ranked = []
+        slab_pos = slab.get_positions() if len(slab) > 0 else None
+        use_mic_rot = bool(self._policy.uses_surface) and bool(np.any(mutant.pbc))
+        cell = mutant.get_cell()
+        pbc = mutant.get_pbc()
+        ctx = _MutationContext.from_operator(self, slab, mutant)
+        movable_mask = np.zeros(len(pos), dtype=bool)
+        for tag in chosen_tags:
+            movable_mask[indices[tag]] = True
+        best_slab: tuple[float, np.ndarray] | None = None
+
         for config in configs:
-            newpos = self._apply_rotation_config(pos, indices, config)
-            score = _steric_deficit(newpos, numbers, self.blmin)
-            if len(slab) > 0:
-                score += _steric_deficit_two_sets(
-                    newpos,
-                    numbers,
-                    slab.get_positions(),
-                    slab.numbers,
-                    self.blmin,
-                )[0]
-            ranked.append((score, newpos))
-
-        ranked.sort(key=lambda item: item[0])
-        self.last_attempt_count = 0
-        in_plane = [i for i in range(3) if i != self.surface_normal_axis]
-        rescue_offset = 0.5 * min(self.blmin.values())
-        use_mic = bool(self._policy.uses_surface)
-        for _score, newpos in ranked:
+            newpos = self._apply_rotation_config(
+                pos,
+                indices,
+                config,
+                slab_positions=slab_pos,
+                cell=cell,
+                pbc=pbc,
+                use_mic=use_mic_rot,
+            )
             self.last_attempt_count += 1
-            if self._policy.uses_surface:
-                newpos = _reanchor_mobile_to_slab(
-                    mutant, Atoms(numbers=numbers, positions=newpos,
-                                  cell=mutant.get_cell(), pbc=mutant.get_pbc(),
-                                  tags=mutant.get_tags()),
-                    slab, self.surface_normal_axis,
-                ).get_positions()
-            mutant.set_positions(newpos)
-            if not self._policy.uses_surface:
-                mutant.center()
+            if self._policy.uses_surface and bool(np.all(movable_mask)):
+                newpos = _reanchor_positions_to_slab(
+                    pos,
+                    newpos,
+                    slab,
+                    self.surface_normal_axis,
+                    movable_mask=movable_mask,
+                )
+            if not moved_past_identity(pos, newpos, cell=cell, pbc=pbc):
+                continue
 
-            too_close = atoms_too_close(mutant, self.blmin, use_tags=self.use_tags)
-            if not too_close and self.test_dist_to_slab:
-                too_close = atoms_too_close_two_sets(slab, mutant, self.blmin)
+            offspring, best_slab = self._eval_trial(
+                ctx, mutant, newpos, best_slab, center_gas=True
+            )
+            if offspring is not None:
+                return offspring
 
-            if not too_close and _preserves_mobile_connectivity(
-                atoms,
-                mutant,
-                use_mic=use_mic,
-                connectivity_factor=_resolve_op_connectivity_factor(self),
-            ):
-                return slab + mutant
-
-            if self._policy.uses_surface:
-                # Bounded in-plane rescue: the re-anchor already guarantees no
-                # vertical penetration, so any remaining slab clash must be a
-                # lateral blmin overlap that a small translation can clear.
-                for dx in (0.0, rescue_offset, -rescue_offset):
-                    for dy in (0.0, rescue_offset, -rescue_offset):
-                        if dx == 0.0 and dy == 0.0:
-                            continue
-                        rescue = newpos.copy()
-                        rescue[:, in_plane[0]] += dx
-                        rescue[:, in_plane[1]] += dy
-                        mutant.set_positions(rescue)
-                        too_close = atoms_too_close(
-                            mutant, self.blmin, use_tags=self.use_tags)
-                        if not too_close and self.test_dist_to_slab:
-                            too_close = atoms_too_close_two_sets(
-                                slab, mutant, self.blmin)
-                        if (
-                            not too_close
-                            and _preserves_mobile_connectivity(
-                                atoms,
-                                mutant,
-                                use_mic=use_mic,
-                                connectivity_factor=_resolve_op_connectivity_factor(self),
-                            )
-                        ):
-                            return slab + mutant
-
-        return None
-
-# fmt: on
+        return self._finish_or_lift_slab(ctx, best_slab, movable_mask)

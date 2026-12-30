@@ -6,20 +6,20 @@ name: CI
 # are never run on these CPU runners (GPU: kaggle-gpu.yml weekly smoke;
 # modal-gpu.yml monthly full on H100).
 #
-# PR: mace 3.13 fast+slow, uma/upet 3.13 fast-only (unique coverage, less wall-clock).
-# main push / nightly / workflow_dispatch: full 3 suites x 2 Pythons, fast+slow.
+# PR: mace 3.13 fast+slow, uma 3.14 fast-only, upet 3.12 fast-only (all 3 Pythons + 3 MLIPs, lean wall-clock).
+# main push / nightly / workflow_dispatch: full 3 suites x 3 Pythons (3.12, 3.13, 3.14), fast+slow.
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
   schedule:
-    # Nightly full matrix (UTC).
-    - cron: "0 4 * * *"
+    # Nightly full matrix (UTC, off top-of-hour).
+    - cron: "13 4 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -72,6 +72,18 @@ jobs:
         run: |
           ruff format --check .
 
+      - name: Run vulture dead-code check
+        run: |
+          vulture
+
+      - name: Run mypy type check
+        run: |
+          mypy scgo tests .github/scripts
+
+      - name: Run repository contract checks
+        run: |
+          pytest tests/test_marker_contract.py -q
+
   matrix-prep:
     name: Select test matrix
     runs-on: ubuntu-latest
@@ -108,7 +120,8 @@ jobs:
                   "run_slow": "true" if run_slow else "false",
                   "label": "slow" if run_slow else "fast-only",
                   "fast_marker": (
-                      f"not slow and not integration and not requires_cuda and {excl}"
+                      "not slow and not integration and not benchmark "
+                      f"and not requires_cuda and {excl}"
                   ),
                   "slow_marker": (
                       f"slow and not benchmark and not requires_cuda and {excl}"
@@ -123,15 +136,15 @@ jobs:
           if full:
               include = [
                   cell(py, suite, extras, peers, True)
-                  for py in ("3.12", "3.13")
+                  for py in ("3.12", "3.13", "3.14")
                   for suite, extras, peers in suites
               ]
           else:
-              # PR: unique coverage — mace 3.13 fast+slow; uma/upet 3.13 fast-only.
+              # PR: unique coverage across all 3 MLIP stacks and Python 3.12/3.13/3.14.
               include = [
                   cell("3.13", "mace", "mace,dev", ("upet", "uma"), True),
-                  cell("3.13", "uma", "uma,dev", ("mace", "upet"), False),
-                  cell("3.13", "upet", "upet,dev", ("mace", "uma"), False),
+                  cell("3.14", "uma", "uma,dev", ("mace", "upet"), False),
+                  cell("3.12", "upet", "upet,dev", ("mace", "uma"), False),
               ]
           print(f"Selected {'full' if full else 'PR'} matrix ({len(include)} cells)")
           Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8").write(
@@ -178,10 +191,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[${{ matrix.pip-extras }}]"
-          # metatomic-torchsim declares vesin<0.6 but needs NeighborList(skin=...) from 0.6.0
-          if [ "${{ matrix.suite }}" = "upet" ]; then
-            pip install 'vesin==0.6.0' --force-reinstall --no-deps
-          fi
 
       - name: Check SQLite JSON1 extension
         run: |
@@ -204,14 +213,14 @@ jobs:
 
       - name: Run fast tests
         run: |
-          pytest tests/ -n 2 --timeout=300 -m "${{ matrix.fast_marker }}" -v --cov=scgo --cov-report=xml --cov-report=term
+          pytest tests/ -n 2 --dist loadgroup --timeout=300 -m "${{ matrix.fast_marker }}" -v --cov=scgo --cov-report=xml --cov-report=term
 
       - name: Run slow tests
         if: matrix.run_slow == 'true'
         env:
           SCGO_BATCH_TEST_SAMPLES: "15"
         run: |
-          pytest tests/ -m "${{ matrix.slow_marker }}" -n 2 --timeout=600 -v --cov=scgo --cov-report=xml --cov-report=term --cov-append
+          pytest tests/ -m "${{ matrix.slow_marker }}" -n 2 --dist loadgroup --timeout=600 -v --cov=scgo --cov-report=xml --cov-report=term --cov-append
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4

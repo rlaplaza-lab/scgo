@@ -1,11 +1,12 @@
 name: Kaggle GPU tests
 
 # GPU CI via Kaggle (see tests/README.md). CPU CI in ci.yml excludes requires_cuda.
-# Runs MACE and UPET suites in separate kernels (mutually exclusive extras).
+# Publishes the source bundle once in `publish-source` with a run-specific stamp,
+# then runs MACE and UPET suites in separate kernels (mutually exclusive extras).
 # UMA is intentionally omitted: HuggingFace auth for fairchem weights is not available on Kaggle.
 #
-# mode=smoke (default): short gpu_smoke markers — cheap enough for weekly cron.
-# mode=full: full requires_cuda suite (manual only; burns Kaggle GPU quota).
+# mode=smoke (default): short gpu_smoke markers — weekly cron (Thu 03:47 UTC).
+# mode=full: full requires_cuda suite — weekly cron (Mon 03:53 UTC) or manual dispatch.
 
 on:
   workflow_dispatch:
@@ -32,96 +33,90 @@ on:
         required: false
         default: ""
         type: string
+      suite:
+        description: >
+          Which MLIP suite(s) to run (default: all = mace + upet). Pick mace or
+          upet when iterating to save Kaggle GPU quota.
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - mace
+          - upet
   schedule:
-    # Weekly smoke only (UTC Sunday). Full suite stays manual.
-    - cron: "0 6 * * 0"
+    # Weekly smoke (Thu 03:47 UTC) and full (Mon 03:53 UTC) on off-peak slots,
+    # staggered from metalsurfer and famex so shared Kaggle sessions do not collide.
+    - cron: "47 3 * * 4"
+    - cron: "53 3 * * 1"
+
+permissions:
+  contents: read
 
 concurrency:
-  group: kaggle-gpu-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}-${{ github.event.inputs.mode || 'smoke' }}
-  cancel-in-progress: true
+  group: kaggle-gpu-dataset-rlaplaza-scgocisrc
+  cancel-in-progress: false
 
 jobs:
-  kaggle-gpu:
-    name: Kaggle GPU (${{ matrix.suite }}, ${{ github.event.inputs.mode || 'smoke' }}, ${{ github.event.inputs.ref || 'main' }})
+  publish-source:
+    name: Publish CI source bundle (${{ github.event.inputs.ref || 'main' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suite: mace
-            mlip_extra: mace
-            smoke_marker: gpu_smoke and requires_mace and not benchmark
-            full_marker: requires_cuda and requires_mace and not benchmark
-          - suite: upet
-            mlip_extra: upet
-            smoke_marker: gpu_smoke and requires_upet and not benchmark
-            full_marker: requires_cuda and requires_upet and not benchmark
+    timeout-minutes: 30
+    outputs:
+      ref: ${{ steps.cfg.outputs.ref }}
+      mode: ${{ steps.cfg.outputs.mode }}
+      run_stamp: ${{ steps.bundle.outputs.run_stamp }}
     steps:
       - name: Resolve mode and ref
         id: cfg
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
           INPUT_REF: ${{ github.event.inputs.ref }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
-          INPUT_MARKER: ${{ github.event.inputs.marker }}
-          SMOKE_MARKER: ${{ matrix.smoke_marker }}
-          FULL_MARKER: ${{ matrix.full_marker }}
         run: |
           REF="${INPUT_REF:-main}"
-          MODE="${INPUT_MODE:-smoke}"
-          if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="${INPUT_MARKER}"
-          elif [ "${MODE}" = "full" ]; then
-            MARKER="${FULL_MARKER}"
+          if [ "${EVENT_NAME}" = "schedule" ] && [ "${EVENT_SCHEDULE}" = "53 3 * * 1" ]; then
+            MODE="full"
           else
-            MARKER="${SMOKE_MARKER}"
+            MODE="${INPUT_MODE:-smoke}"
           fi
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
           echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "marker=${MARKER}" >> "$GITHUB_OUTPUT"
-          echo "Resolved ref=${REF} mode=${MODE} marker=${MARKER}"
+          echo "Resolved ref=${REF} mode=${MODE}"
 
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.cfg.outputs.ref }}
 
-      - name: Render Kaggle runner script
-        env:
-          GIT_REF: ${{ steps.cfg.outputs.ref }}
-          MLIP_EXTRA: ${{ matrix.mlip_extra }}
-          PYTEST_MARKER: ${{ steps.cfg.outputs.marker }}
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import os
-          template = Path(".github/scripts/kaggle_gpu_runner.template.py").read_text()
-          rendered = (
-              template.replace("__GIT_REF__", os.environ["GIT_REF"])
-              .replace("__PYTEST_MARKER__", os.environ["PYTEST_MARKER"])
-              .replace("__MLIP_EXTRA__", os.environ["MLIP_EXTRA"])
-          )
-          out = Path(".github/scripts/kaggle_gpu_runner.py")
-          out.write_text(rendered)
-          print(f"Wrote {out} ({len(rendered)} bytes)")
-          print(f"suite={os.environ['MLIP_EXTRA']} marker={os.environ['PYTEST_MARKER']}")
-          PY
-
       - name: Configure Kaggle credentials
-        id: kaggle_creds
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-        run: python .github/scripts/setup_kaggle_auth.py --emit-outputs
+        run: python .github/scripts/setup_kaggle_auth.py
 
       - name: Publish CI source bundle to Kaggle dataset
+        id: bundle
         env:
           GIT_REF: ${{ steps.cfg.outputs.ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           python -m pip install --upgrade kaggle
+          GIT_SHA="$(git rev-parse --short=12 HEAD)"
+          RUN_STAMP="${RUN_ID}-${RUN_ATTEMPT}-${GIT_SHA}"
+          MARKER_FILE="ci-bundle-${RUN_STAMP}.txt"
+          python -c "import json, pathlib, sys; pathlib.Path('.ci_bundle_stamp.json').write_text(json.dumps({'run_stamp': sys.argv[1], 'ref': sys.argv[2], 'sha': sys.argv[3]}) + '\n', encoding='utf-8')" \
+            "${RUN_STAMP}" "${GIT_REF}" "${GIT_SHA}"
+          echo "run_stamp=${RUN_STAMP}" >> "$GITHUB_OUTPUT"
+
           tar -czf /tmp/scgo-src.tar.gz \
             --exclude=.git \
             --exclude=./dist \
-            --exclude=./Pt4_searches \
+            --exclude='./*_searches' \
+            --exclude='./*_ts_results' \
+            --exclude=./benchmark/results \
+            --exclude=./examples/results \
             --exclude='**/__pycache__' \
             --exclude='**/*.pyc' \
             --exclude='./.pytest_cache' \
@@ -129,8 +124,11 @@ jobs:
             --exclude='**/kaggle.json' \
             --exclude='./.env' \
             .
+          rm -f .ci_bundle_stamp.json
+
           mkdir -p scgo-dataset
           cp /tmp/scgo-src.tar.gz scgo-dataset/
+          printf '%s\n' "${RUN_STAMP}" > "scgo-dataset/${MARKER_FILE}"
           cat > scgo-dataset/dataset-metadata.json <<'EOF'
           {
             "title": "SCGO CI Source",
@@ -141,39 +139,134 @@ jobs:
           if ! kaggle datasets status rlaplaza/scgocisrc >/dev/null 2>&1; then
             kaggle datasets create -p scgo-dataset
           else
-            kaggle datasets version -p scgo-dataset -m "CI bundle for ${GIT_REF}"
+            kaggle datasets version -p scgo-dataset -m "CI bundle for ${GIT_REF} (${RUN_STAMP})"
           fi
-          echo "Waiting for dataset version to finish processing..."
-          for attempt in $(seq 1 60); do
+          echo "Waiting for dataset version ${RUN_STAMP} (${MARKER_FILE}) to finish indexing..."
+          READY=0
+          for attempt in $(seq 1 72); do
             status="$(kaggle datasets status rlaplaza/scgocisrc 2>&1 || true)"
-            echo "[$attempt] $status"
-            if echo "$status" | grep -Eqi 'complete|ready|done'; then
+            files="$(kaggle datasets files rlaplaza/scgocisrc 2>&1 || true)"
+            echo "[$attempt] status=$status"
+            if echo "$status" | grep -Eqi 'complete|ready|done' && \
+               ! echo "$status" | grep -Eqi 'not (complete|ready|done)' && \
+               echo "$files" | grep -Fq "${MARKER_FILE}"; then
+              READY=1
               break
             fi
             sleep 5
           done
           kaggle datasets files rlaplaza/scgocisrc
+          if [ "${READY}" != "1" ]; then
+            echo "Timed out waiting for Kaggle dataset rlaplaza/scgocisrc to expose ${MARKER_FILE}" >&2
+            exit 1
+          fi
+
+  kaggle-gpu:
+    name: Kaggle GPU (${{ matrix.suite }}, ${{ needs.publish-source.outputs.mode }}, ${{ needs.publish-source.outputs.ref }})
+    needs: publish-source
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      # Kaggle's NvidiaTeslaT4 shape allocates T4 x2 and counts against the
+      # account's 2-session batch GPU cap; run MACE and UPET serially so they
+      # never collide on "Maximum batch GPU session count of 2 reached."
+      max-parallel: 1
+      matrix:
+        suite: ${{ fromJson(github.event.inputs.suite == 'mace' && '["mace"]' || github.event.inputs.suite == 'upet' && '["upet"]' || '["mace", "upet"]') }}
+    steps:
+      - name: Resolve marker and timeout
+        id: cfg
+        env:
+          MODE: ${{ needs.publish-source.outputs.mode }}
+          INPUT_MARKER: ${{ github.event.inputs.marker }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          if [ -n "${INPUT_MARKER}" ]; then
+            MARKER="(${INPUT_MARKER}) and requires_${SUITE} and not benchmark"
+          elif [ "${MODE}" = "full" ]; then
+            MARKER="requires_cuda and requires_${SUITE} and not benchmark"
+          else
+            MARKER="gpu_smoke and requires_${SUITE} and not benchmark"
+          fi
+          # Smoke: 1h kernel cap; full: 3h (below Kaggle session limits).
+          if [ "${MODE}" = "full" ] || [ -n "${INPUT_MARKER}" ]; then
+            TIMEOUT_SECONDS=10800
+          else
+            TIMEOUT_SECONDS=3600
+          fi
+          echo "marker=${MARKER}" >> "$GITHUB_OUTPUT"
+          echo "timeout_seconds=${TIMEOUT_SECONDS}" >> "$GITHUB_OUTPUT"
+          echo "Resolved suite=${SUITE} mode=${MODE} marker=${MARKER} timeout_seconds=${TIMEOUT_SECONDS}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish-source.outputs.ref }}
+
+      - name: Render Kaggle runner script
+        env:
+          MLIP_EXTRA: ${{ matrix.suite }}
+          PYTEST_MARKER: ${{ steps.cfg.outputs.marker }}
+          RUN_STAMP: ${{ needs.publish-source.outputs.run_stamp }}
+          TIMEOUT_SECONDS: ${{ steps.cfg.outputs.timeout_seconds }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import os
+          template = Path(".github/scripts/kaggle_gpu_runner.template.py").read_text(encoding="utf-8")
+          rendered = (
+              template.replace('"__PYTEST_MARKER__"', repr(os.environ["PYTEST_MARKER"]))
+              .replace('"__MLIP_EXTRA__"', repr(os.environ["MLIP_EXTRA"]))
+              .replace('"__RUN_STAMP__"', repr(os.environ["RUN_STAMP"]))
+              .replace('"__TIMEOUT_SECONDS__"', repr(os.environ["TIMEOUT_SECONDS"]))
+          )
+          compile(rendered, ".github/scripts/kaggle_gpu_runner.py", "exec")
+          out = Path(".github/scripts/kaggle_gpu_runner.py")
+          out.write_text(rendered, encoding="utf-8")
+          print(
+              f"Wrote {out} ({len(rendered)} bytes) "
+              f"suite={os.environ['MLIP_EXTRA']} "
+              f"marker={os.environ['PYTEST_MARKER']} "
+              f"stamp={os.environ['RUN_STAMP']} "
+              f"timeout={os.environ['TIMEOUT_SECONDS']}"
+          )
+          PY
+
+      - name: Configure Kaggle credentials
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python .github/scripts/setup_kaggle_auth.py
 
       - name: Run tests on Kaggle GPU
+        env:
+          RUN_STAMP: ${{ needs.publish-source.outputs.run_stamp }}
+          TIMEOUT_SECONDS: ${{ steps.cfg.outputs.timeout_seconds }}
         run: |
           python -m pip install --upgrade kaggle
-          # Smoke: 1h kernel cap; full: 3h (still below Kaggle session limits).
-          if [ "${{ steps.cfg.outputs.mode }}" = "full" ]; then
-            TIMEOUT=10800
-          else
-            TIMEOUT=3600
-          fi
           python .github/scripts/kaggle_run_kernel.py \
+            --owner rlaplaza \
+            --slug scgogpuci \
+            --title ScgoGpuCI \
+            --dataset rlaplaza/scgocisrc \
             --code-file .github/scripts/kaggle_gpu_runner.py \
-            --slug-suffix "${{ matrix.suite }}" \
+            --slug-suffix "${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}" \
             --machine-shape NvidiaTeslaT4 \
             --fetch-seconds 15 \
-            --timeout-seconds "${TIMEOUT}"
+            --timeout-seconds "${TIMEOUT_SECONDS}" \
+            --push-retries 25 \
+            --push-retry-seconds 120 \
+            --expected-stamp "${RUN_STAMP}" \
+            --active-kernel-file /tmp/kaggle-active-kernel-id.txt \
+            --cleanup-after-run
 
-      - name: Dump Kaggle kernel log on failure
-        if: failure()
+      - name: Cancel/cleanup active Kaggle kernel on failure or cancellation
+        if: always()
         continue-on-error: true
         run: |
-          python -m pip install --upgrade kaggle
-          python .github/scripts/setup_kaggle_auth.py --require-existing
-          python .github/scripts/dump_kaggle_kernel_log.py "scgogpuci-${{ matrix.suite }}" /tmp/kaggle-log
+          if [ -s /tmp/kaggle-active-kernel-id.txt ]; then
+            KERNEL_ID="$(tr -d '[:space:]' < /tmp/kaggle-active-kernel-id.txt)"
+            echo "Fallback cleanup: deleting active Kaggle kernel ${KERNEL_ID}"
+            kaggle kernels delete "${KERNEL_ID}" --yes || true
+            rm -f /tmp/kaggle-active-kernel-id.txt
+          fi

@@ -19,24 +19,27 @@ from ase import Atoms
 from ase.io import read
 from ase.units import Hartree
 
+from scgo.constants import (
+    DEFAULT_UMA_MODEL,
+    DEFAULT_UMA_TASK,
+    DEFAULT_UPET_MODEL,
+    DEFAULT_UPET_VERSION,
+)
+from scgo.exceptions import SCGOValidationError
 from scgo.param_presets import (
     get_torchsim_ga_params,
     get_uma_ga_benchmark_params,
     get_upet_ga_benchmark_params,
 )
 from scgo.runner_api import run_go_campaign
-from scgo.utils.atoms_helpers import parse_energy_from_xyz_comment
+from scgo.surface.config import SurfaceSystemConfig
+from scgo.system_types import SystemType, get_system_policy
 from scgo.utils.comparators import (
     PureInteratomicDistanceComparator as InteratomicDistanceComparator,
 )
 from scgo.utils.logging import get_logger
 from scgo.utils.output_paths import formula_searches_dir
-from scgo.utils.timing_report import (
-    TIMING_JSON_FILENAME,
-    flatten_run_timing_payload,
-    load_run_timing_payload,
-    resolve_run_timing_path,
-)
+from scgo.utils.timing_report import TIMING_JSON_FILENAME
 
 logger = get_logger(__name__)
 
@@ -50,6 +53,9 @@ DEFAULT_CLUSTERS = [f"Pt{n}" for n in range(4, 12)]
 # "very close" recovery for regression and CLI summary.
 MIN_RECOVERY_RATE = 0.88
 NUM_GROUND_TRUTH = 50
+DEFAULT_BENCHMARK_NITER = 10
+DEFAULT_BENCHMARK_POPULATION_SIZE = 50
+DEFAULT_BENCHMARK_NITER_LOCAL_RELAXATION = 200
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARK_DIR = PROJECT_ROOT / "benchmark" / "benchmark_files_Pt"
@@ -123,19 +129,20 @@ def add_common_benchmark_cli(parser: argparse.ArgumentParser) -> None:
         "--model-name",
         default=None,
         help=(
-            "Override calculator model_name (default UMA: uma-s-1p2; "
-            "UPET: pet-mad-s; MACE: preset default)."
+            "Override calculator model_name "
+            f"(default UMA: {DEFAULT_UMA_MODEL}; "
+            f"UPET: {DEFAULT_UPET_MODEL}; MACE: preset default)."
         ),
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--uma-task",
-        default="oc25",
+        default=DEFAULT_UMA_TASK,
         help="UMA task (only used when --backend uma).",
     )
     parser.add_argument(
         "--upet-version",
-        default="1.5.0",
+        default=DEFAULT_UPET_VERSION,
         help="UPET model version (only used when --backend upet).",
     )
     parser.add_argument(
@@ -148,13 +155,13 @@ def add_common_benchmark_cli(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--niter",
         type=int,
-        default=10,
+        default=DEFAULT_BENCHMARK_NITER,
         help="GA generations per benchmark campaign.",
     )
     parser.add_argument(
         "--population-size",
         type=int,
-        default=50,
+        default=DEFAULT_BENCHMARK_POPULATION_SIZE,
         help="GA population size per benchmark campaign.",
     )
 
@@ -168,7 +175,6 @@ class BenchmarkResult:
     total_ground_truth: int
     matched_indices: list[int] = field(default_factory=list)
     unmatched_indices: list[int] = field(default_factory=list)
-    match_details: dict[int, dict[str, float]] = field(default_factory=dict)
     relative_order_matches: bool | None = None
     recovery_rate: float = 0.0
     found_ground_state: bool = False
@@ -217,8 +223,8 @@ def load_latest_ga_profile(
         )
         return None
     latest = run_dirs[-1]
-    timing_path = resolve_run_timing_path(str(latest))
-    if not Path(timing_path).is_file():
+    timing_path = latest / TIMING_JSON_FILENAME
+    if not timing_path.is_file():
         logger.warning(
             "No %s in latest run directory %s; GA profiling unavailable for %s",
             TIMING_JSON_FILENAME,
@@ -226,15 +232,16 @@ def load_latest_ga_profile(
             cluster_formula,
         )
         return None
-    payload = load_run_timing_payload(str(latest))
-    if payload is None:
+    try:
+        payload = json.loads(timing_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
         logger.warning(
             "Failed to read %s (invalid JSON or I/O error); GA profiling unavailable for %s",
             timing_path,
             cluster_formula,
         )
         return None
-    return flatten_run_timing_payload(payload)
+    return payload if isinstance(payload, dict) else None
 
 
 def format_ga_profile_lines(
@@ -247,26 +254,21 @@ def format_ga_profile_lines(
     timings = profile.get("timings_s", {})
     backend = str(profile.get("backend", "ga"))
     total = float(timings.get("total_wall_s", 0.0))
+    from scgo.utils.timing_report import (
+        db_io_seconds_from_timings,
+        ga_relax_seconds_from_timings,
+    )
+
     if "local_relaxation_s" in timings:
         relax = float(timings.get("local_relaxation_s", 0.0))
     elif "relax_batch_s" in timings:
-        from scgo.utils.timing_report import ga_relax_seconds_from_timings
-
         relax = ga_relax_seconds_from_timings(timings)
     else:
         relax = float(timings.get("initial_local_relaxation_s", 0.0)) + float(
             timings.get("offspring_local_relaxation_s", 0.0)
         )
     cpu = float(timings.get("cpu_non_relax_s", max(0.0, total - relax)))
-    db_io = float(
-        timings.get("db_read_s", 0.0)
-        + timings.get("db_write_s", 0.0)
-        + timings.get("offspring_db_io_s", 0.0)
-        + timings.get("initial_unrelaxed_insert_s", 0.0)
-        + timings.get("initial_relaxed_write_s", 0.0)
-        + timings.get("offspring_unrelaxed_insert_s", 0.0)
-        + timings.get("offspring_relaxed_write_s", 0.0)
-    )
+    db_io = db_io_seconds_from_timings(timings)
     lines = [
         (
             f"Profiling ({backend}): total={total:.1f}s, relax={relax:.1f}s, "
@@ -338,15 +340,18 @@ def format_ga_profile_lines(
 
             ordered_keys = [
                 "parent_select_s",
+                "operator_setup_s",
                 "crossover_s",
                 "mutation_s",
                 "db_unrelaxed_insert_s",
-                "relax_s",
-                "db_relaxed_write_s",
+                "offspring_parallel_wall_s",
                 "torchsim_db_read_s",
                 "torchsim_relax_s",
                 "torchsim_db_write_s",
+                "torchsim_relax_call_wall_s",
                 "population_update_s",
+                "offspring_loop_wall_s",
+                "pipeline_overlapped_s",
             ]
             remaining = sorted(k for k in keys if k not in ordered_keys)
             ordered_all = [k for k in ordered_keys if k in keys] + remaining
@@ -408,20 +413,63 @@ def get_benchmark_params(
     model_name: str | None = None,
     *,
     backend: str = "mace",
-    uma_task: str = "oc25",
-    upet_version: str = "1.5.0",
-) -> dict:
-    """Build benchmark params for TorchSim GA + MACE, UMA, or UPET."""
+    uma_task: str = DEFAULT_UMA_TASK,
+    upet_version: str = DEFAULT_UPET_VERSION,
+    system_type: SystemType = "gas_cluster",
+    surface_config: SurfaceSystemConfig | None = None,
+):
+    """Build benchmark params for TorchSim GA + MACE, UMA, or UPET.
+
+    All three backends share identical fixed benchmark GA budgets
+    (``niter=10``, ``population_size=50``, ``niter_local_relaxation=200``)
+    and enable detailed timing JSON output.
+    """
+    if not isinstance(backend, str):
+        raise SCGOValidationError(
+            f"Unsupported benchmark backend {backend!r}. "
+            "Expected 'mace', 'uma', or 'upet'."
+        )
+    backend = backend.strip().lower()
     if backend == "uma":
-        mn = model_name or "uma-s-1p2"
-        return get_uma_ga_benchmark_params(seed, model_name=mn, uma_task=uma_task)
-    if backend == "upet":
-        mn = model_name or "pet-mad-s"
-        return get_upet_ga_benchmark_params(seed, model_name=mn, version=upet_version)
-    params = get_torchsim_ga_params(
-        system_type="gas_cluster", seed=seed, model_name=model_name
-    )
-    params["calculator"] = "MACE"
+        mn = model_name or DEFAULT_UMA_MODEL
+        params = get_uma_ga_benchmark_params(seed, model_name=mn, uma_task=uma_task)
+    elif backend == "upet":
+        mn = model_name or DEFAULT_UPET_MODEL
+        params = get_upet_ga_benchmark_params(seed, model_name=mn, version=upet_version)
+    elif backend == "mace":
+        params = get_torchsim_ga_params(
+            system_type=system_type,
+            surface_config=surface_config,
+            seed=seed,
+            model_name=model_name,
+        )
+        ga_mace = params["optimizer_params"]["ga"]
+        ga_mace["niter"] = DEFAULT_BENCHMARK_NITER
+        ga_mace["population_size"] = DEFAULT_BENCHMARK_POPULATION_SIZE
+        ga_mace["niter_local_relaxation"] = DEFAULT_BENCHMARK_NITER_LOCAL_RELAXATION
+    else:
+        raise SCGOValidationError(
+            f"Unsupported benchmark backend {backend!r}. "
+            "Expected 'mace', 'uma', or 'upet'."
+        )
+
+    if backend in ("uma", "upet"):
+        policy = get_system_policy(system_type)
+        if policy.uses_surface:
+            if not isinstance(surface_config, SurfaceSystemConfig):
+                raise SCGOValidationError(
+                    f"system_type={system_type!r} requires surface_config to be "
+                    "provided as a SurfaceSystemConfig."
+                )
+            params["surface_config"] = surface_config
+        elif surface_config is not None:
+            raise SCGOValidationError(
+                f"system_type={system_type!r} does not allow surface_config."
+            )
+
+    ga_params = params["optimizer_params"]["ga"]
+    ga_params["write_timing_json"] = True
+    ga_params["detailed_timing"] = True
     return params
 
 
@@ -466,7 +514,15 @@ def load_ground_truth_minima(
     for atoms_obj in raw_gt_minima:
         if not isinstance(atoms_obj, Atoms):
             continue
-        energy_hartree = parse_energy_from_xyz_comment(atoms_obj.info)
+        energy_hartree: float | None = None
+        if isinstance(atoms_obj.info, dict) and atoms_obj.info:
+            raw_energy = atoms_obj.info.get("energy", atoms_obj.info.get("E"))
+            if raw_energy is None:
+                raw_energy = list(atoms_obj.info.values())[-1]
+            try:
+                energy_hartree = float(raw_energy)
+            except (ValueError, TypeError):
+                energy_hartree = None
         if energy_hartree is None:
             raise ValueError(f"Could not parse energy from comment in {benchmark_file}")
         energy_ev = energy_hartree * Hartree
@@ -591,7 +647,6 @@ def evaluate_cluster(
     unmatched_indices = [i for i in range(len(ground_truth_minima)) if i not in matches]
     result.matched_indices = matched_indices
     result.unmatched_indices = unmatched_indices
-    result.match_details = matches
 
     num_matched = len(matched_indices)
     num_total = len(ground_truth_minima)
@@ -658,8 +713,8 @@ def run_benchmark_suite(
     output_dir: str | Path | None = None,
     *,
     backend: str = "mace",
-    uma_task: str = "oc25",
-    upet_version: str = "1.5.0",
+    uma_task: str = DEFAULT_UMA_TASK,
+    upet_version: str = DEFAULT_UPET_VERSION,
     profile_detail: bool = True,
     profile_top_n: int = 8,
 ) -> list[BenchmarkResult]:

@@ -7,23 +7,16 @@ deposition / hierarchical import graph.
 
 from __future__ import annotations
 
-import importlib
-from typing import Any
-
-from scgo.surface.composition import full_adsorbate_slab_composition
 from scgo.surface.config import (
     SurfaceSystemConfig,
-    describe_surface_config,
-    make_surface_config,
+    full_adsorbate_slab_composition,
+    normalize_slab_pbc,
 )
-from scgo.surface.fragment_templates import build_default_fragment_template
-from scgo.surface.objectives import adsorption_energy
 from scgo.surface.partition import (
     SlabSearchPartition,
     prepare_slab_search_surface_config,
     resolve_slab_search_partition,
 )
-from scgo.surface.pbc import normalize_slab_pbc
 from scgo.surface.presets import (
     DEFAULT_GRAPHENE_CELL_HEIGHT,
     DEFAULT_GRAPHENE_NX,
@@ -37,25 +30,18 @@ from scgo.surface.presets import (
     build_defected_graphite_slab,
     build_graphene_slab,
     build_graphite_slab,
-    build_hopg_5x5_defected_graphite_slab,
-    build_hopg_5x5_graphite_slab,
     build_monovacancy_graphene_slab,
     build_n_doped_graphite_slab,
     make_defected_graphite_surface_config,
     make_graphene_surface_config,
     make_graphite_surface_config,
-    make_hopg_5x5_defected_graphite_surface_config,
-    make_hopg_5x5_graphite_surface_config,
     make_n_doped_graphite_surface_config,
 )
+from scgo.utils.lazy_exports import lazy_submodule_dir, lazy_submodule_getattr
 
 __all__ = [
     "SurfaceSystemConfig",
-    "describe_surface_config",
-    "make_surface_config",
-    "build_default_fragment_template",
     "full_adsorbate_slab_composition",
-    "adsorption_energy",
     "attach_slab_constraints",
     "attach_slab_constraints_from_surface_config",
     "surface_slab_constraint_summary",
@@ -77,23 +63,30 @@ __all__ = [
     "HOPG_5X5_REPEAT_XY",
     "HOPG_5X5_VACUUM",
     "build_graphite_slab",
-    "build_hopg_5x5_graphite_slab",
-    "build_hopg_5x5_defected_graphite_slab",
     "build_defected_graphite_slab",
     "build_n_doped_graphite_slab",
     "build_graphene_slab",
     "build_monovacancy_graphene_slab",
     "make_graphene_surface_config",
     "make_graphite_surface_config",
-    "make_hopg_5x5_graphite_surface_config",
-    "make_hopg_5x5_defected_graphite_surface_config",
     "make_defected_graphite_surface_config",
     "make_n_doped_graphite_surface_config",
     "SlabSearchPartition",
     "prepare_slab_search_surface_config",
     "resolve_slab_search_partition",
     "normalize_slab_pbc",
+    "clear_surface_caches",
 ]
+
+
+def clear_surface_caches() -> None:
+    """Clear all surface-layer and surface-validation LRU caches."""
+    from scgo.surface.layers import clear_exposed_top_layer_cache
+    from scgo.surface.validation import clear_surface_validation_caches
+
+    clear_exposed_top_layer_cache()
+    clear_surface_validation_caches()
+
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "attach_slab_constraints": ("scgo.surface.constraints", "attach_slab_constraints"),
@@ -114,8 +107,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "scgo.surface.deposition",
         "create_deposited_cluster_batch",
     ),
-    # Via combine_atoms (not deposition): combine_atoms ↔ cluster_adsorbate.combine
-    # must stay out of the eager surface package graph.
+    # Via combine_atoms (not deposition): keep deposition out of eager surface imports.
     "slab_surface_extreme": ("scgo.utils.combine_atoms", "slab_surface_extreme"),
     "validate_stored_mobile_partition_metadata": (
         "scgo.surface.validation",
@@ -136,16 +128,5 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str) -> Any:
-    if name in _LAZY_ATTRS:
-        module_name, attr = _LAZY_ATTRS[name]
-        module = importlib.import_module(module_name)
-        value = getattr(module, attr)
-        globals()[name] = value
-        return value
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    return sorted(__all__)
+__getattr__ = lazy_submodule_getattr(globals(), _LAZY_ATTRS, cache=True)
+__dir__ = lazy_submodule_dir(__all__)

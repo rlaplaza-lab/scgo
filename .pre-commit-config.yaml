@@ -5,3 +5,23 @@ repos:
       - id: ruff
         args: [--fix, --exit-non-zero-on-fix]
       - id: ruff-format
+  - repo: local
+    hooks:
+      - id: vulture
+        name: check for dead code with vulture
+        entry: vulture
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: mypy
+        name: check static types with mypy
+        entry: mypy scgo tests
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: repo-contracts
+        name: check test marker, lazy-import, and orphan-bytecode contracts
+        entry: pytest tests/test_marker_contract.py -q
+        language: system
+        pass_filenames: false
+        always_run: true

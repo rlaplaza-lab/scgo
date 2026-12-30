@@ -1,214 +1,301 @@
 """Mutation that uniformly scales atom positions about the center of positions."""
 
-# fmt: off
-
 from __future__ import annotations
 
+from typing import Any, Unpack
 
 import numpy as np
 from ase import Atoms
-from ase_ga.offspring_creator import OffspringCreator
-from ase_ga.utilities import atoms_too_close, atoms_too_close_two_sets
+from scipy.spatial.distance import pdist, squareform
 
-from scgo.ase_ga_patches.mutations._common import (
-    _filter_unique_tags,
-    _IDENTITY_ATOL,
-    _ensure_rng,
-    _preserves_mobile_connectivity,
-    _resolve_op_connectivity_factor,
-    _reanchor_mobile_to_slab,
+from scgo.ase_ga_patches.mutations._context import (
+    _MutationContext,
+    _rescue_best_candidate,
 )
-from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
-from scgo.initialization.steric_scoring import _blmin_matrix
-from scgo.system_types import SystemType, get_system_policy
+from scgo.ase_ga_patches.mutations._geometry import (
+    _NORM_EPS,
+    bond_threshold_for_zs,
+    extract_rigid_moiety_targets,
+    iter_budgeted_candidates,
+    moved_past_identity,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _MutationOperatorKwargs,
+    _prepare_mobile_target,
+    resolve_op_connectivity_factor,
+)
+from scgo.ase_ga_patches.mutations._projection import (
+    DEFAULT_PROJECTION_MARGIN,
+    DEFAULT_RESCUE_MAX_STEPS,
+    DEFAULT_SOFT_RELIEF_MAX_STEPS,
+)
+from scgo.initialization.steric_scoring import blmin_matrix
+from scgo.system_types import SystemType
+from scgo.utils.geometry_math import dense_mst_from_weights, triu_indices_cached
 
 __all__ = ["BreathingMutation"]
 
 
-class BreathingMutation(OffspringCreator):
-    """Uniformly scales all atom positions relative to the center of positions.
+class BreathingMutation(MutationOperator):
+    """Uniformly scale target atom positions within the analytical ``[s_min, s_max]`` band."""
 
-    Candidate scale factors are enumerated deterministically within
-    ``[scale_min, scale_max]``, always including 1.0 when it is valid, and the
-    first candidate that violates no *blmin* pair is accepted. When no scale in
-    that window can clear *blmin*, the smallest relieving uniform expansion is
-    used even if it exceeds ``scale_max``.
+    descriptor = "BreathingMutation"
 
-    Parameters
-    ----------
-    blmin : dict
-        Minimum allowed interatomic distances.
-    n_top : int
-        Number of atoms optimized by the GA.
-    scale_min, scale_max : float
-        Bounds for the candidate scale factors.
-    test_dist_to_slab : bool
-        Also check distances to slab atoms.
-    rng : numpy.random.Generator or None
-        Random number generator.
-    max_inner_attempts : int
-        Upper bound on the number of candidate scales per call (capped at 8).
-    """
-
-    def __init__(self, blmin, n_top, system_type: SystemType, scale_min=0.9, scale_max=1.1,
-                 test_dist_to_slab=True, target_tags=None, rng=None, verbose=False,
-                 max_inner_attempts=1000, surface_normal_axis=2):
-        rng = _ensure_rng(rng)
-        OffspringCreator.__init__(self, verbose, rng=rng)
-        self.blmin = blmin
-        self.n_top = n_top
+    def __init__(
+        self,
+        blmin: Any,
+        n_top: int | None,
+        system_type: SystemType,
+        scale_min: float = 0.9,
+        scale_max: float = 1.1,
+        *,
+        max_inner_attempts: int = 8,
+        min_scale_delta: float = 0.05,
+        **kwargs: Unpack[_MutationOperatorKwargs],
+    ) -> None:
+        self._init_common(system_type, n_top=n_top, blmin=blmin, **kwargs)
         self.scale_min = scale_min
         self.scale_max = scale_max
-        self.test_dist_to_slab = test_dist_to_slab
-        self.target_tags = target_tags
-        self.system_type = system_type
-        self._policy = get_system_policy(system_type)
         self.max_inner_attempts = max_inner_attempts
-        self.surface_normal_axis = surface_normal_axis
-        self.last_attempt_count = 0
-        self.descriptor = "BreathingMutation"
-        self.min_inputs = 1
+        self.min_scale_delta = float(min_scale_delta)
 
-    def _minimum_feasible_scale(self, positions, atomic_numbers):
-        from scipy.spatial.distance import pdist
+    def _effective_min_scale_delta(self) -> float:
+        s_min = float(self.scale_min)
+        s_max = float(self.scale_max)
+        if s_max > 1.0 or s_min < 1.0:
+            max_reach = max(abs(s_max - 1.0), abs(1.0 - s_min))
+            return min(float(self.min_scale_delta), max_reach)
+        return float(self.min_scale_delta)
 
+    def _minimum_feasible_scale(
+        self,
+        positions: np.ndarray,
+        atomic_numbers: np.ndarray,
+        *,
+        distances: np.ndarray | None = None,
+        req_matrix: np.ndarray | None = None,
+    ) -> float:
+        n_atoms = len(positions)
+        if n_atoms <= 1 or not self.blmin:
+            return float(self.scale_min)
+
+        dists = pdist(positions) if distances is None else distances
+        if np.any(dists <= _NORM_EPS):
+            return float(np.inf)
+
+        req_blmin = (
+            blmin_matrix(atomic_numbers, self.blmin)
+            if req_matrix is None
+            else req_matrix
+        )
+        required_condensed = req_blmin[triu_indices_cached(n_atoms)]
+        lower_bound = float(np.max(required_condensed / dists))
+        return max(float(self.scale_min), lower_bound * (1.0 + 1e-6))
+
+    def _maximum_connected_scale(
+        self,
+        positions: np.ndarray,
+        atomic_numbers: np.ndarray,
+        *,
+        distances: np.ndarray | None = None,
+        bond_thresh: np.ndarray | None = None,
+    ) -> float:
+        """Analytical MST bond-preservation upper scale ``s_max_mst``."""
         n_atoms = len(positions)
         if n_atoms <= 1:
-            return self.scale_min
+            return float(self.scale_max)
+        b_mat = (
+            bond_threshold_for_zs(atomic_numbers, resolve_op_connectivity_factor(self))
+            if bond_thresh is None
+            else bond_thresh
+        )
+        d_mat = squareform(pdist(positions) if distances is None else distances)
+        ratios = d_mat / np.maximum(b_mat, 1e-8)
+        np.fill_diagonal(ratios, np.inf)
+        bottleneck, mst_edges = dense_mst_from_weights(ratios)
+        if len(mst_edges) < n_atoms - 1 or not np.isfinite(bottleneck):
+            return float(self.scale_max)
+        if bottleneck <= 1e-6 or bottleneck > 1.0:
+            # Parent subset is already disconnected; do not artificially shrink scale_max.
+            return float(self.scale_max)
+        return 0.998 / bottleneck
 
-        # Compute pairwise distances
-        distances = pdist(positions)
-        if np.any(distances <= 1e-12):
-            return np.inf
-
-        # Compute pairwise blmin requirements (condensed upper triangle)
-        blmin_matrix = _blmin_matrix(atomic_numbers, self.blmin)
-        required_condensed = blmin_matrix[np.triu_indices(n_atoms, k=1)]
-
-        # Calculate minimum required scale to avoid clashes
-        lower_bound = np.max(required_condensed / distances)
-        # pdist ratios can sit on the blmin threshold; atoms_too_close needs slack.
-        return max(self.scale_min, lower_bound * (1.0 + 1e-6))
-
-    def _candidate_scales(self, positions, atomic_numbers, slab):
-        feasible_lower = self._minimum_feasible_scale(positions, atomic_numbers)
+    def _candidate_scales_and_intervals(
+        self,
+        positions: np.ndarray,
+        atomic_numbers: np.ndarray,
+        slab: Atoms,
+        *,
+        feasible_lower: float | None = None,
+        distances: np.ndarray | None = None,
+        req_matrix: np.ndarray | None = None,
+        bond_thresh: np.ndarray | None = None,
+    ) -> tuple[list[float], list[tuple[float, float]]]:
+        if distances is None and len(positions) > 1:
+            distances = pdist(positions)
+        if feasible_lower is None:
+            feasible_lower = self._minimum_feasible_scale(
+                positions, atomic_numbers, distances=distances, req_matrix=req_matrix
+            )
         tol = 1e-9
-        # Dense parents (e.g. tight random-spherical init) can require s > scale_max to
-        # clear blmin. Apply the minimum relieving uniform expansion instead of giving up.
-        if feasible_lower > self.scale_max + tol:
-            return [float(feasible_lower)]
+        if not np.isfinite(feasible_lower) or feasible_lower > self.scale_max + tol:
+            return [], []
 
-        feasible_lower = max(self.scale_min, feasible_lower)
-        interval_width = max(0.0, self.scale_max - feasible_lower)
-        max_candidates = max(1, min(int(self.max_inner_attempts), 8))
-        candidates = []
-        allow_unit_scale = interval_width <= tol
-
-        def append_candidate(scale, force=False):
-            scale = float(scale)
-            if scale < feasible_lower - tol or scale > self.scale_max + tol:
-                return
-            if not allow_unit_scale and abs(scale - 1.0) <= tol and not force:
-                return
-            for existing in candidates:
-                if abs(scale - existing) <= 1e-6:
-                    return
-            candidates.append(scale)
-
-        contraction_width = max(0.0, 1.0 - feasible_lower)
-        expansion_width = max(0.0, self.scale_max - 1.0)
-        contraction_candidates = []
-        expansion_candidates = []
-
-        if contraction_width > tol:
-            contraction_candidates = [
-                1.0 - 0.5 * contraction_width,
-                feasible_lower,
-            ]
-        if expansion_width > tol:
-            expansion_candidates = [
-                1.0 + 0.5 * expansion_width,
-                self.scale_max,
-            ]
-
-        ordered_groups = []
-        if len(slab) > 0:
-            ordered_groups = [contraction_candidates, expansion_candidates]
-        elif expansion_width >= contraction_width:
-            ordered_groups = [expansion_candidates, contraction_candidates]
+        feasible_lower = max(float(self.scale_min), float(feasible_lower))
+        if self.allow_disconnected_mobile:
+            feasible_upper = float(self.scale_max)
         else:
-            ordered_groups = [contraction_candidates, expansion_candidates]
+            mst_upper = self._maximum_connected_scale(
+                positions,
+                atomic_numbers,
+                distances=distances,
+                bond_thresh=bond_thresh,
+            )
+            feasible_upper = min(
+                float(self.scale_max), max(feasible_lower, float(mst_upper))
+            )
+        eff_min_delta = self._effective_min_scale_delta()
+        con_hi = min(feasible_upper, 1.0 - eff_min_delta)
+        exp_lo = max(feasible_lower, 1.0 + eff_min_delta)
+        intervals: list[tuple[float, float]] = []
+        groups: list[list[float]] = []
 
-        for group in ordered_groups:
-            for scale in group:
-                append_candidate(scale)
+        for lo_b, hi_b, edge in (
+            (feasible_lower, con_hi, feasible_lower),
+            (exp_lo, feasible_upper, feasible_upper),
+        ):
+            if hi_b >= lo_b - tol:
+                intervals.append((lo_b, hi_b))
+                u = float(self.rng.uniform(0.25, 0.85))
+                groups.append(
+                    [lo_b + u * max(0.0, hi_b - lo_b), 0.5 * (lo_b + hi_b), edge]
+                )
+            else:
+                groups.append([])
 
-        if contraction_candidates and expansion_candidates:
-            append_candidate(0.5 * (feasible_lower + self.scale_max))
-        # Always include unit scale (1.0) when valid, since an already-optimal
-        # cluster should not be forced to scale.
-        if feasible_lower <= 1.0 <= self.scale_max + tol or allow_unit_scale:
-            append_candidate(1.0, force=True)
+        if len(slab) == 0 and max(0.0, feasible_upper - 1.0) >= max(
+            0.0, 1.0 - feasible_lower
+        ):
+            groups.reverse()
 
-        return candidates[:max_candidates]
+        candidates: list[float] = []
+        for group in groups:
+            for s in group:
+                sf = float(s)
+                if (
+                    feasible_lower - tol <= sf <= feasible_upper + tol
+                    and abs(sf - 1.0) >= max(eff_min_delta - tol, tol)
+                    and all(abs(sf - prev) > 1e-6 for prev in candidates)
+                ):
+                    candidates.append(sf)
 
-    def get_new_individual(self, parents):
-        f = parents[0]
-        indi = self.mutate(f)
-        return _finalize_mutant(self, f, indi, "mutation: breathing")
+        return candidates[: max(1, int(self.max_inner_attempts))], intervals
 
-    def mutate(self, atoms):
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[:len(atoms) - N]
-        top = atoms[len(atoms) - N:]
-        pos = top.get_positions()
-        num = top.get_atomic_numbers()
-        cell = top.get_cell()
-        pbc = top.get_pbc()
-        tags = top.get_tags()
-
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
-        if unique_tags is None:
-            return None
-
-        # Only the targeted tag groups are scaled; the rest stay put.
-        mask = np.isin(tags, unique_tags)
-        if not np.any(mask):
-            return None
-
-        cm = np.average(pos[mask], axis=0)
-        use_mic = bool(self._policy.uses_surface)
-
+    def mutate(self, atoms: Atoms) -> Atoms | None:
         self.last_attempt_count = 0
-        for scale in self._candidate_scales(pos[mask], num[mask], slab):
-            self.last_attempt_count += 1
-            if abs(float(scale) - 1.0) <= _IDENTITY_ATOL:
-                continue
-            s = scale
-            new_pos = pos.copy()
-            new_pos[mask] = cm + s * (pos[mask] - cm)
-            cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
-            if self._policy.uses_surface:
-                cand = _reanchor_mobile_to_slab(
-                    top, cand, slab, self.surface_normal_axis)
-            if atoms_too_close(cand, self.blmin):
-                continue
-            # Keep slab PBC (typically in-plane only) so lateral MIC clashes
-            # are rejected the same way as other surface mutations.
-            if (
-                self.test_dist_to_slab
-                and len(slab) > 0
-                and atoms_too_close_two_sets(slab, cand, self.blmin)
-            ):
-                continue
-            if not _preserves_mobile_connectivity(
-                top,
-                cand,
-                use_mic=use_mic,
-                connectivity_factor=_resolve_op_connectivity_factor(self),
-            ):
-                continue
-            return slab + cand
-        return None
+        prepared = _prepare_mobile_target(self, atoms, unwrap=True)
+        if prepared is None:
+            return None
+        slab, top, pos, num, cell, pbc, tags, mask = prepared
+        if int(np.sum(mask)) <= 1:
+            return None
 
-# fmt: on
+        rigid_targets = extract_rigid_moiety_targets(
+            pos,
+            num,
+            tags,
+            mask,
+            use_tags=self.use_tags,
+            split_core_tag=self.split_core_tag,
+        )
+        if rigid_targets is None:
+            return None
+        rigid_moiety_groups, scale_ref_pos, scale_ref_num, cm = rigid_targets
+        ctx = _MutationContext.from_operator(self, slab, top)
+        already_gathered = bool(np.any(pbc))
+
+        targeting_all = rigid_moiety_groups is None and bool(np.all(mask))
+        ref_dists = pdist(scale_ref_pos) if len(scale_ref_pos) > 1 else None
+        ref_req = ctx.req_matrix() if (targeting_all and self.blmin) else None
+        ref_bond = ctx.bond_thresh_matrix() if targeting_all else None
+        feasible_lower = self._minimum_feasible_scale(
+            scale_ref_pos, scale_ref_num, distances=ref_dists, req_matrix=ref_req
+        )
+        if not np.isfinite(feasible_lower):
+            return None
+        scales, intervals = self._candidate_scales_and_intervals(
+            scale_ref_pos,
+            scale_ref_num,
+            slab,
+            feasible_lower=feasible_lower,
+            distances=ref_dists,
+            req_matrix=ref_req,
+            bond_thresh=ref_bond,
+        )
+        eff_min_delta = self._effective_min_scale_delta()
+        needs_proj = False
+        if not scales:
+            if not ctx.is_projectable(check_connectivity=ctx.check_connectivity):
+                return None
+            needs_proj = True
+            d_s = eff_min_delta if eff_min_delta > 0.0 else 0.05
+            scales = [
+                min(float(self.scale_max), 1.0 + d_s),
+                max(float(self.scale_min), 1.0 - d_s),
+            ]
+            intervals = []
+
+        def _random_scale() -> float:
+            lo, hi = intervals[int(self.rng.integers(len(intervals)))]
+            return lo if hi <= lo + 1e-9 else float(self.rng.uniform(lo, hi))
+
+        failed_trials: list[tuple[bool, np.ndarray]] = []
+        for scale in iter_budgeted_candidates(
+            scales,
+            _random_scale if intervals else None,
+            max(1, int(self.max_inner_attempts)),
+        ):
+            self.last_attempt_count += 1
+            if abs(float(scale) - 1.0) < max(eff_min_delta - 1e-9, 1e-9):
+                continue
+            new_pos = pos.copy()
+            if rigid_moiety_groups is not None:
+                for grp, g_com in zip(rigid_moiety_groups, scale_ref_pos, strict=True):
+                    new_pos[grp] += (float(scale) - 1.0) * (g_com - cm)
+            else:
+                new_pos[mask] = cm + float(scale) * (pos[mask] - cm)
+            new_pos = ctx.apply_surface_placement(
+                new_pos,
+                parent_pos=pos,
+                movable_mask=mask,
+                mode="seat",
+            )
+            if not moved_past_identity(pos, new_pos, cell=cell, pbc=pbc):
+                continue
+            has_clash = ctx.mobile_clashes_pos(
+                new_pos, already_gathered=already_gathered
+            )
+            if not has_clash and ctx.preserves_connectivity_pos(new_pos):
+                cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
+                return ctx.assemble_offspring(cand, center_gas=True)
+            failed_trials.append((has_clash, new_pos))
+
+        if failed_trials:
+            rescued = _rescue_best_candidate(
+                ctx,
+                failed_trials,
+                movable_mask=mask,
+                max_steps=(
+                    DEFAULT_RESCUE_MAX_STEPS
+                    if needs_proj
+                    else DEFAULT_SOFT_RELIEF_MAX_STEPS
+                ),
+                margin=DEFAULT_PROJECTION_MARGIN,
+                surface_mode="seat",
+                try_fast_reconnect=False,
+                already_gathered=already_gathered,
+            )
+            if rescued is not None:
+                return ctx.assemble_offspring(rescued, center_gas=True)
+        return None

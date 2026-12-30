@@ -3,71 +3,125 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+import math
 import os
 import re
 import shutil
 import tempfile
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from copy import deepcopy
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
+from ase.calculators.calculator import Calculator, PropertyNotImplementedError
 from ase.calculators.singlepoint import SinglePointCalculator
-from ase.constraints import FixAtoms as ASEFixAtoms
+from ase.constraints import FixBondLengths as ASEFixBondLengths
+from ase.geometry import wrap_positions
 from ase.optimize.optimize import Optimizer
 from ase.vibrations import Vibrations
-from scipy.spatial import KDTree
 
 from scgo.constants import (
+    AUTO_ENERGY_TOL_BASE_EV,
+    AUTO_ENERGY_TOL_FMAX_COEFF,
+    AUTO_ENERGY_TOL_MAX_EV,
+    AUTO_ENERGY_TOL_MIN_EV,
     DEFAULT_COMPARATOR_TOL,
-    DEFAULT_ENERGY_TOLERANCE,
+    DEFAULT_CROSS_WEIGHT,
     DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_FREQ_REF_MASS_AMU,
     DEFAULT_IMAG_FREQ_THRESHOLD,
-    DEFAULT_PAIR_COR_MAX,
     MIN_ATOMIC_DISTANCE_WARNING,
+    MIN_FMAX_FLOOR_EV_A,
     PENALTY_ENERGY,
+    get_composition_counts,
+    is_auto_sentinel,
 )
 from scgo.exceptions import (
+    SCGOConfigurationError,
     SCGORuntimeError,
     SCGOValidationError,
 )
 from scgo.metadata.atoms import (
     get_tag,
+    get_tags,
+    pop_tags,
     set_tags,
 )
 from scgo.utils.comparators import (
     ComparatorBlocks,
-    PureInteratomicDistanceComparator,
+    UniquenessSettings,
+    _resolve_fingerprint_window,
+    create_geometry_comparator,
 )
-from scgo.utils.composition import get_composition_counts
+from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.logging import get_logger
+from scgo.utils.validation import (
+    extract_fixatoms_indices,
+    validate_positive,
+    validate_safe_path_segment,
+)
 
 logger = get_logger(__name__)
 
+_MIN_MASS_AMU: float = 1e-6
+_MIN_ENERGY_BIN_EV: float = 1e-9
+
+
+def finite_float_or_none(value: Any) -> float | None:
+    """Return ``float(value)`` when finite, else ``None`` (RFC 8259 JSON-safe)."""
+    if value is None:
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def mark_non_finite_energy_tags(
+    atoms: Atoms,
+    *,
+    extra_tags: dict[str, Any] | None = None,
+) -> None:
+    """Clear stale finite energy/force tags, detach calculator, and mark ``non_finite_energy=True``."""
+    pop_tags(atoms, "potential_energy", "raw_score", "final_fmax")
+    atoms.arrays.pop("forces", None)
+    atoms.calc = None
+    tags: dict[str, Any] = dict(extra_tags) if extra_tags else {}
+    tags["non_finite_energy"] = True
+    set_tags(atoms, **tags)
+
 
 def _assign_penalty_energy(atoms: Atoms) -> float:
-    """Assign penalty energy to atoms object when relaxation fails.
-
-    Args:
-        atoms: The ASE Atoms object to assign penalty energy to.
-
-    Returns:
-        The penalty energy value (PENALTY_ENERGY).
-    """
+    """Tag ``atoms`` with ``PENALTY_ENERGY`` and attach a zero-force SinglePointCalculator."""
     set_tags(
         atoms,
         potential_energy=PENALTY_ENERGY,
         raw_score=-PENALTY_ENERGY,
+        relax_converged=False,
+        ga_eligible=False,
+        penalty_energy=True,
     )
     zero_forces = np.zeros((len(atoms), 3), dtype=np.float64)
     atoms.calc = SinglePointCalculator(atoms, energy=PENALTY_ENERGY, forces=zero_forces)
     return PENALTY_ENERGY
+
+
+def _effective_pbc_and_safe_cell(
+    atoms: Atoms,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(effective_pbc_mask, safe_cell)`` with degenerate non-PBC rows zeroed."""
+    from scgo.utils.geometry_math import ZERO_VECTOR_TOL, effective_pbc_mask
+
+    raw_cell = np.asarray(atoms.cell.array, dtype=float)
+    eff_pbc = effective_pbc_mask(raw_cell, atoms.pbc)
+    safe_cell = raw_cell.copy()
+    for i in range(3):
+        if not bool(eff_pbc[i]) and np.linalg.norm(safe_cell[i]) <= ZERO_VECTOR_TOL:
+            safe_cell[i] = 0.0
+    return eff_pbc, safe_cell
 
 
 def adsorbate_primary_cell_shift(
@@ -78,24 +132,46 @@ def adsorbate_primary_cell_shift(
     """Cartesian shift that moves the mobile-region COM into the primary cell on PBC axes."""
     shift = np.zeros(3, dtype=float)
     n = len(atoms)
-    if n_slab >= n:
+    eff_pbc, safe_cell = _effective_pbc_and_safe_cell(atoms)
+    if not np.any(eff_pbc) or n_slab < 0 or n_slab >= n:
         return shift
     pos = atoms.get_positions()
     masses = atoms.get_masses()
-    com = np.average(pos[n_slab:], axis=0, weights=masses[n_slab:])
-    com_s = atoms.cell.scaled_positions(com.reshape(1, 3))[0]
+    mobile_masses = masses[n_slab:]
+    weights = mobile_masses if np.any(mobile_masses > 0) else None
+    com = np.average(pos[n_slab:], axis=0, weights=weights)
+    from ase.cell import Cell
+
+    com_s = Cell(safe_cell).scaled_positions(com.reshape(1, 3))[0]
     for i in range(3):
-        if bool(atoms.pbc[i]):
-            shift += float(np.floor(com_s[i])) * np.asarray(atoms.cell[i], dtype=float)
+        if bool(eff_pbc[i]):
+            shift += float(np.floor(com_s[i])) * safe_cell[i]
     return shift
 
 
-def apply_primary_cell_shift(atoms: Atoms, shift: np.ndarray) -> None:
-    """Apply a uniform Cartesian lattice shift and wrap (in-place)."""
+def apply_primary_cell_shift(
+    atoms: Atoms,
+    shift: np.ndarray,
+    *,
+    n_slab: int | None = None,
+) -> None:
+    """Apply a uniform Cartesian lattice shift and wrap periodic axes (in-place).
+
+    When ``n_slab`` is provided, only slab atoms ``[:n_slab]`` are wrapped so
+    mobile adsorbates/clusters straddling a cell boundary remain intact while
+    their center of mass stays in the primary cell.
+    """
     if np.any(shift != 0):
         atoms.positions = atoms.get_positions() - shift
-    if np.any(atoms.get_pbc()):
-        atoms.wrap()
+    eff_pbc, safe_cell = _effective_pbc_and_safe_cell(atoms)
+    if not np.any(eff_pbc):
+        return
+    if n_slab is None:
+        atoms.positions = wrap_positions(atoms.positions, safe_cell, pbc=eff_pbc)
+    elif 0 < n_slab <= len(atoms):
+        atoms.positions[:n_slab] = wrap_positions(
+            atoms.positions[:n_slab], safe_cell, pbc=eff_pbc
+        )
 
 
 def canonicalize_storage_frame(
@@ -104,30 +180,39 @@ def canonicalize_storage_frame(
     center: bool = True,
     pbc_aware: bool = False,
     n_slab: int = 0,
+    center_mode: str = "com",
 ) -> None:
     """Normalize Cartesian frame before persistence (translation / wrap only, in-place).
 
-    Default (gas or non-slab): wrap periodic axes, then move the center of mass to
-    the geometric center of the simulation cell.
+    Default (gas or non-slab): wrap periodic axes, then center by ``center_mode``
+    (``"com"`` moves center of mass to cell midpoint; ``"bbox"`` uses
+    ``atoms.center()``).
 
     Slab + adsorbate (``pbc_aware=True`` and ``n_slab > 0``): shift all atoms by
     integer lattice translations so the mobile-region (indices ``n_slab:``)
-    center of mass sits in the primary cell on periodic axes, then wrap. When
-    ``n_slab == 0``, falls back to the gas-like path (wrap + optional centering).
+    center of mass sits in the primary cell on periodic axes, then wrap the slab
+    atoms so adsorbates straddling cell boundaries stay intact.
     """
-    if pbc_aware and n_slab > 0:
-        n = len(atoms)
-        if n_slab < n:
-            apply_primary_cell_shift(
-                atoms, adsorbate_primary_cell_shift(atoms, n_slab=n_slab)
-            )
+    if len(atoms) == 0:
+        return
+    if pbc_aware and 0 < n_slab <= len(atoms):
+        shift = (
+            adsorbate_primary_cell_shift(atoms, n_slab=n_slab)
+            if n_slab < len(atoms)
+            else np.zeros(3, dtype=float)
+        )
+        apply_primary_cell_shift(atoms, shift, n_slab=n_slab)
         return
 
-    # Wrap periodic axes if needed
-    if np.any(atoms.get_pbc()):
-        atoms.wrap()
+    eff_pbc, safe_cell = _effective_pbc_and_safe_cell(atoms)
+    if np.any(eff_pbc):
+        atoms.positions = wrap_positions(atoms.positions, safe_cell, pbc=eff_pbc)
 
     if not center:
+        return
+
+    if center_mode == "bbox":
+        atoms.center()
         return
 
     cell_center = 0.5 * (
@@ -135,8 +220,7 @@ def canonicalize_storage_frame(
         + np.asarray(atoms.cell[1], dtype=float)
         + np.asarray(atoms.cell[2], dtype=float)
     )
-    com = atoms.get_center_of_mass()
-    atoms.positions = atoms.get_positions() + (cell_center - com)
+    atoms.positions = atoms.get_positions() + (cell_center - atoms.get_center_of_mass())
 
 
 def canonicalize_relaxed_for_storage(
@@ -144,20 +228,18 @@ def canonicalize_relaxed_for_storage(
     *,
     surface_mode: bool = False,
     n_slab: int = 0,
+    preserve_frame: bool = False,
 ) -> None:
-    """Normalize relaxed structures immediately before GA database persistence.
-
-    Gas clusters use ``atoms.center()`` so the cluster bounding box sits at the
-    cell midpoint, matching :func:`perform_local_relaxation`. Slab+adsorbate
-    systems use :func:`canonicalize_storage_frame` with ``pbc_aware=True`` to
-    place the mobile region in the primary cell without recentering the slab.
-    """
-    if surface_mode and n_slab > 0:
-        canonicalize_storage_frame(atoms, pbc_aware=True, center=False, n_slab=n_slab)
+    """Normalize relaxed structures immediately before GA database persistence."""
+    if preserve_frame:
         return
-    if np.any(atoms.get_pbc()):
-        atoms.wrap()
-    atoms.center()
+    canonicalize_storage_frame(
+        atoms,
+        center=not surface_mode,
+        pbc_aware=surface_mode,
+        n_slab=n_slab if surface_mode else 0,
+        center_mode="bbox",
+    )
 
 
 def perform_local_relaxation(
@@ -172,79 +254,118 @@ def perform_local_relaxation(
     center_after_relax: bool = True,
     surface_mode: bool = False,
     n_slab: int = 0,
+    preserve_frame: bool = False,
+    assign_penalty_on_non_finite: bool = True,
 ) -> float:
-    """Performs a local structure relaxation on an ASE Atoms object.
-
-    Args:
-        atoms: The ASE Atoms object to be relaxed.
-        calculator: The ASE calculator for energy and force evaluations.
-        optimizer: The ASE optimizer class (e.g., `FIRE`, `LBFGS`).
-        fmax: The maximum force convergence criterion (in eV/Å).
-        steps: The maximum number of optimization steps to perform.
-        logfile: Optional path to a file for logging optimizer output.
-        trajectory: Optional path to a file for saving the optimization trajectory.
-        center_after_relax: If True (default), call
-            :func:`.canonicalize_relaxed_for_storage` after relaxation (gas frame).
-            Use False with ``surface_mode=True`` for slab+adsorbate systems.
-        surface_mode: When True and ``center_after_relax`` is False, apply the
-            slab-aware storage canonicalize (no bare PBC wrap / COM recenter).
-        n_slab: Slab atom count for surface-mode canonicalize.
-
-    Returns:
-        The potential energy of the relaxed structure. Returns penalty energy if relaxation fails.
-    """
+    """Perform local relaxation on ``atoms`` and return its energy (or penalty on failure)."""
     atoms.calc = calculator
-    dyn: Optimizer = optimizer(atoms, trajectory=trajectory, logfile=logfile)
+    dyn: Optimizer | None = (
+        optimizer(atoms, trajectory=trajectory, logfile=logfile)
+        if int(steps) > 0
+        else None
+    )
 
     try:
-        positions = atoms.get_positions()
-        if len(positions) > 1:
-            tree = KDTree(positions)
-            distances, _ = tree.query(positions, k=2)
-            min_distance = np.min(distances[:, 1])
-            if min_distance < MIN_ATOMIC_DISTANCE_WARNING:
+        if len(atoms) > 1 and int(steps) > 0:
+            from scgo.utils.geometric_prefilter import min_close_contact_distance
+
+            min_bad = min_close_contact_distance(
+                atoms,
+                n_slab=int(n_slab) if surface_mode else 0,
+                max_warning_dist=MIN_ATOMIC_DISTANCE_WARNING,
+            )
+            if min_bad is not None:
                 logger.warning(
-                    "Atoms dangerously close (min distance: %.3f Å)", min_distance
+                    "Atoms dangerously close (min distance: %.3f Å)", min_bad
                 )
                 logger.warning(
                     "This may cause numerical issues with some calculators (especially EMT)"
                 )
-        dyn.run(fmax=fmax, steps=steps)
-        energy = atoms.get_potential_energy()
+        converged: bool | None = None
+        nsteps = 0
+        if dyn is not None:
+            converged = bool(dyn.run(fmax=fmax, steps=steps))
+            nsteps = int(getattr(dyn, "nsteps", 0))
+        energy = float(atoms.get_potential_energy())
+        if not math.isfinite(energy):
+            if assign_penalty_on_non_finite:
+                logger.warning(
+                    "Local relaxation produced non-finite energy (%r); assigning penalty energy.",
+                    energy,
+                )
+                return _assign_penalty_energy(atoms)
+            extra_tags: dict[str, Any] = {"relaxation_steps": nsteps}
+            if converged is not None:
+                extra_tags["relax_converged"] = False
+            mark_non_finite_energy_tags(atoms, extra_tags=extra_tags)
+            return energy
         forces = ensure_float64_forces(atoms)
-        if center_after_relax:
+        raw_forces = forces
+        if atoms.constraints and atoms.calc is not None:
+            raw_cached = getattr(atoms.calc, "results", {}).get("forces")
+            if raw_cached is not None:
+                raw_forces = np.asarray(raw_cached, dtype=np.float64)
+        final_fmax = (
+            float(np.linalg.norm(forces, axis=1).max()) if len(forces) > 0 else 0.0
+        )
+        if center_after_relax and not surface_mode and not preserve_frame:
             canonicalize_relaxed_for_storage(atoms)
         elif surface_mode:
-            canonicalize_relaxed_for_storage(atoms, surface_mode=True, n_slab=n_slab)
-        elif np.any(atoms.get_pbc()):
+            canonicalize_relaxed_for_storage(
+                atoms,
+                surface_mode=True,
+                n_slab=n_slab,
+                preserve_frame=preserve_frame,
+            )
+        elif not preserve_frame and np.any(atoms.get_pbc()):
             atoms.wrap()
 
-        set_tags(atoms, potential_energy=energy, raw_score=-energy)
+        tag_kwargs: dict[str, Any] = {
+            "potential_energy": energy,
+            "raw_score": -energy,
+            "relaxation_steps": nsteps,
+        }
+        if math.isfinite(final_fmax):
+            tag_kwargs["final_fmax"] = final_fmax
+        if converged is not None:
+            tag_kwargs["relax_converged"] = converged
+        set_tags(atoms, **tag_kwargs)
 
-        atoms.calc = SinglePointCalculator(atoms, energy=energy, forces=forces)
+        atoms.calc = SinglePointCalculator(atoms, energy=energy, forces=raw_forces)
 
         return energy
     except KeyboardInterrupt:
         raise
     except (RuntimeError, ValueError, FloatingPointError) as e:
+        if is_cuda_oom_error(e):
+            release_gpu_memory(logger=logger)
+            raise
         logger.warning("Local relaxation failed: %s", e)
         logger.warning("Assigning large penalty energy to this structure")
         return _assign_penalty_energy(atoms)
+    finally:
+        if dyn is not None and hasattr(dyn, "close"):
+            with contextlib.suppress(OSError, RuntimeError):
+                dyn.close()
 
 
 def ensure_float64_forces(atoms: Atoms) -> np.ndarray:
-    """Ensure forces in atoms object are float64 for database compatibility.
+    """Ensure ``atoms`` forces are float64 (in-place) for database compatibility.
 
-    Args:
-        atoms: ASE Atoms object, modified in-place.
-
-    Returns:
-        The float64 forces array.
+    Returns constrained forces as float64 and stores them in ``atoms.arrays['forces']``.
+    Never overwrites ``atoms.calc.results['forces']`` with constraint-zeroed values:
+    any cached raw calculator forces are only cast to float64 in place.
     """
     forces: np.ndarray | None = None
     if atoms.calc is not None:
-        with contextlib.suppress(RuntimeError):
+        try:
             forces = atoms.get_forces()
+        except PropertyNotImplementedError:
+            forces = None
+        except RuntimeError as exc:
+            if is_cuda_oom_error(exc):
+                raise
+            raise SCGORuntimeError(f"Failed to evaluate forces: {exc}") from exc
 
     if forces is None:
         if "forces" in atoms.arrays:
@@ -264,40 +385,105 @@ def ensure_float64_forces(atoms: Atoms) -> np.ndarray:
         and hasattr(atoms.calc, "results")
         and "forces" in atoms.calc.results
     ):
-        atoms.calc.results["forces"] = forces_f64
+        raw_res = atoms.calc.results["forces"]
+        atoms.calc.results["forces"] = (
+            forces_f64
+            if not atoms.constraints
+            else np.asarray(raw_res, dtype=np.float64)
+        )
 
     return forces_f64
 
 
-def copy_atoms(atoms: Atoms) -> Atoms:
-    """Copy ``Atoms`` with nested ``info`` dicts isolated from the source.
+@contextlib.contextmanager
+def calculator_detached(atoms: Atoms):
+    """Temporarily clear ``atoms.calc`` (e.g. for pickle-safe DB setup)."""
+    calc = atoms.calc
+    atoms.calc = None
+    try:
+        yield atoms
+    finally:
+        atoms.calc = calc
 
-    ASE's ``Atoms.copy()`` shallow-copies ``info``, so nested ``key_value_pairs``
-    remain shared. TorchSim single-points then write ``raw_score`` into those
-    shared dicts and corrupt minima used by later NEB pairs. Always use this
-    helper when an Atoms object may receive calculator tag writes.
+
+def _normalize_nested_numpy_scalars(value: object) -> object:
+    """Recursively convert ``np.generic`` scalars inside dicts/lists to Python primitives.
+
+    Nested ``np.ndarray`` values (such as ASE ``adsorbate_info`` matrices) are
+    intentionally left untouched so ``_extxyz_info_value_serializable`` rejects
+    them rather than emitting unhashable-info warnings in ASE ``extxyz``.
     """
-    out = atoms.copy()
-    out.info = dict(out.info)
-    tags = out.info.get("key_value_pairs")
-    if isinstance(tags, dict):
-        out.info["key_value_pairs"] = dict(tags)
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {k: _normalize_nested_numpy_scalars(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_nested_numpy_scalars(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_nested_numpy_scalars(v) for v in value)
+    return value
+
+
+def _extxyz_info_value_serializable(value: object) -> bool:
+    """True if ASE ``extxyz`` can JSON-encode ``value`` (after ndarray/scalar->Python)."""
+    candidate: object = value
+    if isinstance(candidate, (np.ndarray, np.generic)):
+        candidate = candidate.tolist()
+    try:
+        json.dumps(candidate)
+    except TypeError:
+        return False
+    return True
+
+
+def prepare_atoms_for_xyz_export(atoms: Atoms, *, copy: bool = True) -> Atoms:
+    """Return a copy (or mutate in place when ``copy=False``) safe for ASE extended-XYZ write.
+
+    ASE ``extxyz`` builds ``move_mask`` from ``constraints``; if the first
+    entry is not ``FixAtoms`` / ``FixCartesian`` (e.g. adsorbate
+    ``FixBondLengths``), it assigns the constraint list and crashes on
+    ``.dtype``. Constraints are not encoded in XYZ anyway — SCGO persists
+    them via ``fix_*_json`` — so this copy clears them, detaches the
+    calculator, and drops the ASE ``tags`` array.
+
+    Also drops ``atoms.info`` entries ASE cannot serialize (notably surface
+    builder ``adsorbate_info`` with ndarray site metadata), which otherwise
+    emit ``Skipping unhashable information`` warnings on write.
+    """
+    out = atoms.copy() if copy else atoms
+    out.calc = None
+    if "tags" in out.arrays:
+        del out.arrays["tags"]
+    out.set_constraint([])
+    if isinstance(out.info.get("key_value_pairs"), dict):
+        # Decode ``"j:..."`` SQLite scalar strings into native JSON objects so
+        # ASE ``extxyz`` never writes nested ``\"`` escapes that fail ``ase.io.read``,
+        # and strip DB-internal provenance tags so re-imported XYZs never carry stale
+        # final-minimum / row-id flags.
+        exported_kvp = dict(get_tags(out))
+        for stale_key in (
+            "final_unique_minimum",
+            "final_rank",
+            "final_written",
+            "systems_row_id",
+        ):
+            exported_kvp.pop(stale_key, None)
+        out.info["key_value_pairs"] = exported_kvp
+    for key, value in list(out.info.items()):
+        normalized_val = (
+            _normalize_nested_numpy_scalars(value)
+            if isinstance(value, (dict, list, tuple))
+            else value
+        )
+        if not _extxyz_info_value_serializable(normalized_val):
+            del out.info[key]
+        elif normalized_val is not value:
+            out.info[key] = normalized_val
     return out
 
 
 def extract_energy_from_atoms(atoms: Atoms) -> float | None:
-    """Extract energy from atoms object, handling various formats.
-
-    Attempts to extract energy from atoms object in order of preference:
-    1. structure tag ``raw_score`` (ASE GA database format, returns -raw_score)
-    2. get_potential_energy() method (if calculator is attached)
-
-    Args:
-        atoms: The Atoms object to extract energy from.
-
-    Returns:
-        Energy value in eV, or None if energy cannot be extracted.
-    """
+    """Extract energy in eV from ``raw_score`` tag or calculator, else ``None``."""
     raw = get_tag(atoms, "raw_score")
     if raw is not None:
         return -float(raw)
@@ -305,8 +491,10 @@ def extract_energy_from_atoms(atoms: Atoms) -> float | None:
     # Fallback to calculator energy
     try:
         return atoms.get_potential_energy()
-    except (RuntimeError, AttributeError):
-        get_logger(__name__).debug(
+    except (RuntimeError, AttributeError) as exc:
+        if is_cuda_oom_error(exc):
+            raise
+        logger.debug(
             "Could not extract energy from atoms",
             exc_info=True,
         )
@@ -317,11 +505,11 @@ def validate_pair_id(pair_id: str) -> tuple[int, int]:
     r"""Validate canonical pair identifier 'i_j' and return (i, j).
 
     Raises:
-        SCGOValidationError: If `pair_id` is not a string matching "^\d+_\d+$".
+        SCGOValidationError: If `pair_id` is not a string matching "^[0-9]+_[0-9]+$".
     """
     if not isinstance(pair_id, str):
         raise SCGOValidationError(f"Invalid pair_id type: {pair_id!r}")
-    if not re.fullmatch(r"\d+_\d+", pair_id):
+    if not re.fullmatch(r"[0-9]+_[0-9]+", pair_id):
         raise SCGOValidationError(
             f"Invalid pair_id format: {pair_id!r} (expected 'i_j')"
         )
@@ -332,37 +520,20 @@ def validate_pair_id(pair_id: str) -> tuple[int, int]:
 def extract_minima_from_database(
     candidates: list[Atoms],
 ) -> list[tuple[float, Atoms]]:
-    """Extract energy and atoms from database candidates.
-
-    Args:
-        candidates: List of candidate objects from ASE database (each candidate
-            is an Atoms object with info['key_value_pairs']['raw_score']).
-
-    Returns:
-        A list of (energy, Atoms) tuples sorted by energy (lowest first).
-        Returns an empty list if no valid candidates are found.
-    """
+    """Extract ``(energy, Atoms)`` tuples from DB candidates sorted ascending by energy."""
     if not candidates:
         return []
 
     all_minima = []
     for row in candidates:
         energy: float | None = extract_energy_from_atoms(row)
-        if energy is not None:
+        if energy is not None and math.isfinite(energy):
             all_minima.append((energy, row))
     return sorted(all_minima, key=lambda x: x[0])
 
 
 def get_cluster_formula(composition: list[str]) -> str:
-    """Generate a chemical formula string from a list of atomic symbols.
-
-    Args:
-        composition: A list of atomic symbols, e.g., ["Au", "Pt", "Au"].
-
-    Returns:
-        A string representing the chemical formula, sorted alphabetically
-        by element, e.g., 'Au2Pt'.
-    """
+    """Return alphabetical chemical formula for ``composition`` (e.g. ``'Au2Pt'``)."""
     counts: Counter[str] = get_composition_counts(composition)
     return "".join(
         f"{elem}{count if count > 1 else ''}" for elem, count in sorted(counts.items())
@@ -416,22 +587,19 @@ def get_system_path_key(
         ads = list(ads_def.adsorbate_symbols)
         if core:
             parts.append(get_cluster_formula(core))
-        lengths = list(ads_def.adsorbate_fragment_lengths)
+        lengths = ads_def.effective_fragment_lengths
         if ads:
-            if lengths:
-                if sum(lengths) != len(ads):
-                    raise SCGOValidationError(
-                        "adsorbate_fragment_lengths must sum to "
-                        f"len(adsorbate_symbols) ({len(ads)}), got {lengths}."
-                    )
-                offset = 0
-                for length in lengths:
-                    frag = ads[offset : offset + length]
-                    if frag:
-                        parts.append(get_ordered_formula(frag))
-                    offset += length
-            else:
-                parts.append(get_ordered_formula(ads))
+            if sum(lengths) != len(ads):
+                raise SCGOValidationError(
+                    "adsorbate_fragment_lengths must sum to "
+                    f"len(adsorbate_symbols) ({len(ads)}), got {lengths}."
+                )
+            offset = 0
+            for length in lengths:
+                frag = ads[offset : offset + length]
+                if frag:
+                    parts.append(get_ordered_formula(frag))
+                offset += length
         elif not core:
             formula = get_cluster_formula([str(s) for s in composition])
             if formula:
@@ -444,8 +612,159 @@ def get_system_path_key(
     if surface_name is not None:
         name = str(surface_name).strip()
         if name:
+            validate_safe_path_segment(name, "surface_name")
             parts.append(name)
     return "_".join(parts)
+
+
+def mass_frequency_scale(
+    masses: np.ndarray | list[float] | tuple[float, ...] | None,
+    *,
+    ref_amu: float = DEFAULT_FREQ_REF_MASS_AMU,
+) -> float:
+    """Harmonic frequency scaling factor ``min(1.0, sqrt(ref_amu / mu_eff))``.
+
+    Anchored at ``ref_amu=20.0`` amu so light organic/adsorbate elements
+    (C, H, O, N, S) keep unit scale ``1.0``, while heavy transition metals
+    (e.g. Pt at ~195 amu -> ~0.32x) tighten flat wavenumber thresholds in
+    proportion to ``1 / sqrt(mass)``.
+    """
+    if masses is None:
+        return 1.0
+    arr = np.asarray(masses, dtype=float).ravel()
+    arr = arr[np.isfinite(arr) & (arr > _MIN_MASS_AMU)]
+    if arr.size == 0:
+        return 1.0
+    # Harmonic mean mass captures the active reduced mass when both light and heavy
+    # atoms move; for homonuclear heavy clusters (e.g. pure Pt) it equals m_Pt.
+    eff_mass = float(len(arr) / np.sum(1.0 / arr))
+    return float(min(1.0, np.sqrt(float(ref_amu) / max(eff_mass, _MIN_MASS_AMU))))
+
+
+def resolve_imag_freq_threshold(
+    imag_freq_threshold: float | str | None,
+    *,
+    masses: np.ndarray | list[float] | None = None,
+    atoms: Atoms | None = None,
+    vib_indices: list[int] | None = None,
+    base_cm1: float = DEFAULT_IMAG_FREQ_THRESHOLD,
+) -> float:
+    """Resolve explicit numeric ``imag_freq_threshold`` or mass-scaled ``'auto'``."""
+    if not is_auto_sentinel(imag_freq_threshold, include_none=True):
+        validate_positive("imag_freq_threshold", imag_freq_threshold, strict=False)  # type: ignore[arg-type]
+        return float(imag_freq_threshold)  # type: ignore[arg-type]
+    eff_masses = masses
+    if eff_masses is None and atoms is not None and len(atoms) > 0:
+        all_m = atoms.get_masses()
+        eff_masses = all_m[vib_indices] if vib_indices else all_m
+    return float(base_cm1) * mass_frequency_scale(eff_masses)
+
+
+def resolve_energy_tolerance(
+    energy_tolerance: float | str | None,
+    *,
+    fmax: float = DEFAULT_FMAX_THRESHOLD,
+    n_mobile: int = 1,
+) -> float:
+    """Resolve explicit numeric ``energy_tolerance`` or second-order ``(fmax, N_mobile)``-coupled ``'auto'``."""
+    if not is_auto_sentinel(energy_tolerance, include_none=True):
+        validate_positive("energy_tolerance", energy_tolerance, strict=False)  # type: ignore[arg-type]
+        return float(energy_tolerance)  # type: ignore[arg-type]
+    n_eff = max(1, int(n_mobile))
+    f_eff = max(MIN_FMAX_FLOOR_EV_A, float(fmax))
+    # Near a stationary point, residual energy scales quadratically with force
+    # residual: Delta E ~ 0.5 * ||F||^2 / k_eff ~ O(N_mobile * fmax^2).
+    return float(
+        min(
+            AUTO_ENERGY_TOL_MAX_EV,
+            max(
+                AUTO_ENERGY_TOL_MIN_EV,
+                AUTO_ENERGY_TOL_BASE_EV
+                + AUTO_ENERGY_TOL_FMAX_COEFF * float(n_eff) * (f_eff * f_eff),
+            ),
+        )
+    )
+
+
+def _try_analytical_hessian(
+    atoms_check: Atoms,
+    calculator: Calculator,
+) -> np.ndarray | None:
+    """Return a ``(3N, 3N)`` analytical Hessian from ``calculator.get_hessian``, or None."""
+    get_hessian_fn = getattr(calculator, "get_hessian", None)
+    if not callable(get_hessian_fn):
+        return None
+    with contextlib.suppress(
+        AttributeError,
+        NotImplementedError,
+        TypeError,
+    ):
+        raw_h = get_hessian_fn(atoms_check)
+        if raw_h is None:
+            return None
+        n_total = len(atoms_check)
+        h_arr = np.asarray(raw_h, dtype=np.float64)
+        if h_arr.size == (3 * n_total) ** 2:
+            if not np.all(np.isfinite(h_arr)):
+                logger.warning(
+                    "Analytical Hessian contains non-finite entries; falling back to finite differences."
+                )
+                return None
+            return h_arr.reshape(3 * n_total, 3 * n_total)
+    return None
+
+
+@contextlib.contextmanager
+def temporary_relaxer_preserve_frame(
+    relaxer: Any, value: bool = True
+) -> Iterator[None]:
+    """Temporarily set ``relaxer.preserve_frame`` if the relaxer exposes that attribute."""
+    had_preserve = hasattr(relaxer, "preserve_frame")
+    old_preserve = getattr(relaxer, "preserve_frame", None)
+    if had_preserve:
+        relaxer.preserve_frame = value
+    try:
+        yield
+    finally:
+        if had_preserve:
+            relaxer.preserve_frame = old_preserve
+
+
+def hessian_eigval_to_ev() -> float:
+    """Conversion factor from ``sqrt(eV / (Å^2 * amu))`` Hessian eigenvalues to eV."""
+    import ase.units as units
+
+    return float(units._hbar * 1e10 / math.sqrt(units._e * units._amu))
+
+
+def _frequencies_from_analytical_hessian(
+    atoms_check: Atoms,
+    calculator: Calculator,
+    vib_indices: list[int],
+) -> np.ndarray | None:
+    """Compute mobile-subspace frequencies (cm-1, complex ASE convention) via ``calculator.get_hessian``."""
+    h_2d = _try_analytical_hessian(atoms_check, calculator)
+    if h_2d is None:
+        return None
+    dof_idx = np.array(
+        [3 * int(a) + k for a in vib_indices for k in range(3)], dtype=int
+    )
+    h_sub = h_2d[np.ix_(dof_idx, dof_idx)]
+    h_sub = 0.5 * (h_sub + h_sub.T)
+    masses = np.asarray(atoms_check.get_masses(), dtype=np.float64)[vib_indices]
+    if np.any(masses <= 0.0):
+        return None
+    inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
+    dyn_mat = h_sub * np.outer(inv_sqrt_m, inv_sqrt_m)
+    eigvals = np.linalg.eigvalsh(dyn_mat)
+    import ase.units as units
+
+    factor_cm1 = hessian_eigval_to_ev() / units.invcm
+    freqs = np.empty(len(eigvals), dtype=np.complex128)
+    pos_mask = eigvals >= 0.0
+    freqs[pos_mask] = np.sqrt(eigvals[pos_mask]) * factor_cm1
+    freqs[~pos_mask] = 1j * np.sqrt(-eigvals[~pos_mask]) * factor_cm1
+    return freqs
 
 
 def is_true_minimum(
@@ -453,7 +772,7 @@ def is_true_minimum(
     calculator: Calculator,
     fmax_threshold: float = DEFAULT_FMAX_THRESHOLD,
     check_hessian: bool = True,
-    imag_freq_threshold: float = DEFAULT_IMAG_FREQ_THRESHOLD,
+    imag_freq_threshold: float | str = "auto",
 ) -> bool:
     """Return True if ``atoms`` is a local minimum (force + optional Hessian check).
 
@@ -466,14 +785,13 @@ def is_true_minimum(
     are the expected translational/rotational modes of the frozen block, not
     spurious saddle points.
 
-    ASE ≥ 3.22 ``Vibrations`` derives its displaced-atom indices from internal
-    ``FixAtoms`` constraints automatically, but the index derivation differs
-    across versions and is not always reliable. To be version-independent we
-    compute the vibration indices explicitly from ``atoms``' ``FixAtoms``
-    constraints and pass them as ``Vibrations(atoms_check, indices=..., ...)``.
+    We compute the vibration indices explicitly from ``atoms``' ``FixAtoms``
+    constraints and pass them as ``Vibrations(atoms_check, indices=..., ...)``
+    so only mobile DOFs are displaced.
 
-    ``imag_freq_threshold=50`` cm-1 is a finite-difference noise tolerance for
-    MLIP force evaluations; callers with tighter needs may lower it.
+    ``imag_freq_threshold="auto"`` scales the 50 cm-1 finite-difference noise
+    tolerance by ``1 / sqrt(mu_eff)`` for heavy species; callers may pass an
+    explicit numeric threshold in cm-1.
 
     Args:
         atoms: Candidate structure (its ``FixAtoms`` constraints are honored).
@@ -487,15 +805,22 @@ def is_true_minimum(
         True when the structure passes the force check (and, if requested, the
         constrained-Hessian check).
     """
+    if len(atoms) == 0:
+        logger.debug("Check failed: Empty Atoms object cannot be a true minimum")
+        return False
+
     atoms_check: Atoms = atoms.copy()
     atoms_check.calc = calculator
 
-    forces = atoms_check.get_forces()
-    max_force = np.sqrt((forces**2).sum(axis=1).max())
+    forces = np.asarray(atoms_check.get_forces(), dtype=float)
+    if forces.size == 0:
+        logger.debug("Check failed: Empty forces array")
+        return False
+    max_force = float(np.sqrt((forces**2).sum(axis=1).max()))
 
-    if max_force > fmax_threshold:
+    if not np.isfinite(max_force) or max_force > fmax_threshold:
         logger.debug(
-            "Check failed: Max force (%.4f eV/Å) > threshold (%.4f eV/Å)",
+            "Check failed: Max force (%.4f eV/Å) is non-finite or > threshold (%.4f eV/Å)",
             max_force,
             fmax_threshold,
         )
@@ -509,15 +834,10 @@ def is_true_minimum(
 
     logger.debug("Max force is OK. Performing vibrational analysis to check Hessian")
 
-    # Derive vibration indices explicitly from any FixAtoms constraints on the
-    # input so the Hessian is the constrained Hessian of the mobile subspace,
-    # independent of ASE Vibrations' internal constraint handling (which changed
-    # across 3.22 → 3.28). All atoms free -> full range; all atoms fixed ->
-    # nothing to displace, skip the analysis.
-    fixed_indices: set[int] = set()
-    for constraint in atoms.constraints:
-        if isinstance(constraint, ASEFixAtoms):
-            fixed_indices.update(int(i) % len(atoms) for i in constraint.index)
+    # Derive vibration indices explicitly from any FixAtoms constraints so the
+    # Hessian covers only the mobile subspace. All atoms free -> full range;
+    # all atoms fixed -> nothing to displace, skip the analysis.
+    fixed_indices = extract_fixatoms_indices(atoms)
     if fixed_indices:
         vib_indices = [i for i in range(len(atoms)) if i not in fixed_indices]
     else:
@@ -545,36 +865,138 @@ def is_true_minimum(
             n_image_modes,
         )
 
-    # A unique cache name per call (and a private temp dir) keeps concurrent
-    # ProcessPoolExecutor workers from sharing/clobbering the same vib cache.
-    vib_dir = tempfile.mkdtemp(prefix="scgo_vib_")
-    vib_name = os.path.join(vib_dir, f"vib_check_{os.getpid()}_{uuid4().hex[:8]}")
-    vib: Vibrations | None = None
-    try:
-        vib = Vibrations(atoms_check, indices=vib_indices, name=vib_name)
-        vib.run()
-        frequencies: np.ndarray[tuple[Any, ...], np.dtype[Any]] = np.atleast_1d(
-            np.asarray(vib.get_frequencies())
-        )
-    except (RuntimeError, OSError, ValueError) as e:
-        # Treat vibrational analysis failures as a non-minimum condition
-        logger.warning("Vibrational analysis failed with error: %s", e)
-        return False
-    finally:
-        if vib is not None:
-            with contextlib.suppress(OSError, RuntimeError, ValueError):
-                vib.clean()
-        shutil.rmtree(vib_dir, ignore_errors=True)
+    resolved_imag_threshold = resolve_imag_freq_threshold(
+        imag_freq_threshold,
+        atoms=atoms_check,
+        vib_indices=vib_indices,
+    )
 
-    # ASE returns *complex* frequencies for imaginary modes (e.g. 0+965j), so a
-    # plain ``frequencies < -threshold`` comparison never fires. Check the
-    # imaginary part explicitly (magnitude, to stay sign-convention agnostic)
-    # and keep a real-negative fallback for callers (and tests) that supply
-    # purely real frequency arrays.
+    def _run_hessian_guard[T](
+        step_label: str,
+        fn: Callable[[], T],
+        *,
+        catch_validation: bool = False,
+    ) -> tuple[bool, T | None]:
+        caught: tuple[type[BaseException], ...] = (
+            (RuntimeError, OSError, ValueError, SCGOValidationError)
+            if catch_validation
+            else (RuntimeError, OSError, ValueError)
+        )
+        try:
+            return True, fn()
+        except (SCGORuntimeError, SCGOConfigurationError):
+            raise
+        except caught as e:
+            if is_cuda_oom_error(e):
+                release_gpu_memory(logger=logger)
+                raise
+            logger.warning("%s failed with error: %s", step_label, e)
+            return False, None
+
+    has_fix_bonds = any(
+        isinstance(con, ASEFixBondLengths) for con in atoms_check.constraints
+    )
+    if has_fix_bonds:
+        from scgo.ts_search.neb_surface import (
+            constrained_vibrational_spectrum,
+            finite_difference_hessian,
+        )
+
+        def _compute_constrained_spec() -> dict[str, Any]:
+            raw_forces = np.asarray(
+                atoms_check.get_forces(apply_constraint=False), dtype=float
+            )
+            hess_for_spec = _try_analytical_hessian(atoms_check, calculator)
+            if hess_for_spec is None:
+
+                def _eval_raw_fd_forces(displaced: list[Atoms]) -> list[np.ndarray]:
+                    out_f: list[np.ndarray] = []
+                    for disp_img in displaced:
+                        disp_img.calc = calculator
+                        out_f.append(
+                            np.asarray(
+                                disp_img.get_forces(apply_constraint=False),
+                                dtype=float,
+                            )
+                        )
+                    return out_f
+
+                hess_for_spec = finite_difference_hessian(
+                    atoms_check, _eval_raw_fd_forces, n_slab=0
+                )
+            return constrained_vibrational_spectrum(
+                atoms_check,
+                hess_for_spec,
+                forces=raw_forces,
+                n_slab=0,
+                cutoff_cm=-float(resolved_imag_threshold),
+            )
+
+        ok, spec = _run_hessian_guard(
+            "Constrained vibrational analysis",
+            _compute_constrained_spec,
+            catch_validation=True,
+        )
+        if not ok or spec is None:
+            return False
+
+        signed_freqs = np.asarray(spec["freqs_cm"], dtype=float)
+        if not np.all(np.isfinite(signed_freqs)):
+            logger.debug("Check failed: Non-finite vibrational frequencies detected")
+            return False
+        if int(spec["n_imaginary_modes"]) > 0:
+            bad = signed_freqs[signed_freqs < -float(resolved_imag_threshold)]
+            logger.debug(
+                "Check failed: Found %s constrained imaginary frequencies beyond %.1f cm-1: %s",
+                int(spec["n_imaginary_modes"]),
+                resolved_imag_threshold,
+                np.round(bad, 2),
+            )
+            return False
+        return True
+
+    ok, analytical_freqs = _run_hessian_guard(
+        "Analytical Hessian evaluation",
+        lambda: _frequencies_from_analytical_hessian(
+            atoms_check, calculator, vib_indices
+        ),
+    )
+    if not ok:
+        return False
+
+    if analytical_freqs is not None:
+        frequencies = np.atleast_1d(analytical_freqs)
+    else:
+        # Fallback to ASE finite-difference Vibrations when analytical get_hessian is unavailable.
+        vib_dir = tempfile.mkdtemp(prefix="scgo_vib_")
+        vib_name = os.path.join(vib_dir, f"vib_check_{os.getpid()}_{uuid4().hex[:8]}")
+        vib: Vibrations | None = None
+        try:
+
+            def _run_fd_vib() -> np.ndarray:
+                nonlocal vib
+                vib = Vibrations(atoms_check, indices=vib_indices, name=vib_name)
+                vib.run()
+                return np.atleast_1d(np.asarray(vib.get_frequencies()))
+
+            ok, fd_freqs = _run_hessian_guard("Vibrational analysis", _run_fd_vib)
+            if not ok or fd_freqs is None:
+                return False
+            frequencies = fd_freqs
+        finally:
+            if vib is not None:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    vib.clean()
+            shutil.rmtree(vib_dir, ignore_errors=True)
+
+    if not np.all(np.isfinite(frequencies)):
+        logger.debug("Check failed: Non-finite vibrational frequencies detected")
+        return False
+
     imag_parts = np.abs(np.imag(frequencies))
     real_parts = np.real(frequencies)
-    problematic_mask = (imag_parts > imag_freq_threshold) | (
-        real_parts < -imag_freq_threshold
+    problematic_mask = (imag_parts > resolved_imag_threshold) | (
+        real_parts < -resolved_imag_threshold
     )
     imag_count = int(np.sum(problematic_mask))
     if imag_count > 0:
@@ -582,43 +1004,38 @@ def is_true_minimum(
         logger.debug(
             "Check failed: Found %s imaginary frequencies beyond %.1f cm-1: %s",
             imag_count,
-            imag_freq_threshold,
+            resolved_imag_threshold,
             np.round(problematic_freqs, 2),
         )
         logger.debug("Structure is likely a saddle point")
         return False
 
-    total_imag_count = int(np.sum((imag_parts > 0.0) | (real_parts < 0.0)))
-    # Moments of inertia (and the 5/6 expected zero-mode count) only make sense
-    # for an isolated, unconstrained, non-periodic structure. For slab/periodic
-    # systems or constrained structures the free-block zero modes are a fixed
-    # (and geometry-dependent) set, so we log the count as 0 and do not assert
-    # on a fixed-mode expectation.
-    is_constrained = bool(fixed_indices)
-    is_periodic = bool(np.any(atoms.get_pbc()))
-    if is_constrained or is_periodic:
-        expected_zero_modes = 0
-        moi = None
-        is_linear = False
-    else:
-        moi = atoms_check.get_moments_of_inertia(vectors=False)
-        is_linear = bool(any(np.isclose(moi, 0, atol=1e-5)))
-        expected_zero_modes = 5 if is_linear else 6
+    if logger.isEnabledFor(logging.DEBUG):
+        total_imag_count = int(np.sum((imag_parts > 0.0) | (real_parts < 0.0)))
+        is_constrained = bool(fixed_indices)
+        is_periodic = bool(np.any(atoms.get_pbc()))
+        if is_constrained or is_periodic:
+            expected_zero_modes = 0
+            is_linear = False
+        else:
+            moi = atoms_check.get_moments_of_inertia(vectors=False)
+            is_linear = bool(any(np.isclose(moi, 0, atol=1e-5)))
+            expected_zero_modes = 5 if is_linear else 6
 
-    logger.debug(
-        "Check passed: Found 0 imaginary frequencies below -%.1f cm-1",
-        imag_freq_threshold,
-    )
-    logger.debug(
-        "Total of %s imaginary/zero frequencies found (within threshold); "
-        "expected %s translational/rotational zero modes "
-        "(constrained=%s, periodic=%s, linear=%s)",
-        total_imag_count,
-        expected_zero_modes,
-        is_constrained,
-        is_periodic,
-        is_linear,
-    )
+        logger.debug(
+            "Check passed: 0 imaginary frequencies more negative than %.1f cm-1",
+            resolved_imag_threshold,
+        )
+        logger.debug(
+            "Total of %s imaginary/zero frequencies found (within threshold); "
+            "expected %s translational/rotational zero modes "
+            "(constrained=%s, periodic=%s, linear=%s)",
+            total_imag_count,
+            expected_zero_modes,
+            is_constrained,
+            is_periodic,
+            is_linear,
+        )
     logger.debug("Structure is confirmed as a true local minimum")
     return True
 
@@ -626,151 +1043,78 @@ def is_true_minimum(
 def _check_duplicate_in_energy_bins(
     atoms: Atoms,
     energy: float,
-    bins_to_check: set[int],
+    bins_to_check: Iterable[int],
     energy_bins: dict[int, list[tuple[float, Atoms]]],
     comparer: Any,
     energy_tolerance: float,
 ) -> bool:
-    """Check if atoms structure is a duplicate in the specified energy bins.
-
-    Args:
-        atoms: Structure to check for duplicates.
-        energy: Energy of the structure.
-        bins_to_check: Set of bin indices to check (typically current bin ± 1).
-        energy_bins: Dictionary mapping bin indices to lists of (energy, Atoms) tuples.
-        comparer: Structure comparator object.
-        energy_tolerance: Maximum energy difference for potential duplicates.
-
-    Returns:
-        True if a duplicate is found, False otherwise.
-    """
+    """Return True if ``atoms`` matches an existing entry in ``bins_to_check``."""
     for check_bin in bins_to_check:
-        if check_bin not in energy_bins:
-            continue
-
-        for unique_energy, unique_atoms_object in energy_bins[check_bin]:
-            if len(atoms) != len(unique_atoms_object):
-                continue
-
-            energy_diff: float = abs(energy - unique_energy)
-            if energy_diff > energy_tolerance:
-                continue
-
-            if comparer.looks_like(atoms, unique_atoms_object):
+        for unique_energy, unique_atoms_object in energy_bins.get(check_bin, ()):
+            if (
+                len(atoms) == len(unique_atoms_object)
+                and abs(energy - unique_energy) <= energy_tolerance
+                and comparer.looks_like(atoms, unique_atoms_object)
+            ):
                 return True
-
     return False
 
 
-def _create_energy_bins(
-    energy_tolerance: float, first_minimum: tuple[float, Atoms]
-) -> tuple[Callable[[float], int], dict[int, list[tuple[float, Atoms]]]]:
-    """Set up energy binning for duplicate detection.
-
-    Args:
-        energy_tolerance: Energy tolerance for duplicate detection.
-        first_minimum: First (energy, Atoms) tuple to initialize bins.
-
-    Returns:
-        Tuple of (get_bin_index function, initialized energy_bins dictionary).
-    """
-    # Optimize with energy binning: group structures by energy bins
-    # Structures in different bins can't be duplicates, reducing comparisons
-    # Use bin width slightly larger than tolerance to catch edge cases
-    bin_width: float = energy_tolerance * 1.5
-
-    def get_bin_index(energy: float) -> int:
-        """Get bin index for a given energy."""
-        return int(energy / bin_width)
-
-    energy_bins: dict[int, list[tuple[float, Atoms]]] = {}
-    first_energy, first_atoms = first_minimum
-    first_bin: int = get_bin_index(first_energy)
-    energy_bins[first_bin] = [(first_energy, first_atoms)]
-
-    return get_bin_index, energy_bins
+def energy_bin_index(energy: float, bin_width: float) -> int:
+    """Map *energy* to a floor bin index."""
+    if bin_width <= 0:
+        return 0
+    return math.floor(energy / bin_width)
 
 
 def _find_unique_minima_with_binning(
     sorted_minima: list[tuple[float, Atoms]],
     comparer: Any,
     energy_tolerance: float,
-    get_bin_index: Callable[[float], int],
-    energy_bins: dict[int, list[tuple[float, Atoms]]],
 ) -> list[tuple[float, Atoms]]:
-    """Find unique minima using energy binning optimization.
-
-    Args:
-        sorted_minima: List of (energy, Atoms) tuples sorted by energy
-            (lowest first).
-        comparer: Structure comparator object.
-        energy_tolerance: Maximum energy difference for potential duplicates.
-        get_bin_index: Function to get bin index for an energy value.
-        energy_bins: Dictionary mapping bin indices to lists of (energy, Atoms) tuples.
-
-    Returns:
-        List of unique (energy, Atoms) tuples, preserving the input ``sorted_minima``
-        energy order (energy-ascending by construction, since minima are appended in
-        the order they appear in the already energy-sorted input).
-    """
-    unique_minima = []
+    """Deduplicate energy-sorted ``(energy, Atoms)`` pairs via adjacent-bin lookup."""
+    bin_width = max(energy_tolerance, _MIN_ENERGY_BIN_EV)
     first_energy, first_atoms = sorted_minima[0]
-    unique_minima.append((first_energy, first_atoms))
+    energy_bins: dict[int, list[tuple[float, Atoms]]] = {
+        energy_bin_index(first_energy, bin_width): [(first_energy, first_atoms)]
+    }
+    unique_minima: list[tuple[float, Atoms]] = [(first_energy, first_atoms)]
 
     for energy, atoms in sorted_minima[1:]:
-        bin_idx: int = get_bin_index(energy)
-        # Check same bin and adjacent bins to catch structures near bin boundaries
-        bins_to_check: set[int] = {bin_idx - 1, bin_idx, bin_idx + 1}
-
+        bin_idx = energy_bin_index(energy, bin_width)
         if not _check_duplicate_in_energy_bins(
-            atoms, energy, bins_to_check, energy_bins, comparer, energy_tolerance
+            atoms,
+            energy,
+            (bin_idx - 1, bin_idx),
+            energy_bins,
+            comparer,
+            energy_tolerance,
         ):
             unique_minima.append((energy, atoms))
-            if bin_idx not in energy_bins:
-                energy_bins[bin_idx] = []
-            energy_bins[bin_idx].append((energy, atoms))
-
+            energy_bins.setdefault(bin_idx, []).append((energy, atoms))
     return unique_minima
 
 
 def filter_unique_minima(
     minima_list: list[tuple[float, Atoms]],
-    energy_tolerance: float = DEFAULT_ENERGY_TOLERANCE,
+    energy_tolerance: float | str = "auto",
     *,
-    n_top: int,
+    n_top: int | None = None,
     mic: bool = False,
     comparator_tol: float = DEFAULT_COMPARATOR_TOL,
-    comparator_pair_cor_max: float = DEFAULT_PAIR_COR_MAX,
+    comparator_pair_cor_max: float | str | None = "auto",
+    supported_deposit: bool = False,
     blocks: ComparatorBlocks | None = None,
     component_weights: dict[str, float] | None = None,
-    cross_weight: float = 1.0,
+    cross_weight: float = DEFAULT_CROSS_WEIGHT,
+    comparer: Any | None = None,
+    fmax: float = DEFAULT_FMAX_THRESHOLD,
 ) -> list[tuple[float, Atoms]]:
-    """Filters a list of (energy, Atoms) tuples to identify unique structures.
+    """Return unique (energy, Atoms) pairs sorted by energy (lowest first).
 
-    Args:
-        minima_list: A list of (energy, Atoms) tuples, typically from one or
-                     more optimization runs.
-        energy_tolerance: The energy difference (in eV) below which two
-                          structures are considered potential duplicates (if their
-                          geometries also match). Defaults to `DEFAULT_ENERGY_TOLERANCE`.
-        n_top: Trailing atoms to compare (system-type search-mobile count).
-        mic: If True, use minimum-image convention for pairwise distances (slab PBC),
-             matching :func:`scgo.algorithms.ga_common.create_structure_comparator`.
-        comparator_tol: Cumulative structural difference tolerance.
-        comparator_pair_cor_max: Maximum single-distance difference tolerance.
-        blocks: Optional role-block partition; when given it supersedes
-            ``n_top`` as the comparison window (indices are absolute).
-        component_weights: Per-role weights for block-aware comparison.
-        cross_weight: Weight of cross-block distance terms.
-
-    Returns:
-        A new list of (energy, Atoms) tuples containing only the unique
-        structures, sorted by energy from lowest to highest.
-
-    Note:
-        Returned ``Atoms`` objects that lack a ``raw_score`` structure tag are
-        annotated in-place with ``raw_score=-energy`` (ASE GA convention).
-        Discarded duplicates are left unchanged.
+    Pass *comparer* to reuse a prebuilt comparator; otherwise *n_top* is
+    required to construct one. Structures missing ``raw_score`` are tagged
+    in-place with ``raw_score=-energy``.
     """
     if not minima_list:
         return []
@@ -782,27 +1126,83 @@ def filter_unique_minima(
     if not valid_minima:
         return []
 
-    comparer = PureInteratomicDistanceComparator(
-        n_top=n_top,
-        tol=comparator_tol,
-        pair_cor_max=comparator_pair_cor_max,
-        mic=mic,
-        blocks=blocks,
-        component_weights=component_weights,
-        cross_weight=cross_weight,
+    if comparer is None and n_top is None and blocks is None:
+        raise SCGOValidationError(
+            "n_top or blocks is required when comparer is not provided"
+        )
+
+    sample_atoms = valid_minima[0][1]
+    all_syms = sample_atoms.get_chemical_symbols()
+    if comparer is None:
+        if blocks is not None:
+            tail_syms = [
+                all_syms[idx]
+                for b in blocks.blocks
+                if float((component_weights or {}).get(b.role, 1.0)) > 0.0
+                for idx in b.indices
+                if 0 <= idx < len(all_syms)
+            ]
+        else:
+            win_start, win_stop = _resolve_fingerprint_window(
+                len(sample_atoms), n_top=n_top
+            )
+            tail_syms = all_syms[win_start:win_stop]
+        settings = UniquenessSettings(
+            comparator_tol=comparator_tol,
+            comparator_pair_cor_max=comparator_pair_cor_max,
+            component_weights=component_weights,
+            cross_weight=cross_weight,
+        )
+        comparer = create_geometry_comparator(
+            n_top=n_top,
+            mic=mic,
+            settings=settings,
+            blocks=blocks,
+            symbols=tail_syms,
+            supported_deposit=supported_deposit,
+        )
+
+    active_fn = getattr(comparer, "active_atom_count", None)
+    if callable(active_fn):
+        eff_n_mob = max(1, int(active_fn(len(sample_atoms))))
+    elif n_top is not None:
+        win_start, win_stop = _resolve_fingerprint_window(
+            len(sample_atoms), n_top=n_top
+        )
+        eff_n_mob = max(1, win_stop - win_start)
+    else:
+        eff_n_mob = max(1, len(sample_atoms))
+
+    cmp_energy_tol = getattr(comparer, "energy_tolerance", None)
+    struct_cmp = getattr(comparer, "structure_comparator", None)
+    cmp_tol_float: float | None = (
+        float(cmp_energy_tol)
+        if (
+            not isinstance(cmp_energy_tol, bool)
+            and isinstance(cmp_energy_tol, (int, float))
+            and math.isfinite(float(cmp_energy_tol))
+            and float(cmp_energy_tol) >= 0.0
+        )
+        else None
     )
+    if (
+        is_auto_sentinel(energy_tolerance, include_none=True)
+        and cmp_tol_float is not None
+    ):
+        resolved_energy_tol = cmp_tol_float
+    else:
+        resolved_energy_tol = resolve_energy_tolerance(
+            energy_tolerance,
+            fmax=fmax,
+            n_mobile=eff_n_mob,
+        )
+        if struct_cmp is not None and cmp_tol_float is not None:
+            resolved_energy_tol = min(resolved_energy_tol, cmp_tol_float)
+    bin_comparer = struct_cmp if struct_cmp is not None else comparer
 
-    sorted_minima: list[tuple[float, Atoms]] = sorted(
-        valid_minima,
-        key=lambda item: item[0],
-    )
-
-    # Set up energy binning
-    get_bin_index, energy_bins = _create_energy_bins(energy_tolerance, sorted_minima[0])
-
-    # Find unique minima using binning optimization
-    unique_minima: list[tuple[float, Atoms]] = _find_unique_minima_with_binning(
-        sorted_minima, comparer, energy_tolerance, get_bin_index, energy_bins
+    sorted_minima = sorted(valid_minima, key=lambda item: item[0])
+    unique_minima = _find_unique_minima_with_binning(
+        sorted_minima, bin_comparer, resolved_energy_tol
     )
 
     for energy, atoms in unique_minima:
@@ -812,142 +1212,39 @@ def filter_unique_minima(
     return unique_minima
 
 
-def _auto_scale_parameter(
-    composition: list[str],
-    *,
-    base: int = 3,
-    scaling: float = 35.0,
-    min_val: int = 3,
-    max_val: int = 1000,
-) -> int:
-    """Common scaling logic for auto parameters.
-
-    Scales parameter value with cluster size using log1p.
-
-    Args:
-        composition: Cluster definition.
-        base: Offset applied before scaling.
-        scaling: Multiplier applied to log1p(n_atoms).
-        min_val: Lower bound after scaling.
-        max_val: Upper bound after scaling.
-
-    Returns:
-        Scaled integer parameter value.
-    """
-    n_atoms: int = max(len(composition), 1)
-    scaled = base + scaling * np.log1p(n_atoms)
-    return int(np.clip(scaled, min_val, max_val))
-
-
-def auto_niter(
-    composition: list[str],
-    *,
-    base: int = 3,
-    scaling: float = 35.0,
-    min_niter: int = 3,
-    max_niter: int = 1000,
-) -> int:
-    """Heuristic iteration budget scaled by cluster size."""
-    return _auto_scale_parameter(
-        composition, base=base, scaling=scaling, min_val=min_niter, max_val=max_niter
-    )
-
-
-def auto_population_size(
-    composition: list[str],
-    *,
-    base: int = 3,
-    scaling: float = 35.0,
-    min_population: int = 3,
-    max_population: int = 1000,
-) -> int:
-    """Heuristic GA population size scaled by cluster size."""
-    return _auto_scale_parameter(
-        composition,
-        base=base,
-        scaling=scaling,
-        min_val=min_population,
-        max_val=max_population,
-    )
-
-
-def auto_niter_local_relaxation(
-    composition: list[str],
-    *,
-    base: int = 50,
-    scaling: float = 50.0,
-    min_steps: int = 50,
-    max_steps: int = 2000,
-) -> int:
-    """Heuristic number of relaxation steps scaled by cluster size."""
-    return _auto_scale_parameter(
-        composition,
-        base=base,
-        scaling=scaling,
-        min_val=min_steps,
-        max_val=max_steps,
-    )
-
-
-def auto_niter_ts(
-    composition: list[str],
-    *,
-    base: int = 50,
-    scaling: float = 180.0,
-    min_steps: int = 150,
-    max_steps: int = 5000,
-) -> int:
-    """Heuristic NEB/TS relaxation steps scaled by cluster size.
-
-    Increased defaults to provide a larger automatic iteration budget for NEB/TS
-    optimizations (e.g. Pt6 → ≈400 steps). The function preserves the
-    log1p-scaling shape used by other auto helpers but raises the multiplier
-    and minimum so `neb_steps='auto'` is more conservative for difficult NEBs.
-    """
-    return _auto_scale_parameter(
-        composition,
-        base=base,
-        scaling=scaling,
-        min_val=min_steps,
-        max_val=max_steps,
-    )
+def _copy_override_value(value: Any) -> Any:
+    """Recursively copy mutable Python containers while preserving arbitrary objects."""
+    if isinstance(value, dict):
+        return {k: _copy_override_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_override_value(v) for v in value]
+    if isinstance(value, set):
+        return {_copy_override_value(v) for v in value}
+    if type(value) is tuple:
+        return tuple(_copy_override_value(v) for v in value)
+    return value
 
 
 def deep_merge_dicts(
     base: dict[str, Any],
-    override: dict[str, Any],
+    override: Mapping[str, Any],
     *,
     copy_base: bool = True,
 ) -> dict[str, Any]:
-    """Deep merge override dict into base dict.
-
-    Recursively merges nested dictionaries, allowing override values
-    to override base values while preserving unmodified base structure.
-
-    Args:
-        base: Base dictionary (from get_default_params).
-        override: Override dictionary (user-provided minimal params).
-        copy_base: If True (default), deep-copy ``base`` before merging so the
-            caller receives an independent dict. Pass False when ``base`` is
-            already a fresh copy (e.g. from :func:`~scgo.param_presets.get_default_params`).
-
-    Returns:
-        Merged dictionary with override values taking precedence.
-    """
+    """Recursively merge ``override`` into ``base``, copying mutable container overrides."""
     if not override:
         return deepcopy(base) if copy_base else base
 
     merged: dict[str, Any] = deepcopy(base) if copy_base else base
 
     for key, value in override.items():
-        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+        if (
+            key in merged
+            and isinstance(merged[key], dict)
+            and isinstance(value, Mapping)
+        ):
             merged[key] = deep_merge_dicts(merged[key], value, copy_base=False)
         else:
-            merged[key] = value
+            merged[key] = _copy_override_value(value)
 
     return merged
-
-
-def ensure_directory_exists(path: str | Path) -> None:
-    """Ensure a directory exists, creating it if necessary."""
-    os.makedirs(path, exist_ok=True)

@@ -1,25 +1,114 @@
 """Shared pytest fixtures for the SCGO test suite."""
 
-import os
+import contextlib
+import logging
+import warnings
+from collections.abc import Iterator
+from typing import Any, cast
 
 import numpy as np
 import pytest
-from ase import Atoms
-from ase.build import fcc111
 from ase.calculators.emt import EMT
 
 from scgo.surface.config import SurfaceSystemConfig
-from tests.helpers import create_test_atoms
+from scgo.utils.logging import _THIRD_PARTY_LOGGERS
+from scgo.utils.parallel_workers import _available_cpu_count
+from tests.helpers import (
+    PT2_DIMER_POSITIONS,
+    PT3_TRIANGLE_POSITIONS,
+    TEST_VACUUM_GAS,
+    TEST_VACUUM_SLAB,
+    build_pt111_slab,
+    create_test_atoms,
+    gas_fixture_atoms,
+)
 
 
 def pytest_runtest_setup(item):
     if item.get_closest_marker("requires_cuda"):
-        import torch
+        try:
+            import torch
+        except ImportError:
+            pytest.skip("PyTorch not installed")
 
         if not torch.cuda.is_available():
             pytest.skip("CUDA not available")
-    if item.get_closest_marker("requires_multicore") and (os.cpu_count() or 1) < 2:
+    if item.get_closest_marker("requires_multicore") and _available_cpu_count() < 2:
         pytest.skip("Requires >=2 CPUs")
+    if item.get_closest_marker("requires_mace"):
+        pytest.importorskip("mace")
+        pytest.importorskip("torch_sim")
+    if item.get_closest_marker("requires_upet"):
+        pytest.importorskip("upet")
+        pytest.importorskip("metatomic_torchsim")
+        pytest.importorskip("torch_sim")
+    if item.get_closest_marker("requires_uma"):
+        pytest.importorskip("fairchem.core")
+        pytest.importorskip("torch_sim")
+
+
+_TRACKED_LOGGERS: tuple[str, ...] = (*_THIRD_PARTY_LOGGERS, "filelock", "py.warnings")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_cwd(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Run every test in an empty per-test cwd so repo DBs never leak into discovery."""
+    cwd_dir = tmp_path_factory.mktemp("scgo_cwd")
+    with contextlib.chdir(cwd_dir):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging_and_warnings_state() -> Iterator[None]:
+    """Restore root/third-party logging and warnings state after every test."""
+    root_logger = logging.getLogger()
+    orig_root_level = root_logger.level
+    orig_root_handlers = list(root_logger.handlers)
+    orig_showwarning = warnings.showwarning
+    orig_filters = list(warnings.filters)
+
+    orig_levels = {name: logging.getLogger(name).level for name in _TRACKED_LOGGERS}
+    orig_logger_filters = {
+        name: list(logging.getLogger(name).filters) for name in _TRACKED_LOGGERS
+    }
+    orig_propagate = {
+        name: logging.getLogger(name).propagate for name in _TRACKED_LOGGERS
+    }
+
+    import scgo.utils.logging as scgo_logging
+
+    orig_active_state = scgo_logging._active_logging_state
+    orig_owned_handler = scgo_logging._active_owned_handler
+    orig_filelock_handler = scgo_logging._filelock_handler
+    orig_filelock_filter = scgo_logging._filelock_filter
+
+    try:
+        yield
+    finally:
+        for handler in list(root_logger.handlers):
+            if handler not in orig_root_handlers:
+                handler.close()
+        root_logger.setLevel(orig_root_level)
+        root_logger.handlers[:] = orig_root_handlers
+        for name in _TRACKED_LOGGERS:
+            lg = logging.getLogger(name)
+            lg.setLevel(orig_levels[name])
+            lg.filters[:] = orig_logger_filters[name]
+            lg.propagate = orig_propagate[name]
+        scgo_logging._active_logging_state = orig_active_state
+        scgo_logging._active_owned_handler = orig_owned_handler
+        scgo_logging._filelock_handler = orig_filelock_handler
+        scgo_logging._filelock_filter = orig_filelock_filter
+        if orig_filelock_handler is not None:
+            orig_filelock_handler.drain()
+        warnings.showwarning = orig_showwarning
+        cast(list[Any], warnings.filters)[:] = orig_filters
+
+
+@pytest.fixture
+def no_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disable sleep backoff in ``scgo.database.sync.database_retry``."""
+    monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
 
 
 @pytest.fixture(scope="function")
@@ -41,9 +130,7 @@ def default_rel_tol():
 @pytest.fixture
 def pt3_atoms():
     """Create a simple Pt3 cluster for testing."""
-    return create_test_atoms(
-        "Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]]
-    )
+    return create_test_atoms("Pt3", positions=PT3_TRIANGLE_POSITIONS)
 
 
 @pytest.fixture
@@ -72,15 +159,13 @@ def pt4_tetrahedron():
 @pytest.fixture
 def pt2_atoms():
     """Create a simple Pt2 dimer for testing."""
-    return create_test_atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    return create_test_atoms("Pt2", positions=PT2_DIMER_POSITIONS)
 
 
 @pytest.fixture
 def pt_slab_small():
     """Small Pt(111) slab for adsorbate-on-surface tests."""
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = True
-    return slab
+    return build_pt111_slab(size=(2, 2, 2), vacuum=TEST_VACUUM_SLAB, pbc=True)
 
 
 @pytest.fixture
@@ -110,54 +195,27 @@ def minimal_ga_kwargs():
 
 
 @pytest.fixture
-def ts_minima_db(tmp_path):
-    """Temporary GA database with marked final minima for TS integration tests."""
-    from ase import Atoms
-
-    from tests.helpers import create_preparedb, mark_test_minima_as_final
-
-    db_path = tmp_path / "ts_minima.db"
-    db = create_preparedb(Atoms("Pt2"), db_path, population_size=10)
-    pt3 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]])
-    db.add_unrelaxed_candidate(pt3, description="pt3")
-    mark_test_minima_as_final(db_path)
-    return str(db_path)
-
-
-@pytest.fixture
 def h2_reactant():
     """H2 molecule at equilibrium distance (~0.74 Å)."""
-    atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("H2", [[0, 0, 0], [0.74, 0, 0]], vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
 def h2_product():
     """H2 molecule stretched to ~1.5 Å (higher energy)."""
-    atoms = Atoms("H2", positions=[[0, 0, 0], [1.5, 0, 0]])
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("H2", [[0, 0, 0], [1.5, 0, 0]], vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
 def li2_isomer1():
     """Li2 cluster - linear configuration."""
-    atoms = Atoms("Li2", positions=[[0, 0, 0], [3.0, 0, 0]])
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("Li2", [[0, 0, 0], [3.0, 0, 0]], vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
 def li2_isomer2():
     """Li2 cluster - rotated configuration."""
-    atoms = Atoms("Li2", positions=[[0, 0, 0], [2.1, 2.1, 0]])
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("Li2", [[0, 0, 0], [2.1, 2.1, 0]], vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
@@ -169,31 +227,24 @@ def cu3_triangle():
         [d, 0, 0],
         [d / 2, d * np.sqrt(3) / 2, 0],
     ]
-    atoms = Atoms("Cu3", positions=positions)
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("Cu3", positions, vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
 def cu3_linear():
     """Cu3 linear chain."""
     d = 2.5
-    positions = [[0, 0, 0], [d, 0, 0], [2 * d, 0, 0]]
-    atoms = Atoms("Cu3", positions=positions)
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms(
+        "Cu3", [[0, 0, 0], [d, 0, 0], [2 * d, 0, 0]], vacuum=TEST_VACUUM_GAS
+    )
 
 
 @pytest.fixture
 def cu3_bent():
     """Cu3 bent chain."""
-    positions = [[0, 0, 0], [2.5, 0, 0], [2.5, 2.5, 0]]
-    atoms = Atoms("Cu3", positions=positions)
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms(
+        "Cu3", [[0, 0, 0], [2.5, 0, 0], [2.5, 2.5, 0]], vacuum=TEST_VACUUM_GAS
+    )
 
 
 @pytest.fixture
@@ -206,9 +257,7 @@ def ir4_tetrahedron():
         [d / 2, d * np.sqrt(3) / 2, 0.0],
         [d / 2, d / (2 * np.sqrt(3)), d * np.sqrt(2.0 / 3.0)],
     ]
-    atoms = Atoms("Ir4", positions=positions)
-    atoms.center(vacuum=8.0)
-    return atoms
+    return gas_fixture_atoms("Ir4", positions, vacuum=8.0, attach_emt=False)
 
 
 @pytest.fixture
@@ -228,9 +277,7 @@ def ir4_tetrahedron_atom_swapped():
         [d / 2, d / (2 * np.sqrt(3)), d * np.sqrt(2.0 / 3.0)],
         [d / 2, d * np.sqrt(3) / 2, 0.0],
     ]
-    atoms = Atoms("Ir4", positions=positions)
-    atoms.center(vacuum=8.0)
-    return atoms
+    return gas_fixture_atoms("Ir4", positions, vacuum=8.0, attach_emt=False)
 
 
 @pytest.fixture
@@ -248,62 +295,7 @@ def single_atom():
 @pytest.fixture
 def pt2_with_calc():
     """Create a Pt2 dimer with EMT calculator attached."""
-    atoms = create_test_atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-    atoms.calc = EMT()
-    return atoms
-
-
-@pytest.fixture
-def pt3_with_calc():
-    """Create a Pt3 cluster with EMT calculator attached."""
-    atoms = create_test_atoms(
-        "Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]]
-    )
-    atoms.calc = EMT()
-    return atoms
-
-
-@pytest.fixture
-def test_database(tmp_path):
-    """Create a temporary database with sample structures.
-
-    Provides a database path with pre-populated test structures:
-    - Pt2 dimer (energy=-10.0)
-    - Pt3 triangle (energy=-15.0)
-    - Au2 dimer (energy=-8.0)
-    """
-    from ase.db import connect
-
-    db_path = tmp_path / "test.db"
-    with connect(str(db_path)) as db:
-        pt2 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        db.write(
-            pt2,
-            relaxed=True,
-            key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-            gaid=1,
-        )
-
-        pt3 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]])
-        db.write(
-            pt3,
-            relaxed=True,
-            key_value_pairs={"raw_score": -15.0, "final_unique_minimum": True},
-            gaid=2,
-        )
-
-        au2 = Atoms("Au2", positions=[[0, 0, 0], [2.8, 0, 0]])
-        db.write(
-            au2,
-            relaxed=True,
-            key_value_pairs={"raw_score": -8.0, "final_unique_minimum": True},
-            gaid=3,
-        )
-
-    from scgo.metadata.db_stamp import stamp_db
-
-    stamp_db(db_path)
-    return str(db_path)
+    return create_test_atoms("Pt2", positions=PT2_DIMER_POSITIONS, calc=EMT())
 
 
 def _needs_initialization_cache_isolation(request: pytest.FixtureRequest) -> bool:
@@ -322,17 +314,36 @@ def clear_initialization_caches(request: pytest.FixtureRequest):
         yield
         return
 
-    from scgo.database.cache import get_global_cache
+    from scgo.cluster_adsorbate.sites import clear_surface_site_cache
+    from scgo.database.registry import clear_registry
     from scgo.initialization import geometry_helpers
+    from scgo.initialization.atomic_radii import clear_atomic_radii_cache
     from scgo.initialization.initialization_config import _COMPOSITION_CACHE_NS
-    from scgo.initialization.templates import _TEMPLATE_ROTATIONS_CACHE_NS
+    from scgo.initialization.steric_scoring import clear_steric_blmin_cache
+    from scgo.metadata.db_stamp import clear_db_stamp_cache
+    from scgo.surface import clear_surface_caches
+    from scgo.utils.cache import get_global_cache
 
-    get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
-    get_global_cache().clear_namespace(_COMPOSITION_CACHE_NS)
-    geometry_helpers.clear_convex_hull_cache()
+    def _clear_all() -> None:
+        cache = get_global_cache()
+        for ns in (
+            _COMPOSITION_CACHE_NS,
+            "db_candidates",
+            "db_ref_structs",
+            "valid_template_types",
+            "symmetry_templates",
+        ):
+            cache.clear_namespace(ns)
+        geometry_helpers.clear_convex_hull_cache()
+        clear_surface_site_cache()
+        clear_surface_caches()
+        clear_steric_blmin_cache()
+        clear_atomic_radii_cache()
+        clear_db_stamp_cache()
+        clear_registry()
+
+    _clear_all()
 
     yield
 
-    get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
-    get_global_cache().clear_namespace(_COMPOSITION_CACHE_NS)
-    geometry_helpers.clear_convex_hull_cache()
+    _clear_all()

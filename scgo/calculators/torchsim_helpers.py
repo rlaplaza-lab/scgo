@@ -3,7 +3,8 @@
 This module wraps the TorchSim high-level optimization API so SCGO can relax
 multiple candidate structures in a single batched call.
 
-Important:
+**Important:**
+
 - Imports for optional stacks (TorchSim, MACE, FairChem, UPET) are **lazy** so
   SCGO can be imported in minimal environments without pulling MLIP dependencies.
 - TorchSim can run with multiple model families. SCGO supports MACE, FairChem/UMA,
@@ -12,574 +13,130 @@ Important:
 
 from __future__ import annotations
 
-import copy
+import contextlib
 import dataclasses
-import functools
 import logging
-import warnings
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.constraints import FixBondLengths as ASEFixBondLengths
 
-try:
-    import torch
-except ImportError:
-    torch = None  # TorchSim stack unavailable; module still importable.
-
-from scgo.calculators.torch_device import resolve_torch_device
+from scgo.calculators.ase_batch_relaxer import (
+    _finalize_torchsim_atoms,
+    resolve_relax_max_steps,
+)
+from scgo.calculators.dispersion import (
+    DISPERSION_UNSET,
+    MATPES_R2SCAN_MODEL,
+    R2SCAN_DISPERSION_XC,
+    DispersionXC,
+    is_r2scan_d3_model,
+    resolve_relaxer_dispersion_xc,
+    wrap_model_with_r2scan_d3,
+)
+from scgo.calculators.torch_device import (
+    as_torch_device,
+    devices_equivalent,
+    is_cuda_device,
+    resolve_torch_device,
+    resolve_torch_dtype,
+    torch,
+)
+from scgo.calculators.torchsim_autobatch import (
+    DEFAULT_AUTOBATCHER_PROBE_CAP_ATOMS,
+    DEFAULT_TARGET_VRAM_FRACTION,
+    MIN_TARGET_VRAM_FRACTION,
+    OOM_SCALER_BACKOFF_FACTOR,
+    OOM_SCALER_BACKOFF_MAX_FACTOR,
+    OOM_SCALER_BACKOFF_MIN_FACTOR,
+    OOM_SCALER_BACKOFF_STEPS,
+    VramBatcherState,
+    build_autobatcher,
+    calibrate_vram_with_meta,
+    call_torchsim_quiet,
+    clear_batcher_scaler,
+    count_incoming_groups,
+    evict_batcher_cached_states,
+    max_incoming_group_scaler,
+    register_torchsim_warning_filters,
+    run_items_recovering_oom,
+    step_down_scaler,
+)
+from scgo.calculators.torchsim_models import (
+    classify_torchsim_model,
+    compute_relaxer_analytical_hessian,
+    ensure_torchsim_mace_wrapper,
+    iter_extra_sum_submodels,
+    resolve_default_model,
+    unwrap_torchsim_base_model,
+)
+from scgo.calculators.torchsim_neb import (
+    NebBandRelaxOutput,
+    relax_neb_bands_for_relaxer,
+)
+from scgo.calculators.torchsim_params import (
+    build_torchsim_params,
+    canonical_model_kind,
+)
+from scgo.constants import (
+    DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_NEB_SPRING_CONSTANT,
+    DEFAULT_SYMMETRY_TOL,
+    DEFAULT_UPET_VERSION,
+)
 from scgo.exceptions import (
+    SCGOConfigurationError,
     SCGORuntimeError,
     SCGOValidationError,
 )
-from scgo.metadata.atoms import set_tags
-from scgo.utils.cuda import is_cuda_oom_error
-from scgo.utils.helpers import copy_atoms, ensure_float64_forces
-from scgo.utils.logging import (
-    drain_inductor_filelock_summary,
-    get_logger,
-    suppress_matching_stdout,
-)
-from scgo.utils.run_helpers import cleanup_torch_cuda
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
+from scgo.utils.logging import get_logger
+from scgo.utils.mlip_extras import infer_model_name_from_calculator
+from scgo.utils.validation import extract_fixatoms_indices
 
 logger = get_logger(__name__)
 
-_DEFAULT_UPET_VERSION = "1.5.0"
-_MODEL_MEMORY_ESTIMATION = "Model Memory Estimation:"
+# TorchSim's batched default step cap stays at 100 (smaller than ASE's 250) to
+# keep unconfigured GPU batch calls bounded; presets/runners pass explicit caps.
+_DEFAULT_TORCHSIM_MAX_STEPS: int = 100
+_DEFAULT_TORCHSIM_CUTOFF_A: float = 6.0
+_DEFAULT_STEPS_BETWEEN_SWAPS: int = 5
 
 __all__ = [
     "TorchSimBatchRelaxer",
-    "build_torchsim_fixatoms_from_ase_batch",
     "build_torchsim_relaxer",
-    "collect_ase_fixatoms_indices",
 ]
 
 
-#: Constraint type names already reported as dropped (warn once per process).
-_WARNED_DROPPED_CONSTRAINTS: set[str] = set()
-
-
-def _warn_dropped_ase_constraints(names: Sequence[str]) -> None:
-    """Warn once per process for each ASE constraint type TorchSim cannot map."""
-    new = sorted({name for name in names if name not in _WARNED_DROPPED_CONSTRAINTS})
-    if not new:
-        return
-    _WARNED_DROPPED_CONSTRAINTS.update(new)
-    logger.warning(
-        "Ignoring ASE constraint(s) that TorchSim cannot represent: %s. "
-        "Only FixAtoms and FixBondLengths are mapped to TorchSim; these "
-        "constraints are NOT enforced during batched relaxation.",
-        ", ".join(new),
-    )
-
-
-def collect_ase_fixatoms_indices(atoms: Atoms) -> list[int]:
-    """Return sorted unique indices fixed by ASE :class:`ase.constraints.FixAtoms`.
-
-    Negative indices (ASE allows ``FixAtoms(indices=[-1])``) are normalized to
-    their positive equivalents so that batching them into global TorchSim
-    indices cannot freeze the wrong atom.
-
-    Other ASE constraint types cannot be represented in TorchSim today; they are
-    dropped with a once-per-process warning listing the constraint type names.
-    """
-    n_atoms = len(atoms)
-    if n_atoms == 0:
-        if any(isinstance(c, ASEFixAtoms) for c in atoms.constraints):
-            logger.warning("Ignoring FixAtoms on an empty Atoms object")
+def _per_system_steps_from_optimize_state(
+    state: Any, n_systems: int
+) -> list[int] | None:
+    """Extract per-system optimizer step counts from a TorchSim state when available."""
+    if n_systems <= 0:
         return []
-
-    out: list[int] = []
-    dropped: list[str] = []
-    for c in atoms.constraints:
-        if isinstance(c, ASEFixBondLengths):
-            # FixBondLengths is mapped to a TorchSim bond-length constraint by
-            # build_torchsim_fixbondlengths_from_ase_batch, so it is supported.
-            continue
-        if not isinstance(c, ASEFixAtoms):
-            dropped.append(type(c).__name__)
-            continue
-        out.extend(int(i) % n_atoms for i in c.index)
-    if dropped:
-        _warn_dropped_ase_constraints(dropped)
-    return sorted(set(out))
-
-
-# This monkey-patch applies to the TorchSim class object in the current process
-# only; subprocesses must call it independently if needed.
-_TORCHSIM_WORKAROUND_WARNED: set[str] = set()
-_TORCHSIM_KNOWN_BROKEN_MAX: tuple[int, int] = (0, 6)
-
-
-def _torchsim_package_version() -> str | None:
-    """Return installed ``torch-sim-atomistic`` version string, or None."""
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version as _pkg_version
-
-    try:
-        return _pkg_version("torch-sim-atomistic")
-    except (PackageNotFoundError, OSError):
-        return None
-
-
-def _torchsim_version_tuple(version: str | None) -> tuple[int, int] | None:
-    """Parse major.minor from a package version string."""
-    if version is None:
-        return None
-    try:
-        major, minor, *_ = version.split(".")
-        return (int(major), int(minor))
-    except ValueError:
-        return None
-
-
-def _warn_if_torchsim_newer_than_known_broken(name: str) -> None:
-    """Warn once per workaround when TorchSim is newer than the last re-tested release.
-
-    Patches are still applied: auto-skipping after 0.6 without a 0.7 re-test
-    could regress GPU CI. Remove each workaround once upstream is verified fixed.
-    """
-    if name in _TORCHSIM_WORKAROUND_WARNED:
-        return
-    version = _torchsim_package_version()
-    numeric = _torchsim_version_tuple(version)
-    if numeric is None or numeric <= _TORCHSIM_KNOWN_BROKEN_MAX:
-        return
-    _TORCHSIM_WORKAROUND_WARNED.add(name)
-    logger.warning(
-        "TorchSim %s is newer than the known-broken %s.%s; "
-        "re-test without TorchSim workaround %r",
-        version,
-        _TORCHSIM_KNOWN_BROKEN_MAX[0],
-        _TORCHSIM_KNOWN_BROKEN_MAX[1],
-        name,
+    extras = getattr(state, "system_extras", None)
+    candidates = (
+        extras.get("scgo_relax_steps") if isinstance(extras, dict) else None,
+        getattr(state, "n_iter", None),
     )
-
-
-def _patch_torchsim_constraint_device_mismatch() -> None:
-    """Monkey-patch TorchSim ``AtomConstraint.select_sub_constraint``.
-
-    Upstream ``torch_sim.state._split_state`` builds a CPU ``atom_idx`` tensor
-    while a GPU-backed ``FixAtoms`` keeps its indices on CUDA, triggering a
-    ``RuntimeError`` inside ``torch.isin`` (device mismatch). The fix aligns
-    ``atom_idx`` with ``self.atom_idx`` before the ``isin`` call.
-
-    Remove once TorchSim fixes CPU/CUDA ``atom_idx`` handling in constraints
-    (see CHANGELOG maintainer notes for related upstream workarounds).
-    """
-    from torch_sim.constraints import AtomConstraint  # type: ignore
-
-    if getattr(AtomConstraint, "_scgo_device_patch", False):
-        return
-
-    def select_sub_constraint(self, atom_idx, sys_idx):  # noqa: ARG001
-        if hasattr(atom_idx, "device") and atom_idx.device != self.atom_idx.device:
-            atom_idx = atom_idx.to(self.atom_idx.device)
-        mask = torch.isin(self.atom_idx, atom_idx)
-        masked_indices = self.atom_idx[mask]
-        new_atom_idx = masked_indices - atom_idx.min()
-        if len(new_atom_idx) == 0:
-            return None
-        return type(self)(new_atom_idx)
-
-    AtomConstraint.select_sub_constraint = select_sub_constraint
-    AtomConstraint._scgo_device_patch = True
-
-
-def _patch_torchsim_model_detach_outputs(model: object) -> None:
-    """Detach ``forward`` outputs unless ``retain_graph`` is set (ModelInterface).
-
-    TorchSim 0.6.1 detaches states in ``_chunked_apply`` before the autobatcher
-    split (#590), but ``InFlightAutoBatcher.next_batch`` still ``pop``/splits
-    *before* detaching completed states. Graph-carrying forces plus ``FixAtoms``
-    then raise ``SplitWithSizesBackward0`` inplace. Honoring the documented
-    contract (detached outputs unless ``retain_graph``) keeps later FIRE swaps
-    safe without changing constraint implementations.
-    """
-    if getattr(model, "_scgo_detach_outputs_patch", False):
-        return
-    orig_forward = getattr(model, "forward", None)
-    if not callable(orig_forward):
-        return
-
-    @functools.wraps(orig_forward)
-    def forward(state, **kwargs):  # noqa: ANN001
-        out = orig_forward(state, **kwargs)
-        if getattr(model, "retain_graph", False):
-            return out
-        if not isinstance(out, dict) or torch is None:
-            return out
-        return {
-            key: value.detach() if torch.is_tensor(value) else value
-            for key, value in out.items()
-        }
-
-    model.forward = forward  # type: ignore[method-assign]
-    model._scgo_detach_outputs_patch = True
-
-
-_TORCHSIM_WARNINGS_REGISTERED = False
-
-
-def _register_torchsim_warning_filters() -> None:
-    """Suppress known upstream TorchSim/warp warnings (not actionable in SCGO)."""
-    global _TORCHSIM_WARNINGS_REGISTERED  # noqa: PLW0603
-    if _TORCHSIM_WARNINGS_REGISTERED:
-        return
-    warnings.filterwarnings(
-        "ignore",
-        message=r"The \.grad attribute of a Tensor that is not a leaf Tensor",
-        category=UserWarning,
-        module=r"warp\._src\.torch",
-    )
-    _TORCHSIM_WARNINGS_REGISTERED = True
-
-
-def _apply_torchsim_workarounds(model: object | None = None) -> None:
-    """Apply process-global TorchSim workarounds (idempotent).
-
-    Warning filters are always registered. Version-gated patches still apply on
-    newer TorchSim releases (with a once-per-name warning) until re-tested.
-    """
-    _register_torchsim_warning_filters()
-    _warn_if_torchsim_newer_than_known_broken("constraint_device_mismatch")
-    _patch_torchsim_constraint_device_mismatch()
-    if model is not None:
-        _warn_if_torchsim_newer_than_known_broken("model_detach_outputs")
-        _patch_torchsim_model_detach_outputs(model)
-
-
-def build_torchsim_fixatoms_from_ase_batch(
-    atoms_list: Sequence[Atoms],
-    device: object,
-) -> object | None:
-    """Map per-structure ASE ``FixAtoms`` to one TorchSim ``FixAtoms`` (global indices).
-
-    :func:`torch_sim.initialize_state` (and the lower-level
-    :func:`torch_sim.io.atoms_to_state`) do not read ``atoms.constraints``, so
-    SCGO builds the TorchSim constraint explicitly here and attaches it to the
-    resulting ``SimState`` before calling ``ts.optimize``.
-
-    Args:
-        atoms_list: One or more ASE systems in batch order (same order as
-            :func:`torch_sim.initialize_state`).
-        device: ``torch.device`` for the index tensor (match compute device).
-
-    Returns:
-        A ``torch_sim.constraints.FixAtoms`` instance, or ``None`` if nothing to fix.
-    """
-    # Lazy import: do not require TorchSim until needed.
-    from torch_sim.constraints import FixAtoms as TSFixAtoms  # type: ignore
-
-    _apply_torchsim_workarounds()
-
-    merged: list[int] = []
-    offset = 0
-    for atoms in atoms_list:
-        merged.extend(offset + idx for idx in collect_ase_fixatoms_indices(atoms))
-        offset += len(atoms)
-    if not merged:
-        return None
-    idx_t = torch.tensor(merged, device=device, dtype=torch.long)
-    return TSFixAtoms(atom_idx=idx_t)
-
-
-def _load_default_mace_model(
-    *,
-    device,
-    dtype,
-    mace_model_name: str = "mace_matpes_0",
-    compute_forces: bool = True,
-    compute_stress: bool = False,
-):
-    """Create a TorchSim MACE model given a canonical model identifier."""
-    from scgo.calculators.mace_helpers import (
-        MaceUrls,
-        torch_load_weights_only_false,
-    )
-    from scgo.utils.mlip_extras import clear_torch_force_no_weights_only_load_env
-
-    clear_torch_force_no_weights_only_load_env()
-    # Lazy imports: only required for the MACE TorchSim path.
-    from mace.calculators.foundations_models import mace_mp  # type: ignore
-    from torch_sim.models.mace import MaceModel  # type: ignore
-
-    model_selector = getattr(MaceUrls, mace_model_name, mace_model_name)
-    with torch_load_weights_only_false():
-        raw_model = mace_mp(
-            model=model_selector,
-            return_raw_model=True,
-            default_dtype=str(dtype).removeprefix("torch."),
-            device=device,
-        )
-    return MaceModel(
-        model=raw_model,
-        device=device,
-        dtype=dtype,
-        compute_forces=compute_forces,
-        compute_stress=compute_stress,
-    )
-
-
-def _ensure_torchsim_mace_wrapper(
-    model: object, device: object, dtype: object
-) -> object:
-    """Wrap a raw ASE/MACE ``ScaleShiftMACE`` for :func:`torch_sim.optimize`.
-
-    ``ga_go`` reuses the calculator's loaded weights via
-    :func:`try_extract_torchsim_model_from_mace_calculator`, which returns the
-    inner torch module. TorchSim expects a model exposing ``.device`` and
-    ``.dtype`` (e.g. :class:`torch_sim.models.mace.MaceModel`).
-
-    The module handed in is the **live** ASE calculator's module and
-    ``MaceModel`` casts it to ``dtype`` in place, which would silently change
-    the user's ASE calculator precision. Wrap a deep copy instead; if copying
-    fails, fall back to the shared module with a warning.
-    """
-    if hasattr(model, "device") and hasattr(model, "dtype"):
-        return model
-    mod = getattr(type(model), "__module__", "") or ""
-    name = type(model).__name__
-    if "mace" not in mod.lower() and "MACE" not in name:
-        return model
-    from torch_sim.models.mace import MaceModel  # type: ignore
-
-    try:
-        model_for_wrapper = copy.deepcopy(model)
-    except (TypeError, RuntimeError) as exc:
-        logger.warning(
-            "Could not deep-copy the live MACE module before wrapping it for "
-            "TorchSim (%s); the ASE calculator shares this module and its "
-            "weights may be cast to %s",
-            exc,
-            dtype,
-        )
-        model_for_wrapper = model
-
-    return MaceModel(
-        model=model_for_wrapper,
-        device=device,
-        dtype=dtype,
-        compute_forces=True,
-        compute_stress=False,
-    )
-
-
-def _load_default_fairchem_model(
-    *,
-    device,
-    dtype,
-    fairchem_model_name: str,
-    fairchem_task_name: str | None,
-    compute_stress: bool = False,
-):
-    """Create a TorchSim FairChem model for UMA checkpoints."""
-    from torch_sim.models.fairchem import FairChemModel  # type: ignore
-
-    return FairChemModel(
-        model=fairchem_model_name,
-        task_name=fairchem_task_name,
-        device=device,
-        dtype=dtype,
-        compute_stress=compute_stress,
-    )
-
-
-def _parse_upet_model_and_size(model_name: str) -> tuple[str, str]:
-    """Split a UPET model id (e.g. ``pet-mad-s``) into base model and size."""
-    if "-" not in model_name:
-        raise SCGOValidationError(
-            f"Invalid UPET model_name {model_name!r}; expected form 'pet-mad-s'."
-        )
-    model, size = model_name.rsplit("-", 1)
-    return model, size
-
-
-def _prepare_atoms_for_metatomic_torchsim(atoms: Atoms) -> Atoms:
-    """Return a copy safe for metatomic/vesin when PBC is disabled.
-
-    Metatomic neighbor lists require zero cell vectors along non-periodic
-    directions (gas-phase clusters still use a finite ASE box for spacing). For
-    partially-periodic systems (e.g. surface slabs with ``pbc=(True, True,
-    False)``) only the **lattice vector** (row) of each non-periodic axis must be
-    zeroed; the *components* of the periodic directions (columns) are left
-    untouched. This matters for rotated slabs or ``surface_normal_axis`` 0/1,
-    where a periodic direction carries a non-zero component along the non-periodic
-    axis (and vice versa). Zeroing the column as well would corrupt the periodic
-    lattice vector.
-
-    The geometry itself lives in the atom positions, so zeroing a non-periodic
-    cell vector does not change the physics — it only satisfies the stricter
-    validation introduced in metatomic 0.4.1+ (newer than this code was
-    originally written against). The original ``reference`` cell is restored onto
-    the relaxed structure by :func:`_restore_ase_cell_from_reference`, so this
-    mutation only affects the intermediate TorchSim state. Inversions of the
-    3x3 (MIC) must complete missing vectors the way ASE ``find_mic`` does
-    (``complete_cell``), not invert the singular tensor.
-    """
-    prepared = atoms.copy()
-    if not any(prepared.pbc):
-        prepared.cell[:] = 0.0
-        return prepared
-    cell = prepared.cell.copy()
-    for axis in range(3):
-        if not prepared.pbc[axis]:
-            cell[axis, :] = 0.0
-    prepared.cell[:] = cell
-    return prepared
-
-
-def _restore_ase_cell_from_reference(relaxed: Atoms, reference: Atoms) -> None:
-    """Restore SCGO storage cell/PBC after a metatomic TorchSim relaxation."""
-    relaxed.cell = reference.cell.copy()
-    relaxed.pbc = reference.pbc
-
-
-def _reattach_input_metadata(relaxed: Atoms, source: Atoms) -> None:
-    """Copy ``tags`` / ``constraints`` / ``info`` from the input onto an output.
-
-    ``SimState.to_atoms()`` builds fresh :class:`ase.Atoms` from positions,
-    numbers and cell only, so the optimize path would otherwise return
-    structures without the integer ``tags`` array, without ASE constraints and
-    without ``atoms.info`` — unlike the ``ts.static`` path, which copies the
-    input. This aligns both output contracts.
-
-    Nested ``info`` dicts are de-aliased (``copy_atoms``-style) so later
-    ``set_tags`` writes cannot corrupt the caller's ``key_value_pairs``.
-    """
-    if len(relaxed) == len(source):
-        relaxed.set_tags(source.get_tags())
-        if source.constraints:
-            relaxed.set_constraint(copy.deepcopy(source.constraints))
-    for key, value in source.info.items():
-        if key in relaxed.info:
-            continue
-        relaxed.info[key] = dict(value) if isinstance(value, dict) else value
-
-
-def _load_default_upet_model(
-    *,
-    device,
-    upet_model_name: str,
-    upet_version: str | None,
-    upet_checkpoint_path: str | None = None,
-    upet_non_conservative: bool = False,
-    compute_stress: bool = False,
-):
-    """Create a TorchSim MetatomicModel for UPET checkpoints."""
-    from metatomic_torchsim import MetatomicModel  # type: ignore
-    from upet import get_upet
-
-    from scgo.calculators.upet_helpers import disable_metatomic_nvalchemiops
-
-    # nvalchemiops CUDA NL can fail for non-cubic gas-phase cells (float max_neighbors
-    # in metatomic-torchsim); vesin handles these systems reliably.
-    disable_metatomic_nvalchemiops()
-
-    if upet_checkpoint_path:
-        atomistic = get_upet(checkpoint_path=upet_checkpoint_path)
-    else:
-        model, size = _parse_upet_model_and_size(upet_model_name)
-        atomistic = get_upet(
-            model=model,
-            size=size,
-            version=upet_version or _DEFAULT_UPET_VERSION,
-        )
-
-    return MetatomicModel(
-        atomistic,
-        device=device,
-        non_conservative=upet_non_conservative,
-        compute_stress=compute_stress,
-    )
-
-
-def _load_mace_for_relaxer(relaxer: TorchSimBatchRelaxer) -> object:
-    return _load_default_mace_model(
-        device=relaxer.device,
-        dtype=relaxer.dtype,
-        mace_model_name=relaxer.mace_model_name,
-    )
-
-
-def _load_fairchem_for_relaxer(relaxer: TorchSimBatchRelaxer) -> object:
-    if not relaxer.fairchem_model_name:
-        raise SCGOValidationError(
-            "TorchSimBatchRelaxer(model_kind='fairchem') requires fairchem_model_name"
-        )
-    return _load_default_fairchem_model(
-        device=relaxer.device,
-        dtype=relaxer.dtype,
-        fairchem_model_name=str(relaxer.fairchem_model_name),
-        fairchem_task_name=relaxer.fairchem_task_name,
-    )
-
-
-def _load_upet_for_relaxer(relaxer: TorchSimBatchRelaxer) -> object:
-    if not relaxer.upet_model_name and not relaxer.upet_checkpoint_path:
-        raise SCGOValidationError(
-            "TorchSimBatchRelaxer(model_kind='upet') requires "
-            "upet_model_name or upet_checkpoint_path"
-        )
-    return _load_default_upet_model(
-        device=relaxer.device,
-        upet_model_name=str(relaxer.upet_model_name or ""),
-        upet_version=relaxer.upet_version,
-        upet_checkpoint_path=relaxer.upet_checkpoint_path,
-        upet_non_conservative=relaxer.upet_non_conservative,
-    )
-
-
-_MODEL_KIND_LOADERS: dict[str, Callable[[TorchSimBatchRelaxer], object]] = {
-    "mace": _load_mace_for_relaxer,
-    "fairchem": _load_fairchem_for_relaxer,
-    "uma": _load_fairchem_for_relaxer,
-    "upet": _load_upet_for_relaxer,
-    "metatomic": _load_upet_for_relaxer,
-}
-
-
-def _resolve_default_model(relaxer: TorchSimBatchRelaxer) -> object:
-    """Load a TorchSim model for ``relaxer.model_kind`` aliases."""
-    mk = str(relaxer.model_kind or "mace").strip().lower()
-    loader = _MODEL_KIND_LOADERS.get(mk)
-    if loader is None:
-        raise SCGOValidationError(
-            f"Unknown model_kind {relaxer.model_kind!r}; "
-            "expected 'mace', 'fairchem', or 'upet'"
-        )
-    return loader(relaxer)
-
-
-def _coerce_step_count(val: Any) -> int | None:
-    """Convert a scalar/tensor step count to int, or None on failure."""
-    try:
-        if hasattr(val, "detach"):
-            val = val.detach().cpu()
-        if hasattr(val, "item"):
-            return int(val.item())
-        return int(val)
-    except (TypeError, ValueError):
-        return None
-
-
-def _steps_taken_from_optimize_state(state: Any) -> int | None:
-    """Extract optimizer steps from a TorchSim state when available.
-
-    FIRE ``OptimState`` does not expose a step count (the runner keeps a local
-    counter). Prefer ``n_iter`` (BFGS/LBFGS), then ``n_steps``.
-    """
-    for attr in ("n_iter", "n_steps"):
-        val = getattr(state, attr, None)
+    for val in candidates:
         if val is None:
             continue
-        steps = _coerce_step_count(val)
-        if steps is not None:
-            return steps
+        raw = val.detach().cpu().tolist() if hasattr(val, "detach") else val
+        seq = (
+            [int(x) for x in np.asarray(raw).reshape(-1)]
+            if isinstance(raw, (list, tuple, np.ndarray))
+            else [int(raw)]
+        )
+        if len(seq) == 1:
+            return seq * n_systems
+        if len(seq) == n_systems:
+            return seq
     return None
 
 
@@ -595,22 +152,18 @@ def build_torchsim_relaxer(
     """Build a TorchSim relaxer from a live MLIP ASE calculator.
 
     Cascades UMA/FairChem → UPET → MACE: classify the calculator, extract a
-    shared TorchSim model when possible (on the UMA/UPET paths this also clears
-    ``calculator._inner`` so the ASE wrapper does not hold a duplicate), then
-    construct :class:`TorchSimBatchRelaxer`. Optional ``torchsim_params``
-    override any constructed kwargs. Preset builders that already know
-    ``model_kind`` / model names construct :class:`TorchSimBatchRelaxer`
-    directly.
-
-    Args:
-        dtype: Optional torch dtype (e.g. ``torch.float64``). Pass ``None`` to
-            keep :class:`TorchSimBatchRelaxer`'s default (``torch.float32``).
-            ``torch.float64`` restores ASE MACE wrapper parity at higher cost.
+    shared TorchSim model when possible (leaving ``calculator._inner`` intact
+    so caller-owned calculators remain usable), then construct
+    :class:`TorchSimBatchRelaxer`. Optional ``torchsim_params`` override any
+    constructed kwargs.
     """
     from scgo.utils.torchsim_policy import (
+        is_mace_like_calculator,
         is_uma_like_calculator,
         is_upet_like_calculator,
     )
+
+    validated_params = _validate_torchsim_params(torchsim_params)
 
     base: dict[str, Any] = {
         "force_tol": fmax,
@@ -618,250 +171,215 @@ def build_torchsim_relaxer(
         "expected_max_atoms": expected_max_atoms,
         "max_atoms_to_try": expected_max_atoms,
     }
+    calc_device = getattr(calculator, "device", None)
+    if calc_device is not None:
+        base["device"] = calc_device
     if dtype is not None:
-        # Override the relaxer default (float32). ``None`` leaves float32.
         base["dtype"] = dtype
 
+    warn_reload_msg: str | None = None
+    allow_missing_name = False
     if is_uma_like_calculator(calculator):
         from scgo.calculators.uma_helpers import (
-            infer_uma_model_name_from_calculator,
+            _uses_single_system_uma_inference_settings,
             try_extract_torchsim_model_from_uma_calculator,
         )
 
-        model_name = infer_uma_model_name_from_calculator(calculator)
-        if not model_name:
-            raise SCGOValidationError(
-                "Cannot infer UMA model_name from calculator for TorchSim relaxer."
-            )
-        shared_model = try_extract_torchsim_model_from_uma_calculator(calculator)
-        if shared_model is None:
-            logger.warning(
+        kind = "UMA"
+        param_name_key = "fairchem_model_name"
+        model_name = infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
+        calc_kwargs: dict[str, Any] = {
+            "model_name": model_name,
+            "task_name": getattr(calculator, "task_name", None),
+        }
+        shared_model = try_extract_torchsim_model_from_uma_calculator(
+            calculator, model_name=model_name
+        )
+        if not _uses_single_system_uma_inference_settings(calculator):
+            warn_reload_msg = (
                 "Could not extract live FairChem predictor from UMA "
                 "calculator; TorchSim will reload the checkpoint"
             )
-        base.update(
-            {
-                "model_kind": "fairchem",
-                "fairchem_model_name": str(model_name),
-                "fairchem_task_name": getattr(calculator, "task_name", None),
-                "model": shared_model,
-            }
-        )
-        if shared_model is not None and hasattr(calculator, "_inner"):
-            calculator._inner = None
     elif is_upet_like_calculator(calculator):
         from scgo.calculators.upet_helpers import (
-            infer_upet_model_name_from_calculator,
             try_extract_torchsim_model_from_upet_calculator,
         )
 
-        model_name = infer_upet_model_name_from_calculator(calculator)
-        if not model_name and not getattr(calculator, "checkpoint_path", None):
-            raise SCGOValidationError(
-                "Cannot infer UPET model_name from calculator for TorchSim relaxer."
-            )
-        shared_model = try_extract_torchsim_model_from_upet_calculator(calculator)
-        if shared_model is None:
-            logger.warning(
-                "Could not extract live AtomisticModel from UPET "
-                "calculator; TorchSim will reload the checkpoint"
-            )
-        base.update(
-            {
-                "model_kind": "upet",
-                "upet_model_name": str(model_name) if model_name else None,
-                "upet_version": getattr(calculator, "version", None),
-                "upet_checkpoint_path": getattr(calculator, "checkpoint_path", None),
-                "upet_non_conservative": getattr(calculator, "non_conservative", False),
-                "model": shared_model,
-            }
+        kind = "UPET"
+        param_name_key = "upet_model_name"
+        model_name = infer_model_name_from_calculator(
+            calculator, prefixes=("UPET-",), strip_version_suffix=True
         )
-        if shared_model is not None and hasattr(calculator, "_inner"):
-            calculator._inner = None
-    else:
+        calc_kwargs = {
+            "model_name": model_name,
+            "version": getattr(calculator, "version", None),
+            "checkpoint_path": getattr(calculator, "checkpoint_path", None),
+            "non_conservative": getattr(calculator, "non_conservative", False),
+        }
+        shared_model = try_extract_torchsim_model_from_upet_calculator(calculator)
+        warn_reload_msg = (
+            "Could not extract live AtomisticModel from UPET "
+            "calculator; TorchSim will reload the checkpoint"
+        )
+        allow_missing_name = bool(
+            getattr(calculator, "checkpoint_path", None)
+            or validated_params.get("upet_checkpoint_path")
+        )
+    elif is_mace_like_calculator(calculator):
         from scgo.calculators.mace_helpers import (
-            infer_mace_model_name_from_calculator,
             try_extract_torchsim_model_from_mace_calculator,
         )
 
-        mace_model_name = infer_mace_model_name_from_calculator(calculator)
-        if not mace_model_name:
-            raise SCGOValidationError(
-                "Cannot infer MACE model_name from calculator for TorchSim relaxer."
-            )
+        kind = "MACE"
+        param_name_key = "mace_model_name"
+        model_name = infer_model_name_from_calculator(calculator, prefixes=("MACE-",))
+        # Raw ASE MACECalculator does not attach SCGO's r²SCAN-D3 wrapper;
+        # default to None so TorchSim matches the caller's PES unless overridden.
+        calc_kwargs = {
+            "model_name": model_name,
+            "dispersion_xc": getattr(calculator, "dispersion_xc", None),
+        }
         shared_model = try_extract_torchsim_model_from_mace_calculator(calculator)
-        base.update(
-            {
-                "mace_model_name": str(mace_model_name),
-                "model": shared_model,
-            }
+        warn_reload_msg = (
+            "Could not extract live MACE module from MACE calculator; "
+            "TorchSim will reload the checkpoint"
+        )
+    else:
+        raise SCGOValidationError(
+            f"Calculator {type(calculator).__name__!r} does not support TorchSim; "
+            "expected a MACE, UMA/FAIRChem, or UPET calculator."
         )
 
-    if torchsim_params:
-        base.update(_filter_torchsim_params(torchsim_params))
+    resolved_name = model_name or validated_params.get(param_name_key)
+    has_model_obj = (
+        shared_model is not None or validated_params.get("model") is not None
+    )
+    if not resolved_name and not allow_missing_name and not has_model_obj:
+        raise SCGOValidationError(
+            f"Cannot infer {kind} model_name from calculator for TorchSim relaxer."
+        )
+    if (
+        shared_model is None
+        and validated_params.get("model") is None
+        and warn_reload_msg
+    ):
+        logger.warning(warn_reload_msg)
+    if resolved_name:
+        calc_kwargs["model_name"] = resolved_name
+    fields = build_torchsim_params(
+        kind, calc_kwargs, allow_missing_model_name=has_model_obj
+    )
+    fields["model"] = shared_model
+    base.update(fields)
+
+    if validated_params:
+        base.update(validated_params)
     return TorchSimBatchRelaxer(**base)
 
 
-def _filter_torchsim_params(torchsim_params: dict[str, Any] | None) -> dict[str, Any]:
-    """Drop unknown ``torchsim_params`` keys (stale probe/geometry knobs) with a warning.
-
-    Builds the keep-set from the :class:`TorchSimBatchRelaxer` dataclass fields so
-    it stays correct as fields change. Unknown keys (e.g. the removed
-    ``probe_atoms`` / ``geometry_tag``) are dropped rather than raising, since
-    callers may carry stale presets.
-    """
+def _validate_torchsim_params(
+    torchsim_params: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate ``torchsim_params`` keys against :class:`TorchSimBatchRelaxer` fields."""
     if not torchsim_params:
         return {}
-    known_fields = {f.name for f in dataclasses.fields(TorchSimBatchRelaxer)}
-    filtered: dict[str, Any] = {}
-    for key, value in torchsim_params.items():
-        if key in known_fields:
-            filtered[key] = value
-        else:
-            warnings.warn(
-                f"Ignoring unknown torchsim_params key {key!r}; it is not a "
-                f"TorchSimBatchRelaxer field and has been dropped.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-    return filtered
+    unknown = set(torchsim_params) - _TORCHSIM_RELAXER_INIT_FIELDS
+    if unknown:
+        raise SCGOConfigurationError(
+            f"Unknown torchsim_params key(s): {', '.join(sorted(unknown))}"
+        )
+    return dict(torchsim_params)
 
 
 @dataclass(eq=False, repr=False)
 class TorchSimBatchRelaxer:
     """Batched relaxer built on :func:`torch_sim.optimize` and :func:`torch_sim.static`.
 
-    ASE :class:`ase.constraints.FixAtoms` on input structures are translated to
-    TorchSim's internal ``FixAtoms`` before optimization, since
-    :func:`torch_sim.initialize_state` does not import ``atoms.constraints``.
-
-    Parameters
-    ----------
-    device:
-        Optional torch device. Defaults to CUDA when available, then MPS,
-        otherwise CPU.
-    dtype:
-        Torch dtype. Defaults to ``torch.float32`` (matching presets and the TS
-        path). Pass ``torch.float64`` for ASE MACE wrapper parity.
-    model:
-        Optional TorchSim model implementing ``ModelInterface``. If omitted, a
-        model is loaded according to ``model_kind`` (``"mace"`` by default, from
-        ``mace_model_name``).
-    model_kind:
-        Which stack to load when ``model`` is omitted: ``"mace"`` (default),
-        ``"fairchem"``/``"uma"``, or ``"upet"``/``"metatomic"``.
-    mace_model_name:
-        Name of the SCGO ``MaceUrls`` member (or any ``mace_mp`` model name) to
-        load when ``model`` is not provided (default: ``"mace_matpes_0"``).
-    optimizer_name:
-        Name of TorchSim optimizer (e.g., "fire"), resolved to ``ts.Optimizer.*``.
-    force_tol:
-        Force convergence threshold (eV/Å) passed to
-        :func:`torch_sim.generate_force_convergence_fn`. ``None`` uses the
-        torch-sim default energy-based convergence.
-    autobatcher:
-        Whether to use :class:`torch_sim.InFlightAutoBatcher` when calling
-        :func:`torch_sim.optimize`. ``None`` (the default) enables it on CUDA and
-        disables it otherwise. ``True``/``False`` force the choice, but non-CUDA
-        devices still pass ``False`` (torch-sim's memory probe uses
-        ``torch.cuda``). Only :class:`InFlightAutoBatcher` is accepted by
-        :func:`torch_sim.optimize`; a matching
-        :class:`torch_sim.BinningAutoBatcher` is built for ``ts.static`` (NEB).
-    memory_scales_with, max_memory_scaler:
-        Advanced knobs forwarded to :class:`torch_sim.InFlightAutoBatcher` when
-        autobatching is active.
-    expected_max_atoms:
-        Optional atom count (e.g. ``cluster_size * population_size``) used to cap
-        the native autobatcher's GPU probe via ``max_atoms_to_try`` (see
-        :class:`torch_sim.InFlightAutoBatcher`). Without this cap, the probe
-        can geometrically climb to its 500k-atom default and OOM small GPUs.
-        Recommended for GA/BH/TS campaigns with known population sizes. The probe
-        runs on the real workload batches (no synthetic dummy is needed).
-    max_atoms_to_try:
-        Explicit override for the autobatcher's probe cap. Defaults to
-        ``expected_max_atoms`` when that is set; otherwise SCGO caps the probe
-        at 50,000 atoms (tighter than torch-sim's 500,000 default). Always pass
-        a tight value on GPUs with limited memory.
-    cutoff:
-        Neighbor cutoff (Å). Only forwarded to the batchers when
-        ``memory_scales_with == "n_edges"``; for the default
-        ``"n_atoms_x_density"`` metric it must NOT be passed (torch-sim 0.6.x
-        raises ``TypeError``). Safe to overestimate when ``n_edges`` is enabled.
-    init_kwargs:
-        Extra kwargs forwarded to the torch-sim optimizer init function via
-        the ``init_kwargs`` argument of :func:`torch_sim.optimize`.
-    optimizer_kwargs:
-        Extra kwargs forwarded to the torch-sim optimizer step function via
-        ``**optimizer_kwargs`` of :func:`torch_sim.optimize`.
-    runner_kwargs:
-        Extra keyword arguments forwarded directly to
-        :func:`torch_sim.optimize` (overrides anything set above).
-    seed:
-        Optional integer seed. When set, calls **global** ``torch.manual_seed``
-        during ``__post_init__``. This mutates the shared process RNG and can
-        desync other Torch streams; deterministic algorithms are intentionally
-        not forced (CuBLAS constraints). Callers that also drive Torch should
-        treat this as a process-wide side effect.
-
+    Translates input ASE ``FixAtoms``, ``FixBondLengths``, and optional
+    ``target_point_group`` symmetry constraints to TorchSim constraints before
+    batched optimization or multi-band NEB relaxation.
     """
 
     device: object | None = None
     dtype: object | None = None
     model: object | None = None
-    model_kind: str = "mace"  # "mace", "fairchem", or "upet"
-    mace_model_name: str = "mace_matpes_0"
+    model_kind: str = "mace"
+    mace_model_name: str | None = None
     fairchem_model_name: str | None = None
     fairchem_task_name: str | None = None
     upet_model_name: str | None = None
-    upet_version: str | None = _DEFAULT_UPET_VERSION
+    upet_version: str | None = DEFAULT_UPET_VERSION
     upet_checkpoint_path: str | None = None
     upet_non_conservative: bool = False
     optimizer_name: str = "fire"
-    force_tol: float | None = 0.05
-    max_steps: int | None = 100
-    # Autobatching: None -> enabled on CUDA only (CPU/MPS cannot probe CUDA memory).
+    force_tol: float | None = DEFAULT_FMAX_THRESHOLD
+    max_steps: int | None = _DEFAULT_TORCHSIM_MAX_STEPS
     autobatcher: bool | None = None
-    memory_scales_with: str = "n_atoms_x_density"
+    memory_scales_with: str | None = None
     max_memory_scaler: float | None = None
-    max_memory_padding: float = 1.05
-    expected_max_atoms: int | None = (
-        None  # Probe memory upfront with this atom count (cluster_size * pop_size)
-    )
-    # Hard cap on the native InFlightAutoBatcher / BinningAutoBatcher GPU probe.
-    # None -> fall back to expected_max_atoms (if set) or 50,000.
+    max_memory_padding: float = 1.0
+    target_vram_fraction: float = DEFAULT_TARGET_VRAM_FRACTION
+    expected_max_atoms: int | None = None
     max_atoms_to_try: int | None = None
-    # Only forwarded to the batchers when memory_scales_with == "n_edges";
-    # ignored (and must not be passed) for the default "n_atoms_x_density" metric.
-    cutoff: float = 6.0
+    cutoff: float = _DEFAULT_TORCHSIM_CUTOFF_A
     init_kwargs: dict | None = None
-    optimizer_kwargs: dict | None = None  # forwarded as **optimizer_kwargs to step-fn
+    optimizer_kwargs: dict | None = None
     runner_kwargs: dict | None = None
     seed: int | None = None
+    dispersion_xc: DispersionXC = DISPERSION_UNSET
+    target_point_group: str | None = None
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL
+    surface_mode: bool = False
+    n_slab: int = 0
+    adsorbate_definition: Any = None
 
     def __post_init__(self) -> None:
-        # Lazy import: only require TorchSim when actually instantiating the relaxer.
         import torch_sim as ts  # type: ignore
+        from torch_sim.optimizers import OPTIM_REGISTRY  # type: ignore
 
-        self._ts = ts
-        if self.device is None:
-            self.device = torch.device(
-                resolve_torch_device(None, allow_mps=True, backend_name="TorchSim")
+        self._ts: Any = ts
+        self._real_ts_optimize: Any = ts.optimize
+        self._optim_registry: Any = OPTIM_REGISTRY
+        self._workload_probe_cap: int | None = None
+        self._hessian_calc: Any | None = None
+        self._d3_hessian_model: Any | None = None
+        self._optimize_batcher: Any = None
+        self._static_batcher: Any = None
+        self._neb_vram_state: VramBatcherState = VramBatcherState()
+        self._announced_autobatcher_kinds: set[str] = set()
+        self.last_batch_relax_steps: list[int] = []
+        self.last_batch_converged: list[bool] = []
+        self._captured_custom_convergence: list[bool | None] | None = None
+        self._last_custom_convergence_energy: Any = None
+        vram_frac = float(self.target_vram_fraction)
+        if not (
+            math.isfinite(vram_frac) and MIN_TARGET_VRAM_FRACTION <= vram_frac <= 1.0
+        ):
+            raise SCGOValidationError(
+                f"target_vram_fraction must be within [{MIN_TARGET_VRAM_FRACTION}, 1.0], "
+                f"got {self.target_vram_fraction!r}"
+            )
+        self.target_vram_fraction = vram_frac
+        self._explicit_device = self.device is not None
+        self._explicit_dtype = self.dtype is not None
+        allow_mps = not (self._is_model_kind("fairchem") or self._is_model_kind("upet"))
+        self.device = as_torch_device(
+            resolve_torch_device(
+                self.device, allow_mps=allow_mps, backend_name="TorchSim"
+            )
+        )
+        if self.dtype is None:
+            self.dtype = (
+                torch.float64 if self._is_model_kind("fairchem") else torch.float32
             )
         else:
-            self.device = torch.device(
-                resolve_torch_device(
-                    self.device, allow_mps=True, backend_name="TorchSim"
-                )
-            )
-        if self.dtype is None:
-            # Match production presets / TS path: FP32 is enough for geometry
-            # optimization to fmax=0.05 eV/Å and is much faster on GPU.
-            self.dtype = torch.float32
+            self.dtype = resolve_torch_dtype(self.dtype, label="TorchSim")
 
-        # Optional seeding: mutates the global torch RNG (see ``seed`` docstring).
-        # Deterministic algorithms are not forced, to avoid CuBLAS constraints.
         if self.seed is not None:
-            torch.manual_seed(self.seed)
+            logger.debug(
+                "TorchSimBatchRelaxer.seed=%r noted; global torch RNG is left untouched.",
+                self.seed,
+            )
 
         if isinstance(self.optimizer_name, str):
             try:
@@ -875,131 +393,357 @@ class TorchSimBatchRelaxer:
         else:
             self.optimizer = self.optimizer_name
 
+        supplied_model = self.model is not None
+        self._supplied_model = supplied_model
+        self._explicit_mace_model_name = self.mace_model_name is not None
+        resolved_mace_name = (
+            MATPES_R2SCAN_MODEL
+            if self.mace_model_name is None
+            else str(self.mace_model_name)
+        )
+        self.mace_model_name = resolved_mace_name
+        effective_model_kind = self.model_kind
+        if supplied_model:
+            detected_kind = classify_torchsim_model(self.model)
+            if detected_kind is not None:
+                self.model_kind = detected_kind
+                effective_model_kind = detected_kind
+            else:
+                base = unwrap_torchsim_base_model(self.model)
+                base_mod = getattr(type(base), "__module__", "") or ""
+                if (
+                    base_mod.startswith("torch_sim.models.")
+                    and not base_mod.startswith("torch_sim.models.mace")
+                    and not base_mod.startswith("torch_sim.models.interface")
+                ):
+                    effective_model_kind = type(base).__name__
+        raw_dispersion_xc = self.dispersion_xc
+        self.dispersion_xc = resolve_relaxer_dispersion_xc(
+            model_kind=effective_model_kind,
+            mace_model_name=resolved_mace_name,
+            dispersion_xc=raw_dispersion_xc,
+            supplied_model=supplied_model,
+        )
         if self.model is None:
-            self.model = _resolve_default_model(self)
+            self.model = resolve_default_model(self)
         else:
-            self.model = _ensure_torchsim_mace_wrapper(
-                self.model, self.device, self.dtype
-            )
+            wrapped = ensure_torchsim_mace_wrapper(self.model, self.device, self.dtype)
+            if wrapped is None:
+                if not self._explicit_mace_model_name:
+                    raise SCGORuntimeError(
+                        "Could not deep-copy the supplied MACE module to cast it to "
+                        f"{self.dtype} for TorchSim without mutating the live ASE "
+                        "calculator, and no explicit mace_model_name was given for "
+                        "clean reload. Pass a matching dtype or an explicit "
+                        "mace_model_name."
+                    )
+                self._supplied_model = False
+                self.dispersion_xc = resolve_relaxer_dispersion_xc(
+                    model_kind=effective_model_kind,
+                    mace_model_name=resolved_mace_name,
+                    dispersion_xc=raw_dispersion_xc,
+                    supplied_model=False,
+                )
+                self.model = resolve_default_model(self)
+            else:
+                self.model = wrapped
         self._sync_device_dtype_from_model()
-        self._patch_model_for_cuda()
-        _apply_torchsim_workarounds(self.model)
+        register_torchsim_warning_filters()
+        if self.dispersion_xc is not None:
+            self.model = wrap_model_with_r2scan_d3(self.model)
+        else:
+            extra_subs = iter_extra_sum_submodels(self.model)
+            if len(extra_subs) == 1 and is_r2scan_d3_model(extra_subs[0]):
+                # Supplied SumModel already wraps r²SCAN-D3: record dispersion_xc so
+                # get_hessian() adds the matching D3 Hessian instead of silently dropping it.
+                self.dispersion_xc = R2SCAN_DISPERSION_XC
 
-        device_type = torch.device(self.device).type
-        self._on_cpu = device_type == "cpu"
-        self.last_batch_relax_steps: list[int] = []
+        if self.memory_scales_with is None:
+            resolved_scales = getattr(self.model, "memory_scales_with", None)
+            if resolved_scales is None:
+                resolved_scales = getattr(
+                    unwrap_torchsim_base_model(self.model), "memory_scales_with", None
+                )
+            self.memory_scales_with = str(resolved_scales or "n_atoms_x_density")
+
+        device_type = as_torch_device(self.device).type
         self._runner_kwargs = dict(self.runner_kwargs or {})
 
-        # Native batchers probe CUDA memory; CPU raises and MPS is not CUDA.
-        use_in_flight = device_type == "cuda" and self.autobatcher is not False
-        if use_in_flight:
-            cap = int(self.max_atoms_to_try or self.expected_max_atoms or 50_000)
-            kw: dict[str, Any] = {
-                "model": self.model,
-                "memory_scales_with": self.memory_scales_with,
-                "max_memory_scaler": self.max_memory_scaler,  # None -> estimate on first use
-                "max_atoms_to_try": cap,
-                "max_memory_padding": self.max_memory_padding,
-            }
-            if self.memory_scales_with == "n_edges":
-                kw["cutoff"] = self.cutoff
-            self._optimize_batcher: Any = self._ts.InFlightAutoBatcher(**kw)  # type: ignore[call-arg]
-            self._static_batcher: Any = self._ts.BinningAutoBatcher(**kw)  # type: ignore[call-arg]
-            self._runner_kwargs["autobatcher"] = self._optimize_batcher
-        else:
-            self._runner_kwargs["autobatcher"] = False
-
-        self._announced_autobatcher_kinds: set[str] = set()
+        if "autobatcher" not in self._runner_kwargs:
+            use_in_flight = device_type == "cuda" and self.autobatcher is not False
+            if use_in_flight:
+                cap = self._autobatcher_probe_cap()
+                kw: dict[str, Any] = {
+                    "model": self.model,
+                    "memory_scales_with": self.memory_scales_with,
+                    "cutoff": self.cutoff,
+                    "max_memory_scaler": self.max_memory_scaler,
+                    "max_atoms_to_try": cap,
+                    "max_memory_padding": self.max_memory_padding,
+                }
+                self._optimize_batcher = build_autobatcher(
+                    self._ts.InFlightAutoBatcher, **kw
+                )
+                self._static_batcher = build_autobatcher(
+                    self._ts.BinningAutoBatcher, **kw
+                )
+                self._runner_kwargs["autobatcher"] = self._optimize_batcher
+            else:
+                self._runner_kwargs["autobatcher"] = False
 
         if self.init_kwargs and "init_kwargs" not in self._runner_kwargs:
             self._runner_kwargs["init_kwargs"] = dict(self.init_kwargs)
-        # ts.optimize forwards **optimizer_kwargs to the step function; flatten them in.
         if self.optimizer_kwargs:
             for key, value in self.optimizer_kwargs.items():
                 self._runner_kwargs.setdefault(key, value)
-        if self.force_tol is not None and "convergence_fn" not in self._runner_kwargs:
+        self._custom_convergence_fn = "convergence_fn" in self._runner_kwargs
+        self._cached_force_tol = None
+        if self.force_tol is not None and not self._custom_convergence_fn:
             self._runner_kwargs["convergence_fn"] = ts.generate_force_convergence_fn(
                 force_tol=self.force_tol,
                 include_cell_forces=False,
             )
-        # ``max_steps`` is deliberately NOT baked into ``_runner_kwargs``: it is
-        # resolved per call in ``_relax_batch_once`` so that mutating
-        # ``relaxer.max_steps`` after construction (the GA sets it from
-        # ``niter_local_relaxation``) actually takes effect. A caller-supplied
-        # ``runner_kwargs['max_steps']`` seeds the field instead.
+            self._cached_force_tol = self.force_tol
         runner_max_steps = self._runner_kwargs.pop("max_steps", None)
         if runner_max_steps is not None:
             self.max_steps = runner_max_steps
 
+    def get_hessian(self, atoms: Atoms) -> np.ndarray | None:
+        """Return analytical ``(3N, 3N)`` Hessian in eV/Å² for MACE, UMA, UPET, or custom models."""
+        return compute_relaxer_analytical_hessian(self, atoms)
+
     def relax_batch(
         self, atoms_list: Sequence[Atoms], steps: int | None = None
     ) -> list[tuple[float, Atoms]]:
-        """Relax a batch of ASE ``Atoms`` objects using TorchSim.
-
-        Args:
-            atoms_list: List of Atoms objects to relax.
-            steps: Optional override for max_steps. Set to 0 for a true single-point
-                evaluation via ``torch_sim.static`` (used by NEB/TS force paths).
-
-        Returns:
-            A list of ``(energy, atoms)`` in the same order as the input list.
-            Energies are converted to Python floats in eV.
-        """
+        """Relax a batch of ASE ``Atoms`` objects using TorchSim."""
         if not atoms_list:
+            self.last_batch_relax_steps = []
+            self.last_batch_converged = []
             return []
 
-        return self._relax_batch_once(atoms_list, steps=steps)
-
-    def _prepare_batch_atoms(
-        self, atoms_list: Sequence[Atoms]
-    ) -> tuple[list[Atoms], list[Atoms], object]:
-        """Prepare ASE atoms for TorchSim (metatomic cell + optional FixAtoms).
-
-        Returns:
-            ``(atoms_seq, reference_atoms, system_in)`` where ``system_in`` is either
-            the ASE list or a ``SimState`` with TorchSim ``FixAtoms`` attached.
-        """
-        atoms_seq = list(atoms_list)
-        reference_atoms = list(atoms_list)
-        if self._uses_metatomic_model():
-            atoms_seq = [
-                _prepare_atoms_for_metatomic_torchsim(atoms) for atoms in atoms_seq
-            ]
-
-        # torch_sim.initialize_state ignores ASE constraints; map FixAtoms and
-        # FixBondLengths -> TorchSim (a SimState accepts a list of constraints).
-        from scgo.calculators.torchsim_constraints import (
-            build_torchsim_fixbondlengths_from_ase_batch,
+        resolved_steps = resolve_relax_max_steps(steps, self.max_steps)
+        return self._relax_batch_recovering(
+            list(atoms_list),
+            steps=resolved_steps,
+            same_batch_retry=True,
+            scaler_backoff_steps=OOM_SCALER_BACKOFF_STEPS,
         )
 
-        ts_fix = build_torchsim_fixatoms_from_ase_batch(atoms_seq, self.device)
-        ts_bond = build_torchsim_fixbondlengths_from_ase_batch(atoms_seq, self.device)
-        batch_constraints = [c for c in (ts_fix, ts_bond) if c is not None]
-        if batch_constraints:
-            system_in = self._ts.initialize_state(
-                atoms_seq,
-                self.device,
-                self.dtype,
+    def _release_device_vram(self) -> str:
+        if is_cuda_device(self.device):
+            return release_gpu_memory(
+                logger=logger, device=self.device, include_snapshot=True
             )
-            system_in.constraints = batch_constraints
+        return release_gpu_memory(logger=logger, include_snapshot=True)
+
+    def _evict_hessian_caches(self) -> None:
+        if self._hessian_calc is not None:
+            if hasattr(self._hessian_calc, "reset"):
+                with contextlib.suppress(AttributeError, RuntimeError):
+                    self._hessian_calc.reset()
+            self._hessian_calc = None
+        self._d3_hessian_model = None
+
+    def _evict_and_release_vram(self) -> str:
+        evict_batcher_cached_states(self._optimize_batcher, self._static_batcher)
+        self._evict_hessian_caches()
+        return self._release_device_vram()
+
+    def _run_items_recovering_oom[ItemT, ResultT, SplitMetaT](
+        self,
+        items: list[ItemT],
+        *,
+        run_once_fn: Callable[[list[ItemT]], list[ResultT]],
+        item_noun: str,
+        same_batch_retry: bool = True,
+        scaler_backoff_steps: int = 0,
+        scaler_kind: str | None = None,
+        on_single_item_oom: Callable[[ItemT, str, str], list[ResultT]],
+        snapshot_split_meta: Callable[[int], SplitMetaT] | None = None,
+        on_split_merge: Callable[[SplitMetaT, SplitMetaT], None] | None = None,
+    ) -> list[ResultT]:
+        return run_items_recovering_oom(
+            items,
+            run_once_fn=run_once_fn,
+            evict_and_release_vram=self._evict_and_release_vram,
+            backoff_scalers=lambda factor: self._backoff_batcher_scalers(
+                factor, kind=scaler_kind
+            ),
+            item_noun=item_noun,
+            same_batch_retry=same_batch_retry,
+            scaler_backoff_steps=scaler_backoff_steps,
+            on_single_item_oom=on_single_item_oom,
+            snapshot_split_meta=snapshot_split_meta,
+            on_split_merge=on_split_merge,
+            is_oom_fn=is_cuda_oom_error,
+        )
+
+    def _relax_batch_recovering(
+        self,
+        atoms_list: list[Atoms],
+        *,
+        steps: int | None,
+        same_batch_retry: bool,
+        scaler_backoff_steps: int = 0,
+    ) -> list[tuple[float, Atoms]]:
+        def _raise_single_structure(
+            _item: Atoms, oom_msg: str, report: str
+        ) -> list[tuple[float, Atoms]]:
+            raise SCGORuntimeError(
+                "TorchSim ran out of GPU memory while relaxing one structure "
+                f"({oom_msg}). {report}."
+            ) from None
+
+        def _snapshot_meta(expected_len: int) -> tuple[int, list[int], list[bool]]:
+            return (
+                expected_len,
+                list(self.last_batch_relax_steps),
+                list(self.last_batch_converged),
+            )
+
+        def _merge_meta(
+            left_meta: tuple[int, list[int], list[bool]],
+            right_meta: tuple[int, list[int], list[bool]],
+        ) -> None:
+            left_n, left_steps, left_conv = left_meta
+            right_n, right_steps, right_conv = right_meta
+            if (
+                left_n > 0
+                and right_n > 0
+                and len(left_steps) == left_n
+                and len(right_steps) == right_n
+            ):
+                self.last_batch_relax_steps = left_steps + right_steps
+            else:
+                self.last_batch_relax_steps = []
+            if (
+                left_n > 0
+                and right_n > 0
+                and len(left_conv) == left_n
+                and len(right_conv) == right_n
+            ):
+                self.last_batch_converged = left_conv + right_conv
+            else:
+                self.last_batch_converged = []
+
+        eff_steps = steps if steps is not None else self.max_steps
+        active_kind = "static" if eff_steps == 0 else "relax"
+        return self._run_items_recovering_oom(
+            atoms_list,
+            run_once_fn=lambda batch: self._relax_batch_once(batch, steps=steps),
+            item_noun="structures",
+            same_batch_retry=same_batch_retry,
+            scaler_backoff_steps=scaler_backoff_steps,
+            scaler_kind=active_kind,
+            on_single_item_oom=_raise_single_structure,
+            snapshot_split_meta=_snapshot_meta,
+            on_split_merge=_merge_meta,
+        )
+
+    def _prepare_batch_atoms(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        always_state: bool = False,
+        include_constraints: bool = True,
+        allow_point_group: bool = True,
+    ) -> tuple[list[Atoms], Any]:
+        """Prepare ASE atoms for TorchSim (constraints + FairChem extras)."""
+        use_pg = (
+            include_constraints
+            and allow_point_group
+            and self.target_point_group is not None
+            and not self.surface_mode
+        )
+        atoms_seq = [copy_atoms(a) for a in atoms_list] if use_pg else list(atoms_list)
+
+        if include_constraints and not use_pg and any(a.constraints for a in atoms_seq):
+            from scgo.symmetry.constraints import PointGroupProjection
+
+            if any(
+                isinstance(c, PointGroupProjection)
+                for a in atoms_seq
+                for c in a.constraints
+            ):
+                raise SCGOValidationError(
+                    "Attached PointGroupProjection constraint cannot be enforced "
+                    "by TorchSim when target_point_group is unset, "
+                    "surface_mode=True, or point-group projection is disabled."
+                )
+
+        dev: Any = self.device
+        dt: Any = self.dtype
+        ts_fix = None
+        if include_constraints:
+            from scgo.calculators.torchsim_constraints import (
+                build_torchsim_fixatoms_from_ase_batch,
+            )
+
+            ts_fix = build_torchsim_fixatoms_from_ase_batch(atoms_seq, dev)
+        has_bond_constraints = include_constraints and any(
+            isinstance(c, ASEFixBondLengths) for a in atoms_seq for c in a.constraints
+        )
+        ts_bond = None
+        ts_pg = None
+        if has_bond_constraints or use_pg:
+            from scgo.calculators.torchsim_constraints import (
+                build_torchsim_fixbondlengths_from_ase_batch,
+                build_torchsim_point_group_from_ase_batch,
+            )
+
+            if has_bond_constraints:
+                fixed_indices = (
+                    getattr(ts_fix, "atom_idx", None) if ts_fix is not None else None
+                )
+                ts_bond = build_torchsim_fixbondlengths_from_ase_batch(
+                    atoms_seq, dev, fixed_atom_indices=fixed_indices
+                )
+            if use_pg:
+                from scgo.system_types.composition import as_adsorbate_definition
+
+                ts_pg = build_torchsim_point_group_from_ase_batch(
+                    atoms_seq,
+                    self.target_point_group,
+                    tol=float(self.symmetry_tol),
+                    device=dev,
+                    dtype=dt,
+                    n_slab=int(self.n_slab),
+                    adsorbate_definition=as_adsorbate_definition(
+                        self.adsorbate_definition
+                    ),
+                )
+        batch_constraints: list[Any] = [
+            c for c in (ts_fix, ts_bond, ts_pg) if c is not None
+        ]
+        fairchem_extras = self._build_fairchem_charge_spin_extras(atoms_seq)
+        system_in: Any
+        if always_state or batch_constraints or fairchem_extras is not None:
+            system_in = self._ts.initialize_state(atoms_seq, dev, dt)
+            if batch_constraints:
+                system_in.constraints = batch_constraints
+            if fairchem_extras is not None:
+                charges, spins = fairchem_extras
+                system_in.system_extras["charge"] = charges
+                system_in.system_extras["spin"] = spins
         else:
             system_in = atoms_seq
-        return atoms_seq, reference_atoms, system_in
+        return atoms_seq, system_in
 
     def _results_from_static_props(
         self,
         props: Sequence[dict[str, Any]],
         *,
         atoms_seq: Sequence[Atoms],
-        reference_atoms: Sequence[Atoms],
+        fixed_indices_per_sys: Sequence[Sequence[int]],
     ) -> list[tuple[float, Atoms]]:
         """Map ``ts.static`` property dicts onto ASE ``(energy, atoms)`` results."""
-        if len(props) != len(reference_atoms):
+        if len(props) != len(atoms_seq):
             raise SCGORuntimeError(
                 "TorchSim static returned mismatched counts for atoms and energies"
             )
 
-        self.last_batch_relax_steps = [0] * len(reference_atoms)
+        self.last_batch_relax_steps = [0] * len(atoms_seq)
+        self.last_batch_converged = []
         results: list[tuple[float, Atoms]] = []
         for idx, prop in enumerate(props):
             energy_t = prop.get("potential_energy")
@@ -1008,30 +752,34 @@ class TorchSimBatchRelaxer:
                     "TorchSim static did not return potential_energy"
                 )
             energy = float(energy_t.detach().cpu().reshape(-1)[0])
-
-            # Isolate nested info so raw_score writes cannot corrupt caller atoms
-            # (ASE Atoms.copy() shares key_value_pairs dicts).
             out = copy_atoms(atoms_seq[idx])
-            if self._uses_metatomic_model():
-                _restore_ase_cell_from_reference(out, reference_atoms[idx])
-
             forces_t = prop.get("forces")
-            if forces_t is not None:
-                forces = np.asarray(forces_t.detach().cpu().numpy(), dtype=np.float64)
-                if forces.shape[0] != len(out):
-                    raise SCGORuntimeError(
-                        f"Forces shape mismatch for structure {idx}: "
-                        f"expected {len(out)} atoms, got {forces.shape[0]}"
-                    )
-                out.arrays["forces"] = forces
-            elif "forces" in out.arrays or out.calc is not None:
-                ensure_float64_forces(out)
-
-            set_tags(
+            forces = (
+                np.asarray(forces_t.detach().cpu().numpy(), dtype=np.float64)
+                if forces_t is not None
+                else None
+            )
+            final_fmax: float | None = None
+            if forces is not None:
+                fixed_idx = fixed_indices_per_sys[idx]
+                if len(forces) > 0 and fixed_idx:
+                    mobile_mask = np.ones(len(forces), dtype=bool)
+                    mobile_mask[list(fixed_idx)] = False
+                    mobile_forces = forces[mobile_mask]
+                else:
+                    mobile_forces = forces
+                final_fmax = (
+                    float(np.linalg.norm(mobile_forces, axis=1).max())
+                    if len(mobile_forces) > 0
+                    else 0.0
+                )
+            _finalize_torchsim_atoms(
                 out,
-                potential_energy=energy,
-                raw_score=-energy,
+                atoms_seq[idx],
+                energy,
+                forces=forces,
                 relaxation_steps=0,
+                final_fmax=final_fmax,
             )
             results.append((energy, out))
         return results
@@ -1040,142 +788,564 @@ class TorchSimBatchRelaxer:
         self,
         atoms_list: Sequence[Atoms],
     ) -> list[tuple[float, Atoms]]:
-        """True single-point PES eval via ``ts.static`` (no FIRE / no max_steps warn).
-
-        Used for NEB/TS force evaluations and endpoint energies. Unlike
-        ``optimize(max_steps=0)``, positions are not updated and forces match the
-        input geometry (ASE calculator semantics).
-        """
-        atoms_seq, reference_atoms, system_in = self._prepare_batch_atoms(atoms_list)
+        """True single-point PES eval via ``ts.static``."""
+        static_arg = self._static_batcher if self._static_batcher is not None else False
+        atoms_seq, system_in = self._prepare_batch_atoms(
+            atoms_list, always_state=False, include_constraints=False
+        )
+        fixed_indices_per_sys = [sorted(extract_fixatoms_indices(a)) for a in atoms_seq]
         logger.debug("Running TorchSim single-point evaluation via static()")
-        # Persistent BinningAutoBatcher when native batching was enabled; else False.
-        static_batcher = getattr(self, "_static_batcher", None)
-        static_arg = static_batcher if static_batcher is not None else False
 
-        def _static_once():
+        def _static_once(state_arg: Any = system_in):
+            self._maybe_calibrate_batcher_vram(
+                static_arg,
+                atoms_seq,
+                self.model,
+                probe_cap=self._autobatcher_probe_cap(),
+                prebuilt_state=state_arg if hasattr(state_arg, "n_groups") else None,
+            )
             return self._ts.static(  # type: ignore[call-arg]
-                system=system_in,
-                model=self.model,
-                autobatcher=static_arg,
+                system=state_arg, model=self.model, autobatcher=static_arg
             )
 
-        props = self._run_with_max_metric_retry(
-            "single-point",
-            _static_once,
-            oom_msg=(
-                "TorchSim ran out of GPU memory during a NEB single-point force "
-                "evaluation (ts.static). Reduce expected_max_atoms / "
-                "max_atoms_to_try or the batch size."
-            ),
-            retry_oom_msg=(
-                "TorchSim ran out of GPU memory during a NEB single-point "
-                "force evaluation after re-probing the autobatcher. Reduce "
-                "expected_max_atoms / max_atoms_to_try or the batch size."
-            ),
-            max_metric_warning=(
-                "Cached/sticky max_memory_scaler too tight for this single-point "
-                "batch (%s); resetting batchers and re-probing GPU memory"
-            ),
-        )
-        return self._results_from_static_props(
-            props, atoms_seq=atoms_seq, reference_atoms=reference_atoms
-        )
+        try:
+            props = self._run_with_max_metric_retry(
+                "single-point",
+                _static_once,
+                max_metric_warning=(
+                    "Cached/sticky max_memory_scaler too tight for this single-point "
+                    "batch (%s); resetting batchers and re-probing GPU memory"
+                ),
+            )
+            return self._results_from_static_props(
+                props,
+                atoms_seq=atoms_seq,
+                fixed_indices_per_sys=fixed_indices_per_sys,
+            )
+        finally:
+            evict_batcher_cached_states(
+                self._optimize_batcher, self._static_batcher, static_arg
+            )
 
     def _run_with_max_metric_retry(
         self,
         kind: str,
         fn: Any,
         *,
-        oom_msg: str,
-        retry_oom_msg: str,
         max_metric_warning: str,
+        batcher_override: Any = None,
+        probe_cap_override: int | None = None,
     ) -> Any:
-        """Run ``fn``; on sticky max_metric, reprobe once. Map CUDA OOM to SCGORuntimeError."""
+        def _on_complete(captured: list[str]) -> None:
+            self._maybe_announce_autobatcher(
+                kind,
+                captured,
+                batcher_override=batcher_override,
+                probe_cap_override=probe_cap_override,
+            )
+
         try:
-            return self._call_torchsim_quiet(kind, fn)
-        except (ValueError, torch.cuda.OutOfMemoryError, RuntimeError) as exc:
-            if isinstance(exc, ValueError) and self._is_max_metric_value_error(exc):
-                logger.warning(max_metric_warning, exc)
-                self._reset_and_reprobe()
-                try:
-                    return self._call_torchsim_quiet(kind, fn)
-                except (torch.cuda.OutOfMemoryError, RuntimeError) as retry_exc:
-                    if self._is_cuda_oom_error(retry_exc):
-                        cleanup_torch_cuda(logger=logger)
-                        raise SCGORuntimeError(retry_oom_msg) from retry_exc
-                    raise
-            if self._is_cuda_oom_error(exc):
-                cleanup_torch_cuda(logger=logger)
-                raise SCGORuntimeError(oom_msg) from exc
-            raise
+            return call_torchsim_quiet(fn, on_complete=_on_complete)
+        except ValueError as exc:
+            if not self._is_max_metric_value_error(exc):
+                raise
+            logger.warning(max_metric_warning, exc)
+            self._reset_and_reprobe(extra_batcher=batcher_override)
+            return call_torchsim_quiet(fn, on_complete=_on_complete)
 
     @staticmethod
     def _is_max_metric_value_error(exc: BaseException) -> bool:
-        """True for torch-sim's sticky-scaler overflow (``"max_metric"`` ValueError)."""
         return isinstance(exc, ValueError) and "max_metric" in str(exc)
 
-    @staticmethod
-    def _is_cuda_oom_error(exc: BaseException) -> bool:
-        """True for a genuine GPU OOM."""
-        return is_cuda_oom_error(exc)
-
     def _autobatcher_probe_cap(self) -> int:
-        """Atom count cap passed to the native InFlight/Binning probe."""
-        return int(self.max_atoms_to_try or self.expected_max_atoms or 50_000)
+        return int(
+            self.max_atoms_to_try
+            or self.expected_max_atoms
+            or self._workload_probe_cap
+            or DEFAULT_AUTOBATCHER_PROBE_CAP_ATOMS
+        )
 
-    def _call_torchsim_quiet(self, kind: str, fn: Any) -> Any:
-        """Run ``fn`` while suppressing torch-sim Model Memory Estimation prints.
+    def ensure_workload_probe_cap(self, workload_atoms: int) -> None:
+        """Align unpinned batcher probe caps to the active campaign workload size."""
+        if self.max_atoms_to_try is not None or self.expected_max_atoms is not None:
+            return
+        w_atoms = max(1, int(workload_atoms))
+        prev = self._workload_probe_cap
+        if prev is not None and w_atoms <= int(prev):
+            return
+        self._workload_probe_cap = w_atoms
+        for batcher in (self._optimize_batcher, self._static_batcher):
+            if batcher is not None and not isinstance(batcher, bool):
+                if hasattr(batcher, "max_atoms_to_try"):
+                    batcher.max_atoms_to_try = w_atoms
+                if (
+                    prev is not None
+                    and self.max_memory_scaler is None
+                    and getattr(batcher, "max_memory_scaler", None) is not None
+                ):
+                    clear_batcher_scaler(batcher)
+                    self._announced_autobatcher_kinds.clear()
 
-        Emits one INFO summary the first time the corresponding native batcher
-        gains a ``max_memory_scaler``. Captured probe lines are re-logged at DEBUG.
-        """
-        captured: list[str] = []
-        with suppress_matching_stdout(_MODEL_MEMORY_ESTIMATION, captured=captured):
-            result = fn()
-        self._maybe_announce_autobatcher(kind, captured)
-        drain_inductor_filelock_summary(logger)
-        return result
+    def _backoff_batcher_scalers(
+        self,
+        factor: float = OOM_SCALER_BACKOFF_FACTOR,
+        *,
+        kind: str | None = None,
+    ) -> bool:
+        """Step down auto-calibrated batcher scalers after a runtime OOM."""
+        if self.max_memory_scaler is not None:
+            return False
+        backed_off = False
+        f_val = float(
+            np.clip(
+                factor, OOM_SCALER_BACKOFF_MIN_FACTOR, OOM_SCALER_BACKOFF_MAX_FACTOR
+            )
+        )
+        if kind in (None, "neb") and self._neb_vram_state.step_down(f_val):
+            backed_off = True
 
-    def _maybe_announce_autobatcher(self, kind: str, captured: list[str]) -> None:
-        """Log a one-line autobatcher summary once per kind/scaler generation."""
+        batchers_to_backoff: list[Any] = []
+        if kind in (None, "relax"):
+            batchers_to_backoff.append(self._optimize_batcher)
+            runner_b = self._runner_kwargs.get("autobatcher")
+            if runner_b is not None and runner_b is not self._optimize_batcher:
+                batchers_to_backoff.append(runner_b)
+        if kind in (None, "static"):
+            batchers_to_backoff.append(self._static_batcher)
+
+        for batcher in batchers_to_backoff:
+            if batcher is None or isinstance(batcher, bool):
+                continue
+            scaler = getattr(batcher, "max_memory_scaler", None)
+            if scaler is not None:
+                b_floor = getattr(batcher, "_scgo_min_group_scaler", None)
+                reduced = step_down_scaler(float(scaler), b_floor, f_val)
+                if reduced is not None:
+                    cast(Any, batcher).max_memory_scaler = reduced
+                    cast(Any, batcher)._scgo_vram_clamped_groups = None
+                    backed_off = True
+        return backed_off
+
+    def _maybe_calibrate_batcher_vram(
+        self,
+        batcher: Any,
+        system_in: Any,
+        model: Any,
+        *,
+        probe_cap: int,
+        prebuilt_state: Any | None = None,
+    ) -> None:
+        """Seed ``batcher.max_memory_scaler`` to ~``target_vram_fraction`` of free CUDA VRAM."""
+        if batcher is None or isinstance(batcher, bool):
+            return
+        if not is_cuda_device(self.device) or not torch.cuda.is_available():
+            return
+        batcher_types = tuple(
+            t
+            for t in (
+                getattr(self._ts, "InFlightAutoBatcher", None),
+                getattr(self._ts, "BinningAutoBatcher", None),
+            )
+            if isinstance(t, type)
+        )
+        if not batcher_types or not isinstance(batcher, batcher_types):
+            return
+        mem_scales = str(
+            getattr(batcher, "memory_scales_with", self.memory_scales_with)
+        )
+        eff_cutoff = float(getattr(batcher, "cutoff", self.cutoff))
+        existing_scaler = getattr(batcher, "max_memory_scaler", None)
+        if existing_scaler is not None:
+            clamped_groups = getattr(batcher, "_scgo_vram_clamped_groups", None)
+            needs_reprobe = clamped_groups is not None and count_incoming_groups(
+                system_in
+            ) > int(clamped_groups)
+            if not needs_reprobe:
+                incoming_max = max_incoming_group_scaler(
+                    self._ts,
+                    self.dtype,
+                    system_in,
+                    memory_scales_with=mem_scales,
+                    cutoff=eff_cutoff,
+                )
+                if incoming_max is not None and incoming_max > float(existing_scaler):
+                    needs_reprobe = True
+                    if self.max_memory_scaler is not None and incoming_max > float(
+                        self.max_memory_scaler
+                    ):
+                        logger.warning(
+                            "Incoming group metric (%.4g) exceeds pinned "
+                            "max_memory_scaler (%.4g); clearing pin and re-probing VRAM",
+                            float(incoming_max),
+                            float(self.max_memory_scaler),
+                        )
+                        self.max_memory_scaler = None
+            if not needs_reprobe:
+                return
+            cast(Any, batcher).max_memory_scaler = None
+        cal_target = prebuilt_state if prebuilt_state is not None else system_in
+        calibrated, clamped_at, min_group_scaler = calibrate_vram_with_meta(
+            self._ts,
+            self.device,
+            self.dtype,
+            cal_target,
+            model,
+            probe_cap=probe_cap,
+            memory_scales_with=mem_scales,
+            cutoff=eff_cutoff,
+            max_memory_padding=self.max_memory_padding,
+            target_vram_fraction=self.target_vram_fraction,
+        )
+        if calibrated is not None and calibrated > 0:
+            cast(Any, batcher).max_memory_scaler = float(calibrated)
+            cast(Any, batcher)._scgo_vram_clamped_groups = clamped_at
+            cast(Any, batcher)._scgo_min_group_scaler = min_group_scaler
+        elif min_group_scaler is not None and min_group_scaler > 0:
+            cast(Any, batcher).max_memory_scaler = float(min_group_scaler)
+            cast(Any, batcher)._scgo_vram_clamped_groups = None
+            cast(Any, batcher)._scgo_min_group_scaler = float(min_group_scaler)
+
+    def _maybe_announce_autobatcher(
+        self,
+        kind: str,
+        captured: list[str],
+        *,
+        batcher_override: Any = None,
+        probe_cap_override: int | None = None,
+    ) -> None:
         if captured and logger.isEnabledFor(logging.DEBUG):
             for line in captured:
                 logger.debug("%s", line.rstrip("\n"))
-
-        batcher_attr = "_optimize_batcher" if kind == "relax" else "_static_batcher"
-        batcher = getattr(self, batcher_attr, None)
-        if batcher is None:
+        batcher = (
+            batcher_override
+            if batcher_override is not None
+            else (self._optimize_batcher if kind == "relax" else self._static_batcher)
+        )
+        if batcher is None or isinstance(batcher, bool):
             return
         scaler = getattr(batcher, "max_memory_scaler", None)
-        announced = self.__dict__.setdefault("_announced_autobatcher_kinds", set())
-        if scaler is None or kind in announced:
+        if scaler is None or kind in self._announced_autobatcher_kinds:
             return
-        announced.add(kind)
+        self._announced_autobatcher_kinds.add(kind)
         logger.info(
             "TorchSim autobatcher (%s): estimated max_memory_scaler=%.4g "
             "(probe cap %d atoms)",
             kind,
             float(scaler),
-            self._autobatcher_probe_cap(),
+            int(
+                probe_cap_override
+                if probe_cap_override is not None
+                else self._autobatcher_probe_cap()
+            ),
         )
 
-    def _reset_and_reprobe(self) -> None:
-        """Drop the sticky native-batcher scalers and re-probe on the next call.
-
-        The native InFlight/Binning ``max_memory_scaler`` is estimated once (on the
-        first workload) and then stays sticky. A later batch whose
-        ``n_atoms_x_density`` metric exceeds the cached scaler raises a hard
-        ``ValueError`` ("... > max_metric ...") instead of being re-binned. Resetting
-        the scalers to ``None`` makes torch-sim re-estimate memory rather than crash.
-        The allocator is also freed so the re-probe starts on a clean GPU.
-        """
+    def _reset_and_reprobe(self, extra_batcher: Any = None) -> None:
+        """Drop sticky native-batcher scalers, evict cached GPU states, and re-probe."""
         self.max_memory_scaler = None
-        for batcher_attr in ("_optimize_batcher", "_static_batcher"):
-            batcher = getattr(self, batcher_attr, None)
-            if batcher is not None:
-                batcher.max_memory_scaler = None
-        self.__dict__.setdefault("_announced_autobatcher_kinds", set()).clear()
-        cleanup_torch_cuda(logger=logger)
+        self._neb_vram_state.reset()
+        runner_b = self._runner_kwargs.get("autobatcher")
+        batchers_to_reset = (
+            self._optimize_batcher,
+            self._static_batcher,
+            runner_b,
+            extra_batcher,
+        )
+        evict_batcher_cached_states(*batchers_to_reset)
+        clear_batcher_scaler(*batchers_to_reset)
+        self._announced_autobatcher_kinds.clear()
+        self._release_device_vram()
+
+    def _run_optimize_with_step_counting(
+        self,
+        atoms_seq: list[Atoms],
+        system_in: Any,
+        runner_kwargs: dict[str, Any],
+    ) -> Any:
+        """Run ``ts.optimize`` with per-system step counting and max-metric retry."""
+        optimizer_arg: Any = self.optimizer
+        prebuilt_state: Any | None = (
+            system_in if hasattr(system_in, "n_groups") else None
+        )
+        can_count_steps = (
+            self._ts.optimize is self._real_ts_optimize
+            and self.optimizer in self._optim_registry
+        )
+        needs_state_extras = self._ts.optimize is self._real_ts_optimize and (
+            can_count_steps or self._custom_convergence_fn
+        )
+        if needs_state_extras:
+            if not hasattr(system_in, "system_extras"):
+                system_in = self._ts.initialize_state(
+                    atoms_seq, cast(Any, self.device), cast(Any, self.dtype)
+                )
+            prebuilt_state = system_in
+        if can_count_steps:
+            init_fn, step_fn = self._optim_registry[self.optimizer]
+
+            def _counted_step(state: Any, model: Any, **kw: Any) -> Any:
+                out = step_fn(state=state, model=model, **kw)
+                counts = out.system_extras.get("scgo_relax_steps")
+                if counts is not None:
+                    out.system_extras["scgo_relax_steps"] = counts + 1
+                return out
+
+            optimizer_arg = (init_fn, _counted_step)
+
+        effective_runner_kwargs = dict(runner_kwargs)
+        raw_conv_fn = effective_runner_kwargs.get("convergence_fn")
+        if self._custom_convergence_fn and callable(raw_conv_fn):
+            orig_conv_fn = raw_conv_fn
+
+            def _capturing_conv(*args: Any, **kw: Any) -> Any:
+                res = orig_conv_fn(*args, **kw)
+                vals = (
+                    res.detach().cpu().reshape(-1).tolist()
+                    if hasattr(res, "detach")
+                    else list(res)
+                )
+                state_arg = args[0] if args else kw.get("state")
+                extras = getattr(state_arg, "system_extras", None)
+                orig_idx = (
+                    extras.get("scgo_orig_idx") if isinstance(extras, dict) else None
+                )
+                if (
+                    orig_idx is not None
+                    and self._captured_custom_convergence is not None
+                ):
+                    idxs = (
+                        orig_idx.detach().cpu().reshape(-1).tolist()
+                        if hasattr(orig_idx, "detach")
+                        else list(orig_idx)
+                    )
+                    if len(idxs) == len(vals):
+                        for idx_i, flag in zip(idxs, vals, strict=True):
+                            pos = int(idx_i)
+                            if 0 <= pos < len(self._captured_custom_convergence):
+                                self._captured_custom_convergence[pos] = bool(flag)
+                elif len(vals) == len(atoms_seq):
+                    self._captured_custom_convergence = [bool(v) for v in vals]
+                if len(vals) == len(atoms_seq):
+                    if len(args) >= 2:
+                        self._last_custom_convergence_energy = args[1]
+                    elif "last_energy" in kw:
+                        self._last_custom_convergence_energy = kw["last_energy"]
+                return res
+
+            effective_runner_kwargs["convergence_fn"] = _capturing_conv
+
+        def _optimize_once(state_arg: Any = system_in) -> Any:
+            self._captured_custom_convergence = (
+                [None] * len(atoms_seq) if self._custom_convergence_fn else None
+            )
+            self._last_custom_convergence_energy = None
+            if hasattr(state_arg, "system_extras"):
+                if can_count_steps:
+                    state_arg.system_extras["scgo_relax_steps"] = torch.zeros(
+                        len(atoms_seq), dtype=torch.long, device=self.device
+                    )
+                if self._custom_convergence_fn:
+                    state_arg.system_extras["scgo_orig_idx"] = torch.arange(
+                        len(atoms_seq), dtype=torch.long, device=self.device
+                    )
+            self._maybe_calibrate_batcher_vram(
+                effective_runner_kwargs.get("autobatcher"),
+                atoms_seq,
+                self.model,
+                probe_cap=self._autobatcher_probe_cap(),
+                prebuilt_state=prebuilt_state,
+            )
+            return self._ts.optimize(  # type: ignore[call-arg]
+                system=state_arg,
+                model=self.model,
+                optimizer=optimizer_arg,
+                **effective_runner_kwargs,
+            )
+
+        custom_batcher = runner_kwargs.get("autobatcher")
+        try:
+            return self._run_with_max_metric_retry(
+                "relax",
+                _optimize_once,
+                max_metric_warning=(
+                    "Cached/sticky max_memory_scaler too tight for this batch (%s); "
+                    "resetting batchers and re-probing GPU memory"
+                ),
+                batcher_override=(
+                    None if isinstance(custom_batcher, bool) else custom_batcher
+                ),
+            )
+        finally:
+            evict_batcher_cached_states(
+                self._optimize_batcher, self._static_batcher, custom_batcher
+            )
+
+    def _evaluate_batch_convergence(
+        self,
+        state: Any,
+        relaxed_atoms: Sequence[Atoms],
+        energies: Sequence[float],
+        fmax_list: Sequence[float | None],
+        runner_kwargs: dict[str, Any],
+    ) -> list[bool | None]:
+        """Compute per-system convergence flags, rejecting non-finite states."""
+        converged: list[bool | None] = [None] * len(relaxed_atoms)
+        if not self._custom_convergence_fn and self.force_tol is not None:
+            tol_f = float(self.force_tol)
+            converged = [
+                None if fmax_i is None else (math.isfinite(fmax_i) and fmax_i < tol_f)
+                for fmax_i in fmax_list
+            ]
+        elif self._custom_convergence_fn and callable(
+            conv_fn := runner_kwargs.get("convergence_fn")
+        ):
+            captured = getattr(self, "_captured_custom_convergence", None)
+            if (
+                captured is not None
+                and len(captured) == len(relaxed_atoms)
+                and None not in captured
+            ):
+                converged = [bool(v) for v in captured]
+            else:
+                try:
+                    raw_conv = conv_fn(
+                        state, getattr(self, "_last_custom_convergence_energy", None)
+                    )
+                    vals = (
+                        raw_conv.detach().cpu().reshape(-1).tolist()
+                        if hasattr(raw_conv, "detach")
+                        else list(raw_conv)
+                    )
+                    if len(vals) == len(relaxed_atoms):
+                        converged = [bool(v) for v in vals]
+                except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
+                    logger.warning("Custom convergence_fn evaluation failed: %s", exc)
+
+        return [
+            False
+            if (
+                flag is True
+                and not (
+                    math.isfinite(energy_i)
+                    and bool(np.all(np.isfinite(relaxed_i.get_positions())))
+                )
+            )
+            else flag
+            for flag, energy_i, relaxed_i in zip(
+                converged, energies, relaxed_atoms, strict=True
+            )
+        ]
+
+    def _unpack_relaxed_state(
+        self,
+        state: Any,
+        atoms_seq: Sequence[Atoms],
+        *,
+        runner_kwargs: dict[str, Any],
+        max_steps_now: int,
+    ) -> list[tuple[float, Atoms]]:
+        """Unpack energies, forces, convergence, and finalized Atoms from a state."""
+        steps_per_sys = _per_system_steps_from_optimize_state(state, len(atoms_seq))
+        self.last_batch_relax_steps = (
+            list(steps_per_sys) if steps_per_sys is not None else []
+        )
+
+        energies_tensor = getattr(state, "energy", None)
+        if energies_tensor is None:
+            raise SCGORuntimeError(
+                "TorchSim optimize did not return energy information"
+            )
+        energies = [
+            float(v) for v in energies_tensor.detach().cpu().reshape(-1).tolist()
+        ]
+        relaxed_atoms = state.to_atoms()
+        if len(relaxed_atoms) != len(energies):
+            raise SCGORuntimeError(
+                "TorchSim returned mismatched counts for atoms and energies"
+            )
+
+        forces_tensor = getattr(state, "forces", None)
+        forces_list: list[np.ndarray] | None = None
+        if forces_tensor is not None:
+            forces_np = forces_tensor.detach().cpu().numpy()
+            forces_list, offset = [], 0
+            for atoms in relaxed_atoms:
+                forces_list.append(forces_np[offset : offset + len(atoms)])
+                offset += len(atoms)
+            if offset != forces_np.shape[0]:
+                raise SCGORuntimeError(
+                    f"Forces shape mismatch: expected {offset} total atoms, "
+                    f"got {forces_np.shape[0]} forces"
+                )
+
+        fmax_list: list[float | None] = (
+            [
+                float(np.linalg.norm(f, axis=1).max()) if len(f) > 0 else 0.0
+                for f in forces_list
+            ]
+            if forces_list is not None
+            else [None] * len(relaxed_atoms)
+        )
+        converged_list = self._evaluate_batch_convergence(
+            state, relaxed_atoms, energies, fmax_list, runner_kwargs
+        )
+        self.last_batch_converged = (
+            [bool(c) for c in converged_list]
+            if converged_list and None not in converged_list
+            else []
+        )
+
+        if logger.isEnabledFor(logging.DEBUG):
+            n_unconv = converged_list.count(False)
+            if n_unconv > 0:
+                unconv_fmax = [
+                    f
+                    for f, c in zip(fmax_list, converged_list, strict=True)
+                    if c is False and f is not None
+                ]
+                worst_fmax = (
+                    max(unconv_fmax)
+                    if unconv_fmax and all(math.isfinite(f) for f in unconv_fmax)
+                    else float("nan")
+                )
+                logger.debug(
+                    "TorchSim relax_batch: %d/%d structures did not %s "
+                    "within max_steps=%d (worst fmax=%.4g)",
+                    n_unconv,
+                    len(relaxed_atoms),
+                    f"reach force_tol={float(self.force_tol):g}"
+                    if self.force_tol is not None
+                    else "converge",
+                    max_steps_now,
+                    worst_fmax,
+                )
+            elif steps_per_sys is not None:
+                logger.debug(
+                    "TorchSim relax_batch: %d structures, steps_taken=%s (max_steps=%d)",
+                    len(atoms_seq),
+                    steps_per_sys,
+                    max_steps_now,
+                )
+
+        return [
+            (
+                energy,
+                _finalize_torchsim_atoms(
+                    relaxed,
+                    atoms_seq[idx],
+                    energy,
+                    forces=forces_list[idx] if forces_list is not None else None,
+                    relaxation_steps=(
+                        steps_per_sys[idx] if steps_per_sys is not None else None
+                    ),
+                    final_fmax=fmax_list[idx],
+                    relax_converged=converged_list[idx],
+                    reattach_metadata=True,
+                ),
+            )
+            for idx, (energy, relaxed) in enumerate(
+                zip(energies, relaxed_atoms, strict=True)
+            )
+        ]
 
     def _relax_batch_once(
         self,
@@ -1184,141 +1354,125 @@ class TorchSimBatchRelaxer:
         steps: int | None,
     ) -> list[tuple[float, Atoms]]:
         runner_kwargs = self._runner_kwargs.copy()
-        # Resolve ``max_steps`` at call time so a post-construction
-        # ``relaxer.max_steps = N`` (GA ``niter_local_relaxation``) is honoured.
-        max_steps_now = steps if steps is not None else self.max_steps
-        if max_steps_now is not None:
-            runner_kwargs["max_steps"] = max_steps_now
-
-        # `steps=0` is single-point mode (NEB/TS force evals and endpoint energies).
-        # Use ts.static: optimize(max_steps=0) still takes one FIRE step, displaces
-        # atoms, returns forces at the wrong geometry, and emits
-        # "All systems have reached the maximum number of steps: 0".
+        if not self._custom_convergence_fn:
+            if self.force_tol is not None:
+                if (
+                    self.force_tol != self._cached_force_tol
+                    or "convergence_fn" not in self._runner_kwargs
+                ):
+                    self._runner_kwargs["convergence_fn"] = (
+                        self._ts.generate_force_convergence_fn(
+                            force_tol=self.force_tol,
+                            include_cell_forces=False,
+                        )
+                    )
+                    self._cached_force_tol = self.force_tol
+                runner_kwargs["convergence_fn"] = self._runner_kwargs["convergence_fn"]
+            else:
+                runner_kwargs.pop("convergence_fn", None)
+        max_steps_now = resolve_relax_max_steps(steps, self.max_steps)
+        runner_kwargs["max_steps"] = max_steps_now
         if max_steps_now == 0:
             return self._single_point_batch(atoms_list)
-
-        atoms_seq, reference_atoms, system_in = self._prepare_batch_atoms(atoms_list)
-
-        def _optimize_once():
-            return self._ts.optimize(  # type: ignore[call-arg]
-                system=system_in,
-                model=self.model,
-                optimizer=self.optimizer,
-                **runner_kwargs,
+        sbs = int(
+            runner_kwargs.get("steps_between_swaps", _DEFAULT_STEPS_BETWEEN_SWAPS)
+        )
+        if sbs <= 0 or max_steps_now % sbs != 0:
+            runner_kwargs["steps_between_swaps"] = (
+                1 if max_steps_now < sbs else math.gcd(max_steps_now, max(1, sbs))
             )
 
-        state = self._run_with_max_metric_retry(
-            "relax",
-            _optimize_once,
-            oom_msg=(
-                "TorchSim relaxation ran out of GPU memory during optimization. "
-                "The sticky max_memory_scaler may be too tight, or the batch is "
-                "larger than the GPU can hold: reduce expected_max_atoms / "
-                "max_atoms_to_try or the batch size."
-            ),
-            retry_oom_msg=(
-                "TorchSim relaxation ran out of GPU memory during "
-                "optimization after re-probing the autobatcher. The batch "
-                "is larger than the GPU can hold: reduce expected_max_atoms / "
-                "max_atoms_to_try or the batch size."
-            ),
-            max_metric_warning=(
-                "Cached/sticky max_memory_scaler too tight for this batch (%s); "
-                "resetting batchers and re-probing GPU memory"
-            ),
+        atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
+        state = self._run_optimize_with_step_counting(
+            atoms_seq, system_in, runner_kwargs
+        )
+        return self._unpack_relaxed_state(
+            state, atoms_seq, runner_kwargs=runner_kwargs, max_steps_now=max_steps_now
         )
 
-        batch_steps = _steps_taken_from_optimize_state(state)
-        self.last_batch_relax_steps = (
-            [batch_steps] * len(atoms_list) if batch_steps is not None else []
+    def relax_neb_bands(
+        self,
+        bands: Sequence[Sequence[Atoms]],
+        *,
+        fmax: float,
+        max_steps: int | Sequence[int],
+        spring_constant: float = DEFAULT_NEB_SPRING_CONSTANT,
+        climb: bool = False,
+        two_stage: Sequence[bool] | bool = False,
+        max_concurrent_bands: int | None = None,
+        max_batch_atoms: int | None = None,
+        n_slab: int | None = None,
+    ) -> list[NebBandRelaxOutput]:
+        """Optimize one or more NEB bands on GPU/CPU using native TorchSim NEB forces."""
+        return relax_neb_bands_for_relaxer(
+            self,
+            bands,
+            fmax=fmax,
+            max_steps=max_steps,
+            spring_constant=spring_constant,
+            climb=climb,
+            two_stage=two_stage,
+            max_concurrent_bands=max_concurrent_bands,
+            max_batch_atoms=max_batch_atoms,
+            n_slab=n_slab,
         )
-        if batch_steps is not None and logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "TorchSim relax_batch: %d structures, steps_taken=%d (max_steps=%s)",
-                len(atoms_list),
-                batch_steps,
-                max_steps_now,
+
+    def _is_model_kind(self, kind: str) -> bool:
+        detected = classify_torchsim_model(self.model)
+        if detected is not None:
+            return detected == kind
+        return canonical_model_kind(self.model_kind or "mace") == kind
+
+    def _build_fairchem_charge_spin_extras(
+        self, atoms_seq: Sequence[Atoms]
+    ) -> tuple[Any, Any] | None:
+        if not atoms_seq or not self._is_model_kind("fairchem"):
+            return None
+        base_model = unwrap_torchsim_base_model(self.model)
+        task_raw = getattr(base_model, "task_name", None) or self.fairchem_task_name
+        task_str = str(getattr(task_raw, "value", task_raw) or "").strip().lower()
+        has_explicit = any(
+            at.info.get("charge") is not None or at.info.get("spin") is not None
+            for at in atoms_seq
+        )
+        if task_str != "omol" and not has_explicit:
+            return None
+        default_spin = 1 if task_str == "omol" else 0
+        charges, spins = (
+            torch.tensor(
+                [
+                    default if at.info.get(key) is None else int(at.info[key])
+                    for at in atoms_seq
+                ],
+                dtype=torch.long,
+                device=self.device,
             )
-
-        energies_tensor = getattr(state, "energy", None)
-        if energies_tensor is None:
-            raise SCGORuntimeError(
-                "TorchSim optimize did not return energy information"
-            )
-
-        energies = [float(val) for val in energies_tensor.detach().cpu().tolist()]
-
-        forces_tensor = getattr(state, "forces", None)
-        forces_list = None
-
-        relaxed_atoms = state.to_atoms()
-        if len(relaxed_atoms) != len(energies):
-            raise SCGORuntimeError(
-                "TorchSim returned mismatched counts for atoms and energies",
-            )
-
-        if forces_tensor is not None:
-            forces_np = forces_tensor.detach().cpu().numpy()  # Shape: (total_atoms, 3)
-            # Split forces by number of atoms per structure
-            forces_list = []
-            offset = 0
-            for atoms in relaxed_atoms:
-                n_atoms = len(atoms)
-                struct_forces = forces_np[offset : offset + n_atoms]  # (n_atoms, 3)
-                forces_list.append(struct_forces)
-                offset += n_atoms
-
-            if offset != forces_np.shape[0]:
-                raise SCGORuntimeError(
-                    f"Forces shape mismatch: expected {offset} total atoms, "
-                    f"got {forces_np.shape[0]} forces"
-                )
-
-        results: list[tuple[float, Atoms]] = []
-        for idx, (energy, relaxed) in enumerate(
-            zip(energies, relaxed_atoms, strict=True)
-        ):
-            if self._uses_metatomic_model():
-                _restore_ase_cell_from_reference(relaxed, reference_atoms[idx])
-            # ``state.to_atoms()`` drops tags/constraints/info; restore them from
-            # the input so optimize and static share one output contract.
-            _reattach_input_metadata(relaxed, reference_atoms[idx])
-            if forces_list is not None:
-                relaxed.arrays["forces"] = np.asarray(
-                    forces_list[idx], dtype=np.float64
-                )
-            elif "forces" in relaxed.arrays or relaxed.calc is not None:
-                ensure_float64_forces(relaxed)
-
-            set_tags(
-                relaxed,
-                potential_energy=energy,
-                raw_score=-energy,
-            )
-            if batch_steps is not None:
-                set_tags(relaxed, relaxation_steps=batch_steps)
-            results.append((energy, relaxed))
-        return results
-
-    def _uses_metatomic_model(self) -> bool:
-        mk = str(self.model_kind or "mace").strip().lower()
-        return mk in ("upet", "metatomic")
+            for key, default in (("charge", 0), ("spin", default_spin))
+        )
+        return charges, spins
 
     def _sync_device_dtype_from_model(self) -> None:
-        """Align SimState device/dtype with the loaded TorchSim model.
-
-        MetatomicModel (UPET) chooses dtype from model capabilities and moves
-        weights to ``device``. Mismatched SimState dtypes raise in
-        ``MetatomicModel.forward``; syncing here keeps batched GPU relaxations
-        on the model device with autobatching.
-        """
-        model_device = getattr(self.model, "device", None)
-        if model_device is not None:
-            self.device = model_device
-        model_dtype = getattr(self.model, "dtype", None)
-        if model_dtype is not None:
-            self.dtype = model_dtype
-        if self._uses_metatomic_model():
+        for attr, explicit, eq_fn in (
+            ("device", self._explicit_device, devices_equivalent),
+            ("dtype", self._explicit_dtype, lambda a, b: a == b),
+        ):
+            model_val = getattr(self.model, attr, None)
+            if model_val is None:
+                continue
+            cur_val = getattr(self, attr)
+            if explicit and not eq_fn(cur_val, model_val):
+                logger.warning(
+                    "TorchSimBatchRelaxer %s=%s differs from model.%s=%s; "
+                    "using model %s %s",
+                    attr,
+                    cur_val,
+                    attr,
+                    model_val,
+                    attr,
+                    model_val,
+                )
+            setattr(self, attr, model_val)
+        if self._is_model_kind("upet"):
             logger.info(
                 "UPET/TorchSim model ready: device=%s dtype=%s model_kind=%s",
                 self.device,
@@ -1333,35 +1487,10 @@ class TorchSimBatchRelaxer:
         )
 
     def __deepcopy__(self, memo):  # pragma: no cover - deepcopy helper
-        """Treat the relaxer as a singleton under ``deepcopy``.
-
-        ``TorchSimBatchRelaxer`` holds a live PyTorch model and caches that are
-        not safely picklable (modules, CUDA tensors, runner kwargs with module
-        references). Callers typically deepcopy parameter dicts containing the
-        relaxer for bookkeeping — short-circuiting to ``self`` gives them a
-        usable reference without attempting to clone the model.
-        """
         memo[id(self)] = self
         return self
 
-    def _patch_model_for_cuda(self) -> None:
-        """Ensure TorchSim models handle CUDA atomic numbers safely."""
-        setup_fn = getattr(self.model, "setup_from_system_idx", None)
-        if setup_fn is None or getattr(self.model, "_scgo_setup_patched", False):
-            return
 
-        @functools.wraps(setup_fn)
-        def patched_setup(atomic_numbers, system_idx):
-            original_device = None
-            if hasattr(atomic_numbers, "is_cuda") and atomic_numbers.is_cuda:
-                original_device = atomic_numbers.device
-                atomic_numbers = atomic_numbers.cpu()
-            result = setup_fn(atomic_numbers, system_idx)
-            if original_device is not None and hasattr(self.model, "atomic_numbers"):
-                self.model.atomic_numbers = self.model.atomic_numbers.to(
-                    original_device,
-                )
-            return result
-
-        self.model.setup_from_system_idx = patched_setup  # type: ignore[assignment]
-        self.model._scgo_setup_patched = True
+_TORCHSIM_RELAXER_INIT_FIELDS: frozenset[str] = frozenset(
+    f.name for f in dataclasses.fields(TorchSimBatchRelaxer) if f.init
+)

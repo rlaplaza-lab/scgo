@@ -11,9 +11,9 @@ System-definition keys in ``go_params`` are partly restricted:
 ``system_type`` remains rejected, while top-level ``surface_config`` is allowed
 and must agree with the run argument when both are set. Identity keys
 (``system_type``, ``surface_config``, ``adsorbate_definition``,
-``adsorbate_fragment_template``, ``cluster_adsorbate_config``) are forbidden
-inside ``optimizer_params`` slots — those slots hold algorithm hyperparameters
-only. Adsorbate placement tuning (``cluster_adsorbate_config``,
+``adsorbate_fragment_template``, ``cluster_adsorbate_config``, ``reference_core``)
+are forbidden inside ``optimizer_params`` slots — those slots hold algorithm
+hyperparameters only. Adsorbate placement tuning (``cluster_adsorbate_config``,
 ``connectivity_factor``, ``freeze_adsorbate_internal_geometry``) belongs in
 ``go_params`` only—not as separate ``run_*`` keywords. For ``ts_params``,
 ``system_type`` remains rejected while ``surface_config`` is allowed and
@@ -30,14 +30,14 @@ Implementations live in :mod:`scgo.runner_composition`, :mod:`scgo.runner_params
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
-from scgo.exceptions import SCGOValidationError
 from scgo import runner_go
 from scgo.runner_composition import (
     CompositionInput,
@@ -46,13 +46,13 @@ from scgo.runner_composition import (
     parse_composition_arg,
 )
 from scgo.runner_go import select_scgo_minima_algorithm
-from scgo.runner_params import resolve_workflow_seed
 from scgo.runner_params import (
     _log_completion,
-    _log_validation_error,
     _prepare_run_go_campaign_context,
     _prepare_run_go_context,
+    _runner_boundary,
     format_completion_details,
+    resolve_workflow_seed,
 )
 from scgo.runner_ts import (
     log_go_ts_summary,
@@ -63,14 +63,11 @@ from scgo.runner_ts import (
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import AdsorbatesInput, SystemType
-from scgo.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 
 def run_go(
     composition: CompositionInput,
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     seed: int | None = None,
     verbosity: int = 1,
     run_id: str | None = None,
@@ -83,10 +80,7 @@ def run_go(
     log_summary: bool = True,
 ) -> list[tuple[float, Atoms]]:
     """Run global optimization trials for one composition."""
-    from scgo import configure
-
-    configure()
-    try:
+    with _runner_boundary(verbosity):
         context = _prepare_run_go_context(
             composition,
             params=params,
@@ -100,36 +94,35 @@ def run_go(
             system_type=system_type,
             adsorbates=adsorbates,
         )
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
-    t0 = perf_counter()
-    minima = runner_go._run_go_trials(
-        context.composition,
-        context.system_type,
-        params=context.params,
-        seed=context.seed,
-        verbosity=context.verbosity,
-        run_id=context.run_id,
-        clean=context.clean,
-        output_dir=context.output_dir,
-        calculator_for_global_optimization=context.calculator_for_global_optimization,
-    )
-    if log_summary:
-        _log_completion(
-            "run_go",
-            elapsed_s=perf_counter() - t0,
-            details=format_completion_details(
-                minima=len(minima),
-                output_dir=context.output_summary_dir,
-            ),
+        t0 = perf_counter()
+        minima = runner_go._run_go_trials(
+            context.composition,
+            context.system_type,
+            params=context.params,
+            seed=context.seed,
+            verbosity=context.verbosity,
+            run_id=context.run_id,
+            clean=context.clean,
+            output_dir=context.output_dir,
+            calculator_for_global_optimization=context.calculator_for_global_optimization,
+            _user_params=context.user_params,
+            _has_user_params=True,
         )
-    return minima
+        if log_summary:
+            _log_completion(
+                "run_go",
+                elapsed_s=perf_counter() - t0,
+                details=format_completion_details(
+                    minima=len(minima),
+                    output_dir=context.output_summary_dir,
+                ),
+            )
+        return minima
 
 
 def run_go_campaign(
     compositions: Iterable[CompositionInput],
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     seed: int | None = None,
     verbosity: int = 1,
     run_id: str | None = None,
@@ -158,10 +151,7 @@ def run_go_campaign(
     (and ends pointing at the last composition's run dir after the campaign
     returns).
     """
-    from scgo import configure
-
-    configure()
-    try:
+    with _runner_boundary(verbosity):
         context = _prepare_run_go_campaign_context(
             compositions,
             params=params,
@@ -175,33 +165,32 @@ def run_go_campaign(
             system_type=system_type,
             adsorbates=adsorbates,
         )
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
-    t0 = perf_counter()
-    campaign = runner_go._run_go_campaign_compositions(
-        context.compositions,
-        context.system_type,
-        params=context.params,
-        seed=context.seed,
-        verbosity=context.verbosity,
-        run_id=context.run_id,
-        clean=context.clean,
-        output_dir=context.output_dir,
-        calculator_for_global_optimization=context.calculator_for_global_optimization,
-        composition_adsorbate=context.composition_adsorbate,
-    )
-    if log_summary:
-        _log_completion(
-            "run_go_campaign",
-            elapsed_s=perf_counter() - t0,
-            details=format_completion_details(
-                compositions=len(campaign),
-                minima=sum(len(v) for v in campaign.values()),
-                output_dir=context.output_summary_dir,
-            ),
+        t0 = perf_counter()
+        campaign = runner_go._run_go_campaign_compositions(
+            context.compositions,
+            context.system_type,
+            params=context.params,
+            seed=context.seed,
+            verbosity=context.verbosity,
+            run_id=context.run_id,
+            clean=context.clean,
+            output_dir=context.output_dir,
+            calculator_for_global_optimization=context.calculator_for_global_optimization,
+            composition_adsorbate=context.composition_adsorbate,
+            _user_params=context.user_params,
+            _has_user_params=True,
         )
-    return campaign
+        if log_summary:
+            _log_completion(
+                "run_go_campaign",
+                elapsed_s=perf_counter() - t0,
+                details=format_completion_details(
+                    compositions=len(campaign),
+                    minima=sum(len(v) for v in campaign.values()),
+                    output_dir=context.output_summary_dir,
+                ),
+            )
+        return campaign
 
 
 __all__ = [

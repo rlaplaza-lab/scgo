@@ -22,26 +22,23 @@ from scgo._version import __version__
 from scgo.algorithms import bh_go, ga_go
 
 # Cluster + adsorbate (composable local relax)
-from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import attach_fix_bond_lengths
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
 from scgo.cluster_adsorbate.relax import relax_metal_cluster_with_adsorbate
-from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 
 # Database
 from scgo.database import (
-    SCGODatabaseManager,
     load_previous_run_results,
     load_reference_structures,
     setup_database,
 )
 from scgo.exceptions import (
+    DatabaseSetupError,
     SCGOConfigurationError,
     SCGODatabaseError,
     SCGOError,
     SCGOFileError,
-    SCGONotImplementedError,
     SCGORuntimeError,
     SCGOValidationError,
 )
@@ -76,6 +73,8 @@ from scgo.param_presets import (
 )
 from scgo.runner_api import (
     CompositionInput,
+    build_one_element_compositions,
+    build_two_element_compositions,
     log_go_ts_summary,
     parse_composition_arg,
     resolve_workflow_seed,
@@ -85,18 +84,20 @@ from scgo.runner_api import (
     run_go_ts_campaign,
     run_ts_campaign,
     run_ts_search,
+    select_scgo_minima_algorithm,
 )
 
 # Surface / adsorption
-from scgo.surface.config import SurfaceSystemConfig, make_surface_config
-from scgo.surface.objectives import adsorption_energy
+from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.presets import (
     make_defected_graphite_surface_config,
     make_graphene_surface_config,
     make_graphite_surface_config,
-    make_hopg_5x5_defected_graphite_surface_config,
-    make_hopg_5x5_graphite_surface_config,
     make_n_doped_graphite_surface_config,
+)
+from scgo.system_types import SystemType
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
 )
 
 # Utilities
@@ -130,8 +131,10 @@ __all__ = [
     "SCGOValidationError",
     "SCGORuntimeError",
     "SCGODatabaseError",
-    "SCGONotImplementedError",
+    "DatabaseSetupError",
     "SCGOFileError",
+    # System types
+    "SystemType",
     # Runtime configuration
     "configure",
     # Algorithms (for advanced users)
@@ -140,7 +143,6 @@ __all__ = [
     # Database
     "load_previous_run_results",
     "load_reference_structures",
-    "SCGODatabaseManager",
     "setup_database",
     # Initialization
     "create_initial_cluster",
@@ -148,21 +150,16 @@ __all__ = [
     "validate_cluster_structure",
     # Surface
     "SurfaceSystemConfig",
-    "adsorption_energy",
     "make_graphene_surface_config",
     "make_graphite_surface_config",
-    "make_hopg_5x5_graphite_surface_config",
-    "make_hopg_5x5_defected_graphite_surface_config",
     "make_defected_graphite_surface_config",
     "make_n_doped_graphite_surface_config",
-    "make_surface_config",
     # Cluster + adsorbate
     "ClusterAdsorbateConfig",
     "attach_fix_bond_lengths",
     "combine_core_adsorbate",
     "place_fragment_on_cluster",
     "relax_metal_cluster_with_adsorbate",
-    "validate_combined_cluster_structure",
     # Logging
     "configure_logging",
     "get_logger",
@@ -184,6 +181,8 @@ __all__ = [
     "get_upet_ga_benchmark_params",
     # Main run API (see scgo.runner_api)
     "CompositionInput",
+    "build_one_element_compositions",
+    "build_two_element_compositions",
     "resolve_workflow_seed",
     "run_go",
     "run_go_campaign",
@@ -193,6 +192,7 @@ __all__ = [
     "parse_composition_arg",
     "run_ts_campaign",
     "run_ts_search",
+    "select_scgo_minima_algorithm",
     # Utilities
     "get_child_rng_or_none",
     "get_cluster_formula",

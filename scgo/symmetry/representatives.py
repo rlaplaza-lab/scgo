@@ -1,0 +1,1911 @@
+"""Operate on asymmetric-unit representatives and reconstruct the core."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import molsymm
+import numpy as np
+from ase import Atoms
+from numpy.random import Generator
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist
+
+from scgo.constants import (
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+    ORBIT_OFF_DIAG_MIN_A,
+)
+from scgo.exceptions import SCGOValidationError
+from scgo.symmetry._frames import (
+    dinfh_inversion_pairs,
+    orthonormal_free_basis,
+    project_onto_basis,
+    project_orthogonal_to_basis,
+    signed_step,
+    validated_linear_axis,
+    world_group_ops_and_center,
+)
+from scgo.symmetry.analyze import (
+    ClusterSymmetry,
+    _atomic_numbers_from_atoms,
+    _cluster_symmetry_from_analysis,
+    _prepare_molsymm_positions,
+    _select_point_group_on_analysis,
+    _validate_tol,
+    analyze_cluster_symmetry,
+    molsymm_analysis_for_core,
+    resolve_core_bounds,
+    try_molsymm_analysis_for_core,
+)
+from scgo.symmetry.child_geometry import child_geometry_ok
+from scgo.symmetry.metadata import apply_symmetry_tags
+from scgo.symmetry.policy import (
+    INFINITE_POINT_GROUPS,
+    contains_required_point_group,
+    group_order_hint,
+    normalize_point_group,
+)
+from scgo.system_types.composition import AdsorbateDefinition
+from scgo.system_types.connectivity_factor import (
+    ConnectivityFactorInput,
+    NormalizedConnectivityFactor,
+)
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.geometry_math import (
+    kabsch_rotation,
+    random_rotation_matrix,
+    rotation_matrix_a_to_b,
+    rotation_matrix_axis_angle,
+)
+from scgo.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+# Mid blend first, then parent-leaning extremes (no random resampling).
+_BLEND_WEIGHTS = (0.5, 0.35, 0.65)
+_LOOSENED_TOL_CAP = 0.5
+_AXIS_DOT_TOL = 1e-2
+
+
+def _representative_orbits(
+    analysis: Any,
+    frag: Any,
+    *,
+    tol: float | None = None,
+) -> list[list[int]]:
+    """Return sorted core atom indices in each AU representative's group orbit.
+
+    Images are matched to same-element atoms only within ``tol_cutoff`` so
+    distorted or mismatched geometries cannot snap an image to an unrelated
+    distant atom and corrupt orbit memberships.
+    """
+    reps = [int(i) for i in frag.representatives]
+    if not reps:
+        return []
+    fxyz = np.asarray(analysis.frame_xyz, dtype=np.float64)
+    ops = np.asarray(analysis.operations, dtype=np.float64)
+    zs = np.asarray(analysis.atomic_numbers, dtype=np.int64)
+    if fxyz.ndim != 2 or ops.ndim != 3 or len(ops) == 0 or len(zs) != len(fxyz):
+        return [[rep] for rep in reps]
+    tol_cutoff = max(
+        2.0 * float(tol if tol is not None else DEFAULT_SYMMETRY_TOL),
+        ORBIT_OFF_DIAG_MIN_A,
+    )
+    orbits: list[list[int]] = []
+    for rep in reps:
+        same_z = np.flatnonzero(zs == zs[rep])
+        if same_z.size == 0:
+            orbits.append([rep])
+            continue
+        imgs = ops @ fxyz[rep]
+        dists = cdist(imgs, fxyz[same_z])
+        min_idx = np.argmin(dists, axis=1)
+        min_d = dists[np.arange(len(ops)), min_idx]
+        matched = same_z[min_idx[min_d <= tol_cutoff]]
+        orbit = sorted({rep, *(int(idx) for idx in matched)})
+        orbits.append(orbit)
+    return orbits
+
+
+def _representative_multiplicities(
+    analysis: Any,
+    frag: Any,
+    *,
+    tol: float | None = None,
+) -> list[int]:
+    """Return orbit multiplicity (number of core atoms) per AU representative."""
+    return [len(orbit) for orbit in _representative_orbits(analysis, frag, tol=tol)]
+
+
+def symmetrize_or_tag_core(
+    atoms: Atoms,
+    *,
+    point_group: str | None,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    rmsd_max: float | None = None,
+) -> Atoms | None:
+    """Symmetrize onto ``point_group`` when set, else tag the detected group."""
+    pg = normalize_point_group(point_group)
+    if pg is not None and pg != "C1":
+        try:
+            rewritten, _rms, _sym = symmetrize_cluster_core(
+                atoms,
+                point_group=pg,
+                n_slab=n_slab,
+                n_core=n_core,
+                adsorbate_definition=adsorbate_definition,
+                tol=tol,
+                rmsd_max=rmsd_max,
+                target_point_group=pg,
+                update_tags=True,
+            )
+        except SCGOValidationError as exc:
+            logger.debug("Core symmetrize rejected for %s: %s", pg, exc)
+            return None
+        return rewritten
+    try:
+        sym = analyze_cluster_symmetry(
+            atoms,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol,
+        )
+    except SCGOValidationError as exc:
+        logger.debug("Core symmetry analysis rejected during tagging: %s", exc)
+        return None
+    tagged = copy_atoms(atoms)
+    apply_symmetry_tags(tagged, sym, target_point_group=None, broken=False)
+    return tagged
+
+
+def _displace_infinite_group_core(
+    positions: np.ndarray,
+    point_group: str,
+    rng: Generator,
+    *,
+    strength: float,
+    move_frac: float = 1.0,
+    atomic_numbers: Sequence[int] | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+) -> np.ndarray | None:
+    """Axial-only displace for ``Cinfv`` / ``Dinfh``; ``Kh`` and singles return None."""
+    pg = normalize_point_group(point_group)
+    pos = np.asarray(positions, dtype=np.float64)
+    n = len(pos)
+    if pg is None or pg == "Kh" or n <= 1:
+        return None
+    linear = validated_linear_axis(
+        pos, point_group=pg, tol=tol, atomic_numbers=atomic_numbers
+    )
+    if linear is None:
+        return None
+    com, axis = linear
+    out = pos.copy()
+    if pg == "Cinfv":
+        n_move = max(1, round(n * float(move_frac)))
+        idxs = list(rng.choice(n, size=min(n_move, n), replace=False))
+        for i in idxs:
+            out[i] = out[i] + signed_step(rng, strength) * axis
+        return out
+    if pg == "Dinfh":
+        pairs = dinfh_inversion_pairs(out, atomic_numbers, tol=tol)
+        if pairs is None or not pairs:
+            return None
+        n_move = max(1, round(len(pairs) * float(move_frac)))
+        n_move = min(n_move, len(pairs))
+        chosen_set = {
+            int(k) for k in rng.choice(len(pairs), size=n_move, replace=False)
+        }
+        paired_indices: set[int] = set()
+        for pair_idx, (i, j) in enumerate(pairs):
+            paired_indices.add(i)
+            paired_indices.add(j)
+            pi = float(np.dot(out[i] - com, axis))
+            pj = float(np.dot(out[j] - com, axis))
+            si = 1.0 if abs(pi) < 1e-12 else float(np.sign(pi))
+            r = 0.5 * (abs(pi) + abs(pj))
+            if pair_idx in chosen_set:
+                r += signed_step(rng, strength)
+            out[i] = com + si * r * axis
+            out[j] = com - si * r * axis
+        for k in range(n):
+            if k not in paired_indices:
+                out[k] = com
+        return out
+    return None
+
+
+def _rigid_tangent_basis(full_pos: np.ndarray) -> np.ndarray:
+    """Orthonormal columns ``(3N, r)`` spanning rigid translations & rotations of ``full_pos``."""
+    n = len(full_pos)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    rel = np.asarray(full_pos, dtype=np.float64) - np.mean(full_pos, axis=0)
+    cols: list[np.ndarray] = []
+    for a in range(3):
+        t_vec = np.zeros((n, 3), dtype=np.float64)
+        t_vec[:, a] = 1.0
+        cols.append(t_vec.ravel())
+    for e_rot in np.eye(3, dtype=np.float64):
+        r_vec = np.cross(np.broadcast_to(e_rot, (n, 3)), rel)
+        cols.append(r_vec.ravel())
+    mat = np.column_stack(cols)
+    u, s, _vt = np.linalg.svd(mat, full_matrices=False)
+    keep = s > 1e-8
+    return u[:, keep]
+
+
+def _displace_along_free_axes(
+    positions: np.ndarray,
+    free_axes: Sequence[Sequence[Sequence[float]]],
+    rng: Generator,
+    *,
+    strength: float,
+    move_frac: float = 1.0,
+    reconstruct_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+) -> np.ndarray:
+    """Displace selected sites only along listed free axes (input frame)."""
+    out = np.asarray(positions, dtype=np.float64).copy()
+    n = len(out)
+    if n == 0:
+        return out
+    site_bases: list[tuple[int, np.ndarray]] = []
+    for i in range(min(n, len(free_axes))):
+        if not free_axes[i]:
+            continue
+        basis_i = orthonormal_free_basis(free_axes[i])
+        if len(basis_i) > 0:
+            site_bases.append((i, basis_i))
+    if not site_bases:
+        return out
+    n_move = max(1, round(len(site_bases) * float(move_frac)))
+    n_move = min(n_move, len(site_bases))
+    chosen_pos = sorted(
+        rng.choice(len(site_bases), size=n_move, replace=False).tolist()
+    )
+    chosen = [site_bases[k] for k in chosen_pos]
+
+    def _try_internal_step(
+        active_sites: list[tuple[int, np.ndarray]],
+    ) -> np.ndarray | None:
+        if reconstruct_fn is None:
+            return None
+        try:
+            base_full = np.asarray(reconstruct_fn(out), dtype=np.float64)
+        except RuntimeError as exc:
+            logger.debug("Symmetry reconstruct failed on base step: %s", exc)
+            return None
+        if len(base_full) < 2:
+            return None
+        q_draws: list[float] = []
+        col_list: list[np.ndarray] = []
+        site_map: list[tuple[int, np.ndarray]] = []
+        for site_idx, basis_i in active_sites:
+            for e_vec in basis_i:
+                q_draws.append(signed_step(rng, strength))
+                pert = out.copy()
+                pert[site_idx] = pert[site_idx] + e_vec
+                try:
+                    full_pert = np.asarray(reconstruct_fn(pert), dtype=np.float64)
+                except RuntimeError as exc:
+                    logger.debug(
+                        "Symmetry reconstruct failed on perturbed step: %s", exc
+                    )
+                    return None
+                col_list.append((full_pert - base_full).ravel())
+                site_map.append((site_idx, e_vec))
+        if not col_list:
+            return None
+        j_full = np.column_stack(col_list)
+        u_rig = _rigid_tangent_basis(base_full)
+        j_int = j_full - u_rig @ (u_rig.T @ j_full) if u_rig.shape[1] > 0 else j_full
+        _uj, sj, vjt = np.linalg.svd(j_int, full_matrices=False)
+        keep = sj > 1e-6
+        if not np.any(keep):
+            return None
+        v_act = vjt[keep]  # (d_int, K)
+        q_raw = np.asarray(q_draws, dtype=np.float64)
+        q_norm = float(np.linalg.norm(q_raw))
+        if q_norm < 1e-12:
+            return None
+        q_proj = v_act.T @ (v_act @ q_raw)
+        p_norm = float(np.linalg.norm(q_proj))
+        if p_norm < 1e-8:
+            w = np.asarray(rng.normal(size=(v_act.shape[0],)), dtype=np.float64)
+            w_norm = float(np.linalg.norm(w))
+            if w_norm < 1e-12:
+                w[0] = 1.0
+                w_norm = 1.0
+            q_int = q_norm * (v_act.T @ (w / w_norm))
+        else:
+            q_int = (q_norm / p_norm) * q_proj
+        res = out.copy()
+        for coeff, (site_idx, e_vec) in zip(q_int, site_map, strict=True):
+            res[site_idx] = res[site_idx] + float(coeff) * e_vec
+        return res
+
+    internal_res = _try_internal_step(chosen)
+    if internal_res is None and len(chosen) < len(site_bases):
+        internal_res = _try_internal_step(site_bases)
+    if internal_res is not None:
+        return internal_res
+
+    for site_idx, basis_i in chosen:
+        for e_vec in basis_i:
+            out[site_idx] = out[site_idx] + signed_step(rng, strength) * e_vec
+    return out
+
+
+def _write_core_positions(
+    atoms: Atoms,
+    core_start: int,
+    core_end: int,
+    positions: np.ndarray,
+) -> Atoms:
+    """Return a copy of ``atoms`` with core positions replaced (ignores constraints)."""
+    out = atoms.copy()
+    pos = out.get_positions()
+    n_core = core_end - core_start
+    xyz = np.asarray(positions, dtype=np.float64)
+    if xyz.shape != (n_core, 3):
+        raise SCGOValidationError(
+            f"Core positions shape {xyz.shape} != expected ({n_core}, 3)."
+        )
+    pos[core_start:core_end] = xyz
+    out.set_positions(pos, apply_constraint=False)
+    return out
+
+
+def mutate_core_representatives(
+    atoms: Atoms,
+    mutate_fn: Callable[[Atoms], Atoms | None],
+    *,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    point_group: str | None = None,
+) -> Atoms | None:
+    """Extract representative atoms, run ``mutate_fn``, then reconstruct.
+
+    ``mutate_fn`` receives a temporary ``Atoms`` containing only the
+    representative sites (same order as ``fragmentation().representatives``)
+    and must return mutated representatives or ``None``. When free axes are
+    available they are attached as ``rep_atoms.info["symmetry_free_axes"]``.
+    """
+    analysis, start, end = molsymm_analysis_for_core(
+        atoms,
+        n_slab=n_slab,
+        n_core=n_core,
+        adsorbate_definition=adsorbate_definition,
+        tol=tol,
+    )
+    _select_point_group_on_analysis(analysis, point_group)
+    target_pg = normalize_point_group(point_group)
+    detected_pg = normalize_point_group(str(analysis.point_group)) or str(
+        analysis.point_group
+    )
+
+    # Infinite / trivial groups cannot use molsymm fragmentation. With a target,
+    # never fall through to an unconstrained 3D rattle (axial moves go through
+    # displace_core_representatives_along_free_axes). Without a target, keep the
+    # historical full-core mutate_fn path for C1 / order <= 1 only.
+    if (
+        int(analysis.order) <= 1
+        or detected_pg in INFINITE_POINT_GROUPS
+        or detected_pg == "C1"
+    ):
+        if target_pg is not None and target_pg != "C1":
+            return None
+        core = atoms[start:end].copy()
+        mutated = mutate_fn(core)
+        if mutated is None:
+            return None
+        return _write_core_positions(atoms, start, end, mutated.get_positions())
+
+    try:
+        frag = analysis.fragmentation()
+    except RuntimeError as exc:
+        logger.debug("molsymm fragmentation failed for %s: %s", target_pg, exc)
+        return None
+
+    core_pos = np.asarray(atoms.get_positions()[start:end], dtype=np.float64)
+    rep_idx = [int(i) for i in frag.representatives]
+    rep_atoms = atoms[start:end][rep_idx].copy()
+    rep_atoms.info["symmetry_free_axes"] = list(frag.free_axes)
+    # Keep the transient nanobind callback outside info: ASE 3.30 deep-copies it.
+    setattr(rep_atoms, "_symmetry_reconstruct_fn", frag.reconstruct)  # noqa: B010
+    mutated_reps = mutate_fn(rep_atoms)
+    if mutated_reps is None:
+        return None
+    if len(mutated_reps) != len(rep_idx):
+        raise SCGOValidationError(
+            "Representative mutation changed atom count "
+            f"({len(mutated_reps)} != {len(rep_idx)})."
+        )
+    try:
+        full = np.asarray(
+            frag.reconstruct(mutated_reps.get_positions()), dtype=np.float64
+        )
+    except RuntimeError as exc:
+        raise SCGOValidationError(f"Symmetry reconstruct failed: {exc}") from exc
+    if full.shape[0] != core_pos.shape[0]:
+        raise SCGOValidationError(
+            f"Reconstructed core size {full.shape[0]} != {core_pos.shape[0]}."
+        )
+    return _write_core_positions(atoms, start, end, full)
+
+
+def displace_core_representatives_along_free_axes(
+    atoms: Atoms,
+    rng: Generator,
+    *,
+    strength: float,
+    move_frac: float = 1.0,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    point_group: str | None = None,
+) -> Atoms | None:
+    """Kick asymmetric-unit sites only along ``fragmentation().free_axes``.
+
+    For ``Cinfv`` / ``Dinfh`` targets, displace only along the molecular axis.
+    ``Kh`` and single-atom cores return ``None`` (no meaningful move).
+    """
+    target_pg = normalize_point_group(point_group)
+    if target_pg in INFINITE_POINT_GROUPS:
+        start, end = resolve_core_bounds(
+            atoms,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+        )
+        core = atoms[start:end]
+        core_pos = np.asarray(core.get_positions(), dtype=np.float64)
+        new_pos = _displace_infinite_group_core(
+            core_pos,
+            target_pg,
+            rng,
+            strength=float(strength),
+            move_frac=float(move_frac),
+            atomic_numbers=_atomic_numbers_from_atoms(core),
+            tol=float(tol),
+        )
+        if new_pos is None or np.allclose(new_pos, core_pos):
+            return None
+        return _write_core_positions(atoms, start, end, new_pos)
+
+    def _mutate(rep_atoms: Atoms) -> Atoms | None:
+        axes = rep_atoms.info.get("symmetry_free_axes")
+        if axes is None:
+            # Unconstrained path only when no target group was requested.
+            pos = np.asarray(rep_atoms.get_positions(), dtype=np.float64).copy()
+            n = len(pos)
+            if n == 0:
+                return rep_atoms
+            n_move = max(1, round(n * float(move_frac)))
+            idxs = list(rng.choice(n, size=min(n_move, n), replace=False))
+            pos[idxs] += rng.uniform(-strength, strength, size=(len(idxs), 3))
+            out = rep_atoms.copy()
+            out.set_positions(pos)
+            return out
+        new_pos = _displace_along_free_axes(
+            rep_atoms.get_positions(),
+            axes,
+            rng,
+            strength=float(strength),
+            move_frac=float(move_frac),
+            reconstruct_fn=(
+                getattr(rep_atoms, "_symmetry_reconstruct_fn", None)
+                if int(n_slab) == 0
+                else None
+            ),
+        )
+        if np.allclose(new_pos, rep_atoms.get_positions()):
+            return None
+        out = rep_atoms.copy()
+        out.set_positions(new_pos)
+        return out
+
+    try:
+        return mutate_core_representatives(
+            atoms,
+            _mutate,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol,
+            point_group=point_group,
+        )
+    except SCGOValidationError as exc:
+        logger.debug(
+            "Representative displacement rejected for %s: %s", point_group, exc
+        )
+        return None
+
+
+def _first_geometry_ok_blend(
+    rng: Generator,
+    build_at_weight: Callable[[float], Atoms | None],
+    *,
+    start: int,
+    end: int,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+) -> tuple[Atoms | None, int]:
+    """Try shuffled blend weights; return the first geometry-ok child and trial count."""
+    weights = list(_BLEND_WEIGHTS)
+    rng.shuffle(weights)
+    tried = 0
+    for weight in weights:
+        tried += 1
+        child = build_at_weight(weight)
+        if child is None:
+            continue
+        if not child_geometry_ok(
+            child, start=start, end=end, connectivity_factor=connectivity_factor
+        ):
+            continue
+        return child, tried
+    return None, tried
+
+
+def _cinfv_axial_alignment(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    *,
+    axis_a: np.ndarray,
+    axis_b: np.ndarray,
+    com_a: np.ndarray,
+    com_b: np.ndarray,
+) -> tuple[list[int], list[int], float] | None:
+    """Signed axial ordering for ``Cinfv`` picking the lower-RMSD global sign."""
+    proj_a = (pos_a - com_a) @ axis_a
+    proj_b = (pos_b - com_b) @ axis_b
+    order_a = sorted(
+        range(len(pos_a)),
+        key=lambda i: (int(zs_a[i]), float(proj_a[i])),
+    )
+    zs_a_ord = [int(zs_a[i]) for i in order_a]
+
+    best_order_b: list[int] | None = None
+    best_sign = 1.0
+    best_ssd = float("inf")
+    for sign in (1.0, -1.0):
+        signed_pb = sign * proj_b
+        order_b = sorted(
+            range(len(pos_b)),
+            key=lambda i: (int(zs_b[i]), float(signed_pb[i])),
+        )
+        if [int(zs_b[i]) for i in order_b] != zs_a_ord:
+            return None
+        ssd = sum(
+            (float(proj_a[ia]) - float(signed_pb[ib])) ** 2
+            for ia, ib in zip(order_a, order_b, strict=True)
+        )
+        if ssd < best_ssd:
+            best_ssd = ssd
+            best_order_b = order_b
+            best_sign = sign
+
+    if best_order_b is None:
+        return None
+    return order_a, best_order_b, best_sign
+
+
+def _dinfh_shell_matches(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    *,
+    axis_a: np.ndarray,
+    axis_b: np.ndarray,
+    com_a: np.ndarray,
+    com_b: np.ndarray,
+    tol: float,
+) -> tuple[list[tuple[int, int, float, int, int, float]], list[tuple[int, int]]] | None:
+    """Dinfh pair and center matches along each core's own principal axis.
+
+    Returns ``(pair_matches, center_matches)`` where each pair entry is
+    ``(i_a, j_a, pa, k_b, l_b, pb)`` with ``i_a`` / ``k_b`` on the positive
+    side of their respective principal axis, and each center entry is
+    ``(center_a, center_b)``.
+    """
+    pairs_a = dinfh_inversion_pairs(pos_a, zs_a, tol=tol)
+    pairs_b = dinfh_inversion_pairs(pos_b, zs_b, tol=tol)
+    if pairs_a is None or pairs_b is None or len(pairs_a) != len(pairs_b):
+        return None
+
+    def _sorted_centers(
+        pairs: list[tuple[int, int]], n: int, zs: Sequence[int]
+    ) -> list[int]:
+        paired = {idx for pair in pairs for idx in pair}
+        return sorted(
+            (i for i in range(n) if i not in paired), key=lambda i: int(zs[i])
+        )
+
+    centers_a = _sorted_centers(pairs_a, len(pos_a), zs_a)
+    centers_b = _sorted_centers(pairs_b, len(pos_b), zs_b)
+    if [int(zs_a[i]) for i in centers_a] != [int(zs_b[i]) for i in centers_b]:
+        return None
+    center_matches = list(zip(centers_a, centers_b, strict=True))
+
+    def _shells(
+        pairs: list[tuple[int, int]], proj: np.ndarray, zs: Sequence[int]
+    ) -> list[tuple[int, float, int, int]]:
+        out: list[tuple[int, float, int, int]] = []
+        for i, j in pairs:
+            if float(proj[i]) < float(proj[j]):
+                i, j = j, i
+            out.append(
+                (int(zs[i]), 0.5 * (abs(float(proj[i])) + abs(float(proj[j]))), i, j)
+            )
+        return sorted(out, key=lambda t: (t[0], t[1]))
+
+    shell_a = _shells(pairs_a, (pos_a - com_a) @ axis_a, zs_a)
+    shell_b = _shells(pairs_b, (pos_b - com_b) @ axis_b, zs_b)
+
+    if [t[0] for t in shell_a] != [t[0] for t in shell_b]:
+        return None
+
+    matched = [
+        (i, j, pa, k, m, pb)
+        for (_za, pa, i, j), (_zb, pb, k, m) in zip(shell_a, shell_b, strict=True)
+    ]
+    return matched, center_matches
+
+
+def _validate_linear_pair(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    *,
+    point_group: str,
+    tol: float,
+) -> tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Validate two linear ``Cinfv``/``Dinfh`` cores and return ``(pg, com_a, axis_a, com_b, axis_b)``."""
+    pg = normalize_point_group(point_group)
+    if pg not in {"Cinfv", "Dinfh"}:
+        return None
+    if (
+        len(pos_a) != len(pos_b)
+        or len(pos_a) == 0
+        or sorted(int(z) for z in zs_a) != sorted(int(z) for z in zs_b)
+    ):
+        return None
+    linear_a = validated_linear_axis(
+        pos_a, point_group=pg, tol=tol, atomic_numbers=zs_a
+    )
+    linear_b = validated_linear_axis(
+        pos_b, point_group=pg, tol=tol, atomic_numbers=zs_b
+    )
+    if linear_a is None or linear_b is None:
+        return None
+    com_a, axis_a = linear_a
+    com_b, axis_b = linear_b
+    return pg, com_a, axis_a, com_b, axis_b
+
+
+@dataclass(frozen=True)
+class _AlignedLinearCores:
+    """Validated and matched linear (`Cinfv`/`Dinfh`) core pair."""
+
+    point_group: str
+    com_a: np.ndarray
+    axis_a: np.ndarray
+    com_b: np.ndarray
+    axis_b: np.ndarray
+    cinfv: tuple[list[int], list[int], float] | None = None
+    dinfh: (
+        tuple[
+            list[tuple[int, int, float, int, int, float]],
+            list[tuple[int, int]],
+        ]
+        | None
+    ) = None
+
+
+def _align_infinite_group_cores(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    *,
+    point_group: str,
+    tol: float,
+) -> _AlignedLinearCores | None:
+    """Validate and match two ``Cinfv`` or ``Dinfh`` cores once."""
+    validated = _validate_linear_pair(
+        pos_a, zs_a, pos_b, zs_b, point_group=point_group, tol=tol
+    )
+    if validated is None:
+        return None
+    pg, com_a, axis_a, com_b, axis_b = validated
+    if pg == "Cinfv":
+        aligned = _cinfv_axial_alignment(
+            pos_a,
+            zs_a,
+            pos_b,
+            zs_b,
+            axis_a=axis_a,
+            axis_b=axis_b,
+            com_a=com_a,
+            com_b=com_b,
+        )
+        if aligned is None:
+            return None
+        return _AlignedLinearCores(
+            point_group=pg,
+            com_a=com_a,
+            axis_a=axis_a,
+            com_b=com_b,
+            axis_b=axis_b,
+            cinfv=aligned,
+        )
+
+    dinfh = _dinfh_shell_matches(
+        pos_a,
+        zs_a,
+        pos_b,
+        zs_b,
+        axis_a=axis_a,
+        axis_b=axis_b,
+        com_a=com_a,
+        com_b=com_b,
+        tol=tol,
+    )
+    if dinfh is None:
+        return None
+    matched, center_matches = dinfh
+    if not matched:
+        return None
+    return _AlignedLinearCores(
+        point_group=pg,
+        com_a=com_a,
+        axis_a=axis_a,
+        com_b=com_b,
+        axis_b=axis_b,
+        dinfh=(matched, center_matches),
+    )
+
+
+def _blend_infinite_group_cores(
+    parent_a: Atoms,
+    parent_b: Atoms,
+    rng: Generator,
+    *,
+    point_group: str,
+    start_a: int,
+    end_a: int,
+    start_b: int,
+    end_b: int,
+    tol: float,
+    rmsd_max: float | None,
+    n_slab: int,
+    n_core: int | None,
+    adsorbate_definition: AdsorbateDefinition | None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+) -> tuple[Atoms | None, int]:
+    """Interpolate axial coordinates for ``Cinfv`` / ``Dinfh`` parents."""
+    core_a = parent_a[start_a:end_a]
+    core_b = parent_b[start_b:end_b]
+    zs_a = _atomic_numbers_from_atoms(core_a)
+    zs_b = _atomic_numbers_from_atoms(core_b)
+    pos_a = np.asarray(core_a.get_positions(), dtype=np.float64)
+    pos_b = np.asarray(core_b.get_positions(), dtype=np.float64)
+    aligned = _align_infinite_group_cores(
+        pos_a, zs_a, pos_b, zs_b, point_group=point_group, tol=tol
+    )
+    if aligned is None:
+        return None, 0
+    pg = aligned.point_group
+    com_a, axis_a = aligned.com_a, aligned.axis_a
+    com_b, axis_b = aligned.com_b, aligned.axis_b
+
+    def _finish_linear(out_pos: np.ndarray) -> Atoms | None:
+        return symmetrize_or_tag_core(
+            _write_core_positions(parent_a, start_a, end_a, out_pos),
+            point_group=pg,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol,
+            rmsd_max=rmsd_max,
+        )
+
+    if aligned.cinfv is not None:
+        order_a, order_b, sign = aligned.cinfv
+        proj_a = (pos_a - com_a) @ axis_a
+        proj_b = sign * ((pos_b - com_b) @ axis_b)
+
+        def _build_cinfv(weight: float) -> Atoms | None:
+            out = pos_a.copy()
+            for ia, ib in zip(order_a, order_b, strict=True):
+                p = (1.0 - weight) * float(proj_a[ia]) + weight * float(proj_b[ib])
+                out[ia] = com_a + p * axis_a
+            return _finish_linear(out)
+
+        return _first_geometry_ok_blend(
+            rng,
+            _build_cinfv,
+            start=start_a,
+            end=end_a,
+            connectivity_factor=connectivity_factor,
+        )
+
+    if aligned.dinfh is None:
+        return None, 0
+    matched, center_matches = aligned.dinfh
+
+    def _build_dinfh(weight: float) -> Atoms | None:
+        out = pos_a.copy()
+        for i, j, pa, _k, _m, pb in matched:
+            p = (1.0 - weight) * pa + weight * pb
+            out[i] = com_a + p * axis_a
+            out[j] = com_a - p * axis_a
+        for ca, _cb in center_matches:
+            out[ca] = com_a
+        return _finish_linear(out)
+
+    return _first_geometry_ok_blend(
+        rng,
+        _build_dinfh,
+        start=start_a,
+        end=end_a,
+        connectivity_factor=connectivity_factor,
+    )
+
+
+@dataclass(frozen=True)
+class AlignedAuPair:
+    """Matched and symmetry-frame-aligned finite-group AU pair for two parents."""
+
+    frag_a: Any
+    reps_a: list[int]
+    pos_a: np.ndarray
+    zs_a: list[int]
+    mults_a: list[int]
+    aligned_b_reps: np.ndarray
+    start_a: int
+    end_a: int
+    center_a: np.ndarray | None = None
+
+
+def _match_and_align_finite_au(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    reps_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    reps_b: Sequence[int],
+    *,
+    mults_a: Sequence[int] | None = None,
+    mults_b: Sequence[int] | None = None,
+    ops_a: np.ndarray | None = None,
+    ops_b: np.ndarray | None = None,
+    center_a: np.ndarray | None = None,
+    center_b: np.ndarray | None = None,
+    min_reps: int = 1,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+) -> tuple[list[int], np.ndarray] | None:
+    """Match finite-group AU reps by ``(Z, multiplicity)`` and align B onto A."""
+    reps_a_list = [int(i) for i in reps_a]
+    n_reps = len(reps_a_list)
+    if n_reps < min_reps or n_reps != len(reps_b):
+        return None
+    if mults_a is not None and len(mults_a) != n_reps:
+        return None
+    if mults_b is not None and len(mults_b) != n_reps:
+        return None
+    m_a = [int(m) for m in mults_a] if mults_a is not None else [1] * n_reps
+    m_b = [int(m) for m in mults_b] if mults_b is not None else [1] * n_reps
+
+    buckets_a: dict[tuple[int, int], list[int]] = {}
+    buckets_b: dict[tuple[int, int], list[int]] = {}
+    for k in range(n_reps):
+        buckets_a.setdefault((int(zs_a[reps_a_list[k]]), m_a[k]), []).append(k)
+        rb = int(reps_b[k])
+        buckets_b.setdefault((int(zs_b[rb]), m_b[k]), []).append(rb)
+    if buckets_a.keys() != buckets_b.keys():
+        return None
+
+    matched_b = [0] * n_reps
+    for key, idxs_a in buckets_a.items():
+        idxs_b = buckets_b[key]
+        if len(idxs_a) != len(idxs_b):
+            return None
+        for k_a, rep_b in zip(idxs_a, idxs_b, strict=True):
+            matched_b[k_a] = rep_b
+
+    if ops_a is not None and ops_b is not None:
+        aligned_b = _align_matched_reps(
+            pos_b,
+            matched_b,
+            pos_a,
+            reps_a_list,
+            ops_a=ops_a,
+            ops_b=ops_b,
+            center_a=center_a,
+            center_b=center_b,
+            zs_a=zs_a,
+            mults_a=m_a if mults_a is not None else None,
+            zs_b=zs_b,
+            tol=tol,
+        )
+        if aligned_b is None:
+            return None
+        return reps_a_list, aligned_b
+    return reps_a_list, pos_b[matched_b]
+
+
+def align_finite_au_analyses(
+    parent_a: Atoms,
+    parent_b: Atoms,
+    analysis_a: Any,
+    analysis_b: Any,
+    *,
+    start_a: int,
+    end_a: int,
+    start_b: int,
+    end_b: int,
+    tol: float,
+    min_reps: int = 1,
+) -> AlignedAuPair | None:
+    """Fragment, match by ``(Z, multiplicity, shell)``, and align Parent B's AU onto A."""
+    try:
+        frag_a = analysis_a.fragmentation()
+        frag_b = analysis_b.fragmentation()
+    except RuntimeError as exc:
+        logger.debug("Pair fragmentation failed during symmetric blend: %s", exc)
+        return None
+
+    reps_a = [int(i) for i in frag_a.representatives]
+    reps_b = [int(i) for i in frag_b.representatives]
+    if len(reps_a) < min_reps or len(reps_a) != len(reps_b):
+        return None
+
+    pos_a = np.asarray(parent_a.get_positions()[start_a:end_a], dtype=np.float64)
+    pos_b = np.asarray(parent_b.get_positions()[start_b:end_b], dtype=np.float64)
+    zs_a = _atomic_numbers_from_atoms(parent_a[start_a:end_a])
+    zs_b = _atomic_numbers_from_atoms(parent_b[start_b:end_b])
+    mults_a = _representative_multiplicities(analysis_a, frag_a, tol=tol)
+    mults_b = _representative_multiplicities(analysis_b, frag_b, tol=tol)
+    ops_a, center_a = world_group_ops_and_center(analysis_a, pos_a)
+    ops_b, center_b = world_group_ops_and_center(analysis_b, pos_b)
+    aligned = _match_and_align_finite_au(
+        pos_a,
+        zs_a,
+        reps_a,
+        pos_b,
+        zs_b,
+        reps_b,
+        mults_a=mults_a,
+        mults_b=mults_b,
+        ops_a=ops_a,
+        ops_b=ops_b,
+        center_a=center_a,
+        center_b=center_b,
+        min_reps=min_reps,
+        tol=tol,
+    )
+    if aligned is None:
+        return None
+    reps_a_list, aligned_b_reps = aligned
+    return AlignedAuPair(
+        frag_a=frag_a,
+        reps_a=reps_a_list,
+        pos_a=pos_a,
+        zs_a=zs_a,
+        mults_a=mults_a,
+        aligned_b_reps=aligned_b_reps,
+        start_a=start_a,
+        end_a=end_a,
+        center_a=center_a,
+    )
+
+
+def blend_core_representatives(
+    parent_a: Atoms,
+    parent_b: Atoms,
+    rng: Generator,
+    *,
+    point_group: str,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    rmsd_max: float | None = DEFAULT_SYMMETRY_RMSD_MAX,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+) -> tuple[Atoms | None, int]:
+    """Blend symmetry-aligned representative coordinates from two parents.
+
+    Representatives are matched by atomic number and orbit multiplicity and
+    aligned into Parent A's symmetry frame (picking the closest orbit image per
+    matched site) before mixing. Snaps that exceed ``rmsd_max`` are rejected.
+    Infinite groups use axial interpolation instead of fragmentation. Returns
+    ``(child, n_tried)``.
+    """
+    pg = normalize_point_group(point_group)
+    if pg is None:
+        return None, 0
+
+    if pg in INFINITE_POINT_GROUPS:
+        if pg == "Kh":
+            return None, 0
+        start_a, end_a = resolve_core_bounds(
+            parent_a,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+        )
+        start_b, end_b = resolve_core_bounds(
+            parent_b,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+        )
+        return _blend_infinite_group_cores(
+            parent_a,
+            parent_b,
+            rng,
+            point_group=pg,
+            start_a=start_a,
+            end_a=end_a,
+            start_b=start_b,
+            end_b=end_b,
+            tol=tol,
+            rmsd_max=rmsd_max,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            connectivity_factor=connectivity_factor,
+        )
+
+    ctx_a = try_molsymm_analysis_for_core(
+        parent_a,
+        n_slab=n_slab,
+        n_core=n_core,
+        adsorbate_definition=adsorbate_definition,
+        tol=tol,
+        point_group=pg,
+    )
+    ctx_b = try_molsymm_analysis_for_core(
+        parent_b,
+        n_slab=n_slab,
+        n_core=n_core,
+        adsorbate_definition=adsorbate_definition,
+        tol=tol,
+        point_group=pg,
+    )
+    if ctx_a is None or ctx_b is None:
+        return None, 0
+    analysis_a, start_a, end_a = ctx_a
+    analysis_b, start_b, end_b = ctx_b
+    pair = align_finite_au_analyses(
+        parent_a,
+        parent_b,
+        analysis_a,
+        analysis_b,
+        start_a=start_a,
+        end_a=end_a,
+        start_b=start_b,
+        end_b=end_b,
+        tol=tol,
+    )
+    if pair is None:
+        return None, 0
+
+    aligned_b_reps = _project_aligned_reps_to_free_manifold(
+        pair.pos_a,
+        pair.reps_a,
+        pair.aligned_b_reps,
+        list(pair.frag_a.free_axes),
+        mults_a=pair.mults_a,
+        center_a=pair.center_a,
+    )
+
+    def _build_finite(weight: float) -> Atoms | None:
+        blended = (1.0 - weight) * pair.pos_a[pair.reps_a] + weight * aligned_b_reps
+        try:
+            full = np.asarray(pair.frag_a.reconstruct(blended), dtype=np.float64)
+        except RuntimeError as exc:
+            logger.debug("Symmetric blend reconstruct failed: %s", exc)
+            return None
+        return symmetrize_or_tag_core(
+            _write_core_positions(parent_a, pair.start_a, pair.end_a, full),
+            point_group=pg,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol,
+            rmsd_max=rmsd_max,
+        )
+
+    return _first_geometry_ok_blend(
+        rng,
+        _build_finite,
+        start=pair.start_a,
+        end=pair.end_a,
+        connectivity_factor=connectivity_factor,
+    )
+
+
+def _project_aligned_reps_to_free_manifold(
+    pos_a: np.ndarray,
+    reps_a: Sequence[int],
+    aligned_b_reps: np.ndarray,
+    free_axes: Sequence[Sequence[Sequence[float]]],
+    mults_a: Sequence[int] | None = None,
+    center_a: np.ndarray | None = None,
+) -> np.ndarray:
+    """Project matched Parent-B AU targets onto Parent-A's exact Wyckoff free subspace."""
+    origin_a = (
+        np.asarray(center_a, dtype=np.float64)
+        if center_a is not None
+        else pos_a.mean(axis=0)
+    )
+    a_reps = pos_a[list(reps_a)].copy()
+    projected = a_reps.copy()
+    for k in range(len(a_reps)):
+        raw_axes = free_axes[k] if k < len(free_axes) else []
+        basis = orthonormal_free_basis(raw_axes)
+        if len(basis) == 0:
+            continue
+        if len(basis) == 1:
+            e_hat = basis[0]
+            ra_vec = a_reps[k] - origin_a
+            rb_vec = aligned_b_reps[k] - origin_a
+            ra_proj = float(np.dot(ra_vec, e_hat))
+            fixed_perp = ra_vec - ra_proj * e_hat
+            is_polar_site = (
+                mults_a is not None and k < len(mults_a) and int(mults_a[k]) <= 1
+            )
+            if (
+                not is_polar_site
+                and np.linalg.norm(fixed_perp) < 1e-6
+                and abs(ra_proj) > 1e-8
+            ):
+                sgn = 1.0 if ra_proj >= 0.0 else -1.0
+                target_proj = sgn * float(np.linalg.norm(rb_vec))
+            else:
+                target_proj = float(np.dot(rb_vec, e_hat))
+            projected[k] = origin_a + fixed_perp + target_proj * e_hat
+        else:
+            delta = aligned_b_reps[k] - a_reps[k]
+            projected[k] = a_reps[k] + project_onto_basis(delta, basis)
+    return projected
+
+
+def _kabsch_align_about_origin(
+    mobile_centered: np.ndarray, target_centered: np.ndarray
+) -> np.ndarray:
+    """Properly rotate ``mobile_centered`` about the origin onto ``target_centered``."""
+    a0 = np.asarray(mobile_centered, dtype=np.float64)
+    b0 = np.asarray(target_centered, dtype=np.float64)
+    if a0.shape != b0.shape or len(a0) == 0:
+        return a0.copy()
+    if len(a0) == 1:
+        na = float(np.linalg.norm(a0[0]))
+        nb = float(np.linalg.norm(b0[0]))
+        if na < 1e-12 or nb < 1e-12:
+            return a0.copy()
+        return ((na / nb) * b0[0]).reshape(1, 3)
+    rot = kabsch_rotation(b0, a0)
+    return a0 @ rot.T
+
+
+def _ops_set_equal(
+    ops_a: np.ndarray, ops_b: np.ndarray, *, tol: float = DEFAULT_SYMMETRY_TOL
+) -> bool:
+    """True when ``ops_a`` and ``ops_b`` contain the same 3x3 orthogonal matrices."""
+    if ops_a.shape != ops_b.shape:
+        return False
+    if len(ops_a) == 0:
+        return True
+    frob = cdist(ops_a.reshape(len(ops_a), 9), ops_b.reshape(len(ops_b), 9))
+    return bool(
+        np.all(np.min(frob, axis=1) <= tol) and np.all(np.min(frob, axis=0) <= tol)
+    )
+
+
+def _orthonormal_frame(a: np.ndarray, b: np.ndarray) -> np.ndarray | None:
+    """Right-handed orthonormal frame from two non-collinear vectors."""
+    n1 = float(np.linalg.norm(a))
+    if n1 < 1e-10:
+        return None
+    e1 = a / n1
+    b_perp = b - float(np.dot(b, e1)) * e1
+    n2 = float(np.linalg.norm(b_perp))
+    if n2 < 1e-6:
+        return None
+    e2 = b_perp / n2
+    return np.column_stack([e1, e2, np.cross(e1, e2)])
+
+
+def _extract_operation_axes(
+    ops: np.ndarray,
+    *,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+) -> list[tuple[int, float, np.ndarray]]:
+    """Extract unique ``(det_sign, trace, axis)`` records from symmetry operations."""
+    eye = np.eye(3, dtype=np.float64)
+    id_tol = max(1e-4, float(tol))
+    svd_tol = max(1e-3, float(tol))
+    trace_tol = max(1e-3, float(np.sqrt(3.0) * tol))
+    axis_cos_tol = 1.0 - max(1e-3, float(tol))
+    records: list[tuple[int, float, np.ndarray]] = []
+    for mat in ops:
+        if np.allclose(mat, eye, atol=id_tol) or np.allclose(mat, -eye, atol=id_tol):
+            continue
+        det_sign = 1 if float(np.linalg.det(mat)) > 0.0 else -1
+        _u, s, vt = np.linalg.svd((mat - eye) if det_sign > 0 else (mat + eye))
+        if float(s[-1]) > svd_tol:
+            continue
+        axis = np.asarray(vt[-1], dtype=np.float64)
+        axis /= max(float(np.linalg.norm(axis)), 1e-12)
+        trace = float(np.trace(mat))
+        if not any(
+            d == det_sign
+            and abs(tr - trace) <= trace_tol
+            and abs(float(np.dot(axis, prev))) > axis_cos_tol
+            for d, tr, prev in records
+        ):
+            records.append((det_sign, trace, axis))
+    return records
+
+
+def _operation_alignment_candidates(
+    source_ops: np.ndarray,
+    target_ops: np.ndarray,
+    *,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    dedup_modulo_target: bool = True,
+    first_only: bool = False,
+) -> tuple[str, list[np.ndarray], np.ndarray | None]:
+    """Classify and enumerate ``R in SO(3)`` such that ``R @ source_ops @ R.T == target_ops``.
+
+    Returns ``(mode, rotations, axis)`` where ``mode`` is:
+    - ``"discrete"``: ``rotations`` contains every unique coset representative of
+      ``{R in SO(3) : R G_src R^T == G_tgt}`` (modulo ``G_tgt`` if requested).
+    - ``"axial"``: ``rotations`` contains base rotations aligning the unique
+      symmetry axis onto ``axis``; full family is ``R_axis(axis, phi) @ r0``.
+    - ``"spherical"``: any rotation in ``SO(3)`` conjugates ``source_ops`` to
+      ``target_ops`` (e.g. ``C1`` or ``Ci``).
+    - ``"none"``: no valid conjugation exists.
+    """
+    src = np.asarray(source_ops, dtype=np.float64)
+    tgt = np.asarray(target_ops, dtype=np.float64)
+    if src.shape != tgt.shape or src.ndim != 3 or src.shape[1:] != (3, 3):
+        return "none", [], None
+    if len(src) <= 1:
+        return "spherical", [np.eye(3, dtype=np.float64)], None
+
+    src_records = _extract_operation_axes(src, tol=tol)
+    tgt_records = _extract_operation_axes(tgt, tol=tol)
+    if not tgt_records:
+        if not _ops_set_equal(src, tgt, tol=tol):
+            return "none", [], None
+        return "spherical", [np.eye(3, dtype=np.float64)], None
+
+    trace_tol = max(1e-3, float(np.sqrt(3.0) * tol))
+    dot_tol = max(_AXIS_DOT_TOL, float(tol))
+
+    tgt_clusters_map: dict[tuple[int, float], list[np.ndarray]] = {}
+    for det_sign, trace, axis in tgt_records:
+        tgt_clusters_map.setdefault((det_sign, round(trace, 3)), []).append(axis)
+    tgt_clusters = [
+        (det_sign, tr_key, axes)
+        for (det_sign, tr_key), axes in tgt_clusters_map.items()
+    ]
+
+    def _matching_src_axes(det_sign: int, trace: float) -> list[np.ndarray]:
+        return [
+            ax
+            for sd, strace, ax in src_records
+            if sd == det_sign and abs(strace - trace) <= trace_tol
+        ]
+
+    if any(not _matching_src_axes(d, tr) for d, tr, _ in tgt_clusters):
+        return "none", [], None
+
+    def _matches(rot: np.ndarray) -> bool:
+        return _ops_set_equal(np.einsum("ij,njk,lk->nil", rot, src, rot), tgt, tol=tol)
+
+    ordered_clusters = sorted(
+        tgt_clusters, key=lambda c: (len(c[2]), -c[0], -round(c[1], 6))
+    )
+    det_a, tr_a, axes_a = ordered_clusters[0]
+    a2 = axes_a[0]
+    pair_b = next(
+        (
+            (det_c, tr_c, vec)
+            for det_c, tr_c, axes_c in ordered_clusters
+            for vec in axes_c
+            if abs(float(np.dot(a2, vec))) < 0.98
+        ),
+        None,
+    )
+
+    src_a = _matching_src_axes(det_a, tr_a)
+    if pair_b is None:
+        base_rots: list[np.ndarray] = []
+        for a1 in src_a:
+            for sign_a in (1.0, -1.0):
+                rot = rotation_matrix_a_to_b(sign_a * a1, a2)
+                if _matches(rot):
+                    base_rots.append(rot)
+                    if first_only:
+                        return "axial", base_rots, a2
+        return ("axial", base_rots, a2) if base_rots else ("none", [], None)
+
+    det_b, tr_b, b2 = pair_b
+    f2 = _orthonormal_frame(a2, b2)
+    if f2 is None:
+        return "none", [], None
+    dot_tgt = float(np.dot(a2, b2))
+    dot_abs = abs(dot_tgt)
+    src_b = _matching_src_axes(det_b, tr_b)
+    proper_tgt = (
+        tgt[np.linalg.det(tgt) > 0.0]
+        if dedup_modulo_target
+        else np.empty((0, 3, 3), dtype=np.float64)
+    )
+    dedup_tol = max(1e-3, float(tol))
+    rots: list[np.ndarray] = []
+    for a1 in src_a:
+        for b1 in src_b:
+            if abs(abs(float(np.dot(a1, b1))) - dot_abs) > dot_tol:
+                continue
+            for sa, sb in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)):
+                if dot_abs > 1e-3 and float(np.dot(sa * a1, sb * b1)) * dot_tgt < 0.0:
+                    continue
+                f1 = _orthonormal_frame(sa * a1, sb * b1)
+                if f1 is None:
+                    continue
+                rot = f2 @ f1.T
+                if not _matches(rot):
+                    continue
+                if first_only:
+                    return "discrete", [rot], None
+                if (
+                    dedup_modulo_target
+                    and len(proper_tgt) > 0
+                    and any(
+                        float(
+                            np.min(
+                                np.max(
+                                    np.abs(proper_tgt - (rot @ prev.T)[None, :, :]),
+                                    axis=(1, 2),
+                                )
+                            )
+                        )
+                        < dedup_tol
+                        for prev in rots
+                    )
+                ):
+                    continue
+                rots.append(rot)
+    return ("discrete", rots, None) if rots else ("none", [], None)
+
+
+def align_operations_to_target(
+    source_ops: np.ndarray,
+    target_ops: np.ndarray,
+    *,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    rng: Generator | None = None,
+) -> np.ndarray | None:
+    """Find ``R in SO(3)`` such that ``R @ source_ops @ R.T == target_ops``."""
+    mode, rots, axis = _operation_alignment_candidates(
+        source_ops, target_ops, tol=tol, dedup_modulo_target=False, first_only=True
+    )
+    if mode == "none" or not rots:
+        return None
+    if mode == "spherical":
+        if len(source_ops) <= 1 or rng is None:
+            return np.eye(3, dtype=np.float64)
+        return random_rotation_matrix(rng)
+    rot = rots[0]
+    if mode == "axial" and rng is not None and axis is not None:
+        composed = (
+            rotation_matrix_axis_angle(axis, float(rng.uniform(0.0, 2.0 * np.pi))) @ rot
+        )
+        if _ops_set_equal(
+            np.einsum("ij,njk,lk->nil", composed, source_ops, composed),
+            target_ops,
+            tol=tol,
+        ):
+            return composed
+    return rot
+
+
+def _principal_frame_rotations(
+    pos_a: np.ndarray,
+    center_a: np.ndarray,
+    pos_b: np.ndarray,
+    center_b: np.ndarray,
+    zs_a: Sequence[int] | None = None,
+    zs_b: Sequence[int] | None = None,
+) -> list[np.ndarray]:
+    """Proper rotations aligning Z-weighted principal inertia frames of B onto A."""
+    rel_a = np.asarray(pos_a, dtype=np.float64) - center_a
+    rel_b = np.asarray(pos_b, dtype=np.float64) - center_b
+    wa = (
+        np.asarray(zs_a, dtype=np.float64)
+        if zs_a is not None and len(zs_a) == len(rel_a)
+        else np.ones(len(rel_a), dtype=np.float64)
+    )
+    wb = (
+        np.asarray(zs_b, dtype=np.float64)
+        if zs_b is not None and len(zs_b) == len(rel_b)
+        else np.ones(len(rel_b), dtype=np.float64)
+    )
+    _, va = np.linalg.eigh((rel_a * wa[:, None]).T @ rel_a)
+    _, vb = np.linalg.eigh((rel_b * wb[:, None]).T @ rel_b)
+    if float(np.linalg.det(va)) < 0.0:
+        va[:, 0] *= -1.0
+    if float(np.linalg.det(vb)) < 0.0:
+        vb[:, 0] *= -1.0
+    rots: list[np.ndarray] = []
+    for s1, s2 in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)):
+        signs = np.array([s1, s2, s1 * s2], dtype=np.float64)
+        rots.append((va * signs[None, :]) @ vb.T)
+    return rots
+
+
+def _solve_bucket_hungarian_assignment(
+    a_rel: np.ndarray,
+    b_rel: np.ndarray,
+    ops_a: np.ndarray,
+    buckets: Sequence[list[int]],
+    rot: np.ndarray,
+) -> tuple[float, np.ndarray]:
+    """Evaluate SSD and optimal per-bucket orbit-image assignment for rotation ``rot``."""
+    imgs = np.einsum("gij,mj->mgi", ops_a, b_rel @ rot.T)
+    aligned = np.empty_like(a_rel)
+    total_ssd = 0.0
+    for k_indices in buckets:
+        if len(k_indices) == 1:
+            k = k_indices[0]
+            diff = imgs[k] - a_rel[k][None, :]
+            d2 = np.sum(diff * diff, axis=1)
+            g_best = int(np.argmin(d2))
+            aligned[k] = imgs[k, g_best]
+            total_ssd += float(d2[g_best])
+        else:
+            diff = imgs[k_indices][None, :, :, :] - a_rel[k_indices][:, None, None, :]
+            d2_all = np.sum(diff * diff, axis=3)
+            best_g = np.argmin(d2_all, axis=2)
+            cost = np.take_along_axis(d2_all, best_g[:, :, None], axis=2)[:, :, 0]
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for r_i, c_i in zip(row_ind, col_ind, strict=True):
+                ri, ci = int(r_i), int(c_i)
+                aligned[k_indices[ri]] = imgs[k_indices[ci], int(best_g[ri, ci])]
+                total_ssd += float(cost[ri, ci])
+    return total_ssd, aligned
+
+
+def _best_axial_alignment_for_matched(
+    a_rel: np.ndarray,
+    b_rel: np.ndarray,
+    ops_a: np.ndarray,
+    buckets: Sequence[list[int]],
+    base_rots: Sequence[np.ndarray],
+    axis: np.ndarray,
+) -> np.ndarray | None:
+    """Optimize 1D azimuthal rotation around ``axis`` with Procrustes refinement."""
+    two_pi = 2.0 * np.pi
+    axis_row = axis[None, :]
+    a_perp = project_orthogonal_to_basis(a_rel, axis_row)
+    a_perp_norms = np.linalg.norm(a_perp, axis=1)
+    anchor_k = int(np.argmax(a_perp_norms))
+    anchor_bucket = (
+        next((b for b in buckets if anchor_k in b), [anchor_k])
+        if float(a_perp_norms[anchor_k]) > 1e-8
+        else []
+    )
+    grid_angles = [two_pi * m / 12.0 for m in range(12)]
+    best_ssd, best_aligned = float("inf"), None
+
+    for r0 in base_rots:
+        cand_angles = list(grid_angles)
+        if anchor_bucket:
+            target_p = a_perp[anchor_k]
+            b0 = b_rel @ r0.T
+            for v in anchor_bucket:
+                w_perp = project_orthogonal_to_basis(ops_a @ b0[v], axis_row)
+                valid_w = w_perp[np.linalg.norm(w_perp, axis=1) > 1e-8]
+                if len(valid_w):
+                    cand_angles.extend(
+                        np.arctan2(
+                            np.cross(valid_w, target_p) @ axis, valid_w @ target_p
+                        ).tolist()
+                    )
+        seen_angles: list[float] = []
+        local_best_ssd, local_best_phi, local_best_aligned = float("inf"), 0.0, None
+        for raw_phi in cand_angles:
+            phi = float(raw_phi % two_pi)
+            if any(abs((phi - p + np.pi) % two_pi - np.pi) < 1e-5 for p in seen_angles):
+                continue
+            seen_angles.append(phi)
+            ssd, aligned = _solve_bucket_hungarian_assignment(
+                a_rel, b_rel, ops_a, buckets, rotation_matrix_axis_angle(axis, phi) @ r0
+            )
+            if ssd < local_best_ssd:
+                local_best_ssd, local_best_phi, local_best_aligned = ssd, phi, aligned
+
+        phi_cur = local_best_phi
+        for _ in range(3):
+            if local_best_aligned is None:
+                break
+            u_p = project_orthogonal_to_basis(local_best_aligned, axis_row)
+            s_sum = float(np.sum(np.cross(u_p, a_perp) @ axis))
+            c_sum = float(np.sum(u_p * a_perp))
+            dphi = float(np.arctan2(s_sum, c_sum))
+            if s_sum * s_sum + c_sum * c_sum <= 1e-16 or abs(dphi) < 1e-10:
+                break
+            phi_cur = float((phi_cur + dphi) % two_pi)
+            ssd, aligned = _solve_bucket_hungarian_assignment(
+                a_rel,
+                b_rel,
+                ops_a,
+                buckets,
+                rotation_matrix_axis_angle(axis, phi_cur) @ r0,
+            )
+            if ssd >= local_best_ssd - 1e-14:
+                break
+            local_best_ssd, local_best_aligned = ssd, aligned
+        if local_best_aligned is not None and local_best_ssd < best_ssd:
+            best_ssd, best_aligned = local_best_ssd, local_best_aligned
+    return best_aligned
+
+
+def _best_frame_alignment_for_matched(
+    mode: str,
+    base_rots: Sequence[np.ndarray],
+    axis: np.ndarray | None,
+    a_rel: np.ndarray,
+    b_rel: np.ndarray,
+    ops_a: np.ndarray,
+    buckets: Sequence[list[int]],
+    seed_rots: Sequence[np.ndarray],
+) -> np.ndarray | None:
+    """Select the lowest-SSD symmetry-frame alignment across normalizer cosets."""
+    if mode == "discrete":
+        return min(
+            (
+                _solve_bucket_hungarian_assignment(a_rel, b_rel, ops_a, buckets, rot)
+                for rot in base_rots
+            ),
+            key=lambda item: item[0],
+        )[1]
+    if mode == "axial" and axis is not None:
+        return _best_axial_alignment_for_matched(
+            a_rel, b_rel, ops_a, buckets, base_rots, axis
+        )
+
+    best_ssd, best_aligned = float("inf"), None
+    for rot_cur in seed_rots:
+        for _ in range(4):
+            ssd, aligned = _solve_bucket_hungarian_assignment(
+                a_rel, b_rel, ops_a, buckets, rot_cur
+            )
+            if ssd < best_ssd:
+                best_ssd, best_aligned = ssd, aligned
+            if len(a_rel) == 1:
+                na, nb = (
+                    float(np.linalg.norm(a_rel[0])),
+                    float(np.linalg.norm(aligned[0])),
+                )
+                if na <= 1e-12 or nb <= 1e-12:
+                    break
+                delta_r = rotation_matrix_a_to_b(aligned[0] / nb, a_rel[0] / na)
+            else:
+                delta_r = np.asarray(kabsch_rotation(a_rel, aligned), dtype=np.float64)
+            if np.allclose(delta_r, np.eye(3, dtype=np.float64), atol=1e-9):
+                break
+            rot_cur = delta_r @ rot_cur
+    return best_aligned
+
+
+def _align_matched_reps(
+    pos_b: np.ndarray,
+    matched_b: Sequence[int],
+    pos_a: np.ndarray,
+    reps_a: Sequence[int],
+    *,
+    ops_a: np.ndarray | None = None,
+    ops_b: np.ndarray | None = None,
+    center_a: np.ndarray | None = None,
+    center_b: np.ndarray | None = None,
+    zs_a: Sequence[int] | None = None,
+    mults_a: Sequence[int] | None = None,
+    zs_b: Sequence[int] | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+) -> np.ndarray | None:
+    """Align ``pos_b[matched_b]`` onto ``pos_a[reps_a]`` in Parent A's symmetry frame.
+
+    When world-frame group operations ``ops_a`` and ``ops_b`` are provided,
+    conjugates Parent B's symmetry frame onto Parent A's across the normalizer
+    cosets of the point group and, for each matched orbit (optimally assigned
+    within equal ``(Z, multiplicity)`` buckets), selects the symmetry-equivalent
+    orbit image ``g @ R @ (rep_b - center_b) + center_a`` closest to ``rep_a``.
+    This makes alignment strictly invariant to atom index permutations.
+    """
+    ctr_a = (
+        np.asarray(center_a, dtype=np.float64)
+        if center_a is not None
+        else pos_a.mean(axis=0)
+    )
+    ctr_b = (
+        np.asarray(center_b, dtype=np.float64)
+        if center_b is not None
+        else pos_b.mean(axis=0)
+    )
+    reps_a_list = [int(i) for i in reps_a]
+    a_rel = np.asarray(pos_a[reps_a_list], dtype=np.float64) - ctr_a
+    b_rel = np.asarray(pos_b[[int(i) for i in matched_b]], dtype=np.float64) - ctr_b
+
+    if ops_a is not None and ops_b is not None:
+        if ops_a.ndim != 3 or ops_b.ndim != 3 or ops_a.shape != ops_b.shape:
+            return None
+        if len(ops_a) <= 1 or len(a_rel) == 0:
+            return _kabsch_align_about_origin(b_rel, a_rel) + ctr_a
+    else:
+        return _kabsch_align_about_origin(b_rel, a_rel) + ctr_a
+
+    if zs_a is not None:
+        bucket_map: dict[tuple[int, int], list[int]] = {}
+        for k, idx_a in enumerate(reps_a_list):
+            m_k = int(mults_a[k]) if mults_a is not None and k < len(mults_a) else 1
+            bucket_map.setdefault((int(zs_a[idx_a]), m_k), []).append(k)
+        buckets = list(bucket_map.values())
+    else:
+        buckets = [[k] for k in range(len(reps_a_list))]
+
+    mode, base_rots, axis = _operation_alignment_candidates(
+        ops_b, ops_a, tol=float(tol), dedup_modulo_target=True
+    )
+    if mode == "none" or not base_rots:
+        logger.debug(
+            "Point-group operation alignment found no valid conjugation (mode=%s)",
+            mode,
+        )
+        return None
+
+    seed_rots: list[np.ndarray] = []
+    if mode == "spherical":
+        seed_rots = [
+            np.eye(3, dtype=np.float64),
+            *_principal_frame_rotations(
+                pos_a, ctr_a, pos_b, ctr_b, zs_a=zs_a, zs_b=zs_b
+            ),
+        ]
+        if len(a_rel) >= 2:
+            seed_rots.append(
+                np.asarray(kabsch_rotation(a_rel, b_rel), dtype=np.float64)
+            )
+    best_aligned = _best_frame_alignment_for_matched(
+        mode, base_rots, axis, a_rel, b_rel, ops_a, buckets, seed_rots
+    )
+    if best_aligned is None:
+        return None
+    return best_aligned + ctr_a
+
+
+def _loosened_tolerances(tol: float, rmsd_max: float) -> list[float]:
+    """Ascending loosened primary tolerances up to ``min(1.5 * rmsd_max, 0.5)``."""
+    cap = min(max(tol, rmsd_max * 1.5), _LOOSENED_TOL_CAP)
+    if cap <= tol:
+        return []
+    cands: list[float] = []
+    cur = tol * 2.0
+    while cur < cap:
+        cands.append(cur)
+        cur *= 2.0
+    for mult in (1.0, 1.5):
+        val = min(rmsd_max * mult, cap)
+        if val > tol:
+            cands.append(val)
+    out: list[float] = []
+    for val in sorted(cands):
+        if not out or val > out[-1] * 1.15:
+            out.append(val)
+    return out
+
+
+def _symmetrize_candidate_tolerances(
+    tol: float,
+    pg: str | None,
+    rmsd_max: float | None,
+) -> list[float]:
+    """Return ``[tol]`` plus ascending loosened tolerances when ``pg`` & ``rmsd_max`` are set."""
+    if (
+        pg is None
+        or rmsd_max is None
+        or not np.isfinite(float(rmsd_max))
+        or float(rmsd_max) <= 0.0
+    ):
+        return [tol]
+    return [tol, *_loosened_tolerances(tol, float(rmsd_max))]
+
+
+def symmetrize_cluster_core(
+    atoms: Atoms,
+    *,
+    point_group: str | None = None,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    rmsd_max: float | None = None,
+    target_point_group: str | None = None,
+    update_tags: bool = True,
+) -> tuple[Atoms, float, ClusterSymmetry]:
+    """Project the core onto ``point_group`` (or detected group) and return RMS.
+
+    When ``point_group`` is not cleanly projected at strict ``tol`` and
+    ``rmsd_max`` is provided, retries ``molsymm.analyze`` + ``symmetrize``
+    across ascending loosened tolerances until a complete-order group yields
+    ``rms <= rmsd_max`` and passes post-projection containment at strict ``tol``.
+
+    Raises:
+        SCGOValidationError: If symmetrize fails or RMS exceeds ``rmsd_max``.
+    """
+    tol_f = _validate_tol(tol)
+    start, end = resolve_core_bounds(
+        atoms,
+        n_slab=n_slab,
+        n_core=n_core,
+        adsorbate_definition=adsorbate_definition,
+    )
+    core = atoms[start:end]
+    if len(core) == 0:
+        if normalize_point_group(point_group) is not None:
+            raise SCGOValidationError(
+                f"Cannot symmetrize empty core to point group {point_group!r}."
+            )
+        sym = analyze_cluster_symmetry(
+            atoms,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol_f,
+        )
+        return atoms.copy(), 0.0, sym
+
+    zs = _atomic_numbers_from_atoms(core)
+    f_pos = _prepare_molsymm_positions(core.get_positions(), len(zs))
+    pg = normalize_point_group(point_group)
+    expected_order = group_order_hint(pg) if pg is not None else None
+    candidate_tols = _symmetrize_candidate_tolerances(tol_f, pg, rmsd_max)
+    n_core_resolved = n_core if n_core is not None else (end - start)
+
+    first_analysis_err: Exception | None = None
+    last_symmetrize_err: SCGOValidationError | None = None
+
+    for cand_tol in candidate_tols:
+        try:
+            analysis = molsymm.analyze(zs, f_pos, primary=cand_tol)
+            detected = normalize_point_group(str(analysis.point_group))
+            allow_linear_supergroup = len(zs) == 2 or pg in INFINITE_POINT_GROUPS
+            linear_supergroup = (
+                pg is not None
+                and detected in INFINITE_POINT_GROUPS
+                and contains_required_point_group(
+                    detected, pg, use_known_higher_groups=allow_linear_supergroup
+                )
+            )
+            if not linear_supergroup:
+                _select_point_group_on_analysis(analysis, pg)
+        except (RuntimeError, SCGOValidationError) as exc:
+            if first_analysis_err is None:
+                first_analysis_err = exc
+            continue
+
+        # Reject incomplete boundary detections (e.g. a finite group detected
+        # without all of its operations) so the ladder advances to the first
+        # closed group representation. Infinite linear supergroups have order 0.
+        if (
+            expected_order is not None
+            and not linear_supergroup
+            and detected not in INFINITE_POINT_GROUPS
+            and int(analysis.order) < expected_order
+        ):
+            last_symmetrize_err = SCGOValidationError(
+                f"Point-group analysis for {pg!r} at tol={cand_tol} returned "
+                f"incomplete order {int(analysis.order)} < {expected_order}."
+            )
+            continue
+
+        try:
+            rms, xyz = analysis.symmetrize()
+        except RuntimeError as exc:
+            last_symmetrize_err = SCGOValidationError(f"Symmetrize failed: {exc}")
+            continue
+
+        rms_f = float(rms)
+        xyz_arr = np.asarray(xyz, dtype=np.float64)
+        if not np.isfinite(rms_f) or not np.all(np.isfinite(xyz_arr)):
+            last_symmetrize_err = SCGOValidationError(
+                "Symmetrize produced non-finite coordinates or RMS."
+            )
+            continue
+
+        if rmsd_max is not None and rms_f > float(rmsd_max):
+            last_symmetrize_err = SCGOValidationError(
+                f"Symmetrize RMS {rms_f:.4g} Å exceeds symmetry_rmsd_max={rmsd_max}."
+            )
+            continue
+
+        result = _write_core_positions(atoms, start, end, xyz_arr)
+        if (
+            cand_tol == tol_f
+            and rms_f < 1e-10
+            and (pg is None or detected == pg or linear_supergroup)
+        ):
+            sym = _cluster_symmetry_from_analysis(
+                analysis, zs, tol=tol_f, core_start=start
+            )
+        else:
+            try:
+                sym = analyze_cluster_symmetry(
+                    result,
+                    n_slab=n_slab,
+                    n_core=n_core_resolved,
+                    adsorbate_definition=adsorbate_definition,
+                    tol=tol_f,
+                )
+            except SCGOValidationError as exc:
+                last_symmetrize_err = exc
+                continue
+
+        if pg is not None and (
+            not contains_required_point_group(
+                sym.point_group, pg, detected_subgroups=sym.subgroups
+            )
+            or (
+                expected_order is not None
+                and sym.point_group not in INFINITE_POINT_GROUPS
+                and sym.order < expected_order
+            )
+        ):
+            last_symmetrize_err = SCGOValidationError(
+                f"Cluster point group {sym.point_group!r} (order={sym.order}) "
+                f"does not contain required {pg!r} at tol={tol_f} after symmetrize."
+            )
+            continue
+
+        if update_tags:
+            apply_symmetry_tags(
+                result,
+                sym,
+                target_point_group=target_point_group or point_group,
+                broken=False,
+            )
+        return result, rms_f, sym
+
+    if last_symmetrize_err is not None:
+        raise last_symmetrize_err
+    if isinstance(first_analysis_err, SCGOValidationError):
+        raise first_analysis_err
+    raise SCGOValidationError(
+        f"Point-group analysis failed during symmetrize: {first_analysis_err}"
+    ) from first_analysis_err

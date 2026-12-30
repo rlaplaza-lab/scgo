@@ -32,15 +32,13 @@ Choosing a substrate
    * - Graphite (pristine)
      - Multi-layer support; the deposited cluster sits on the top graphene
        sheet. Built with :func:`~scgo.make_graphite_surface_config`
-       (default: HOPG 5×5 × 3 layers) or
-       :func:`~scgo.make_hopg_5x5_graphite_surface_config`.
+       (default: HOPG 5×5 × 3 layers).
    * - Graphene (pristine, monolayer)
      - Single free-standing sheet. Built with
        :func:`~scgo.make_graphene_surface_config`.
    * - Defected graphite
      - Graphite with one or more top-layer carbon vacancies. Built with
-       :func:`~scgo.make_defected_graphite_surface_config` or
-       :func:`~scgo.make_hopg_5x5_defected_graphite_surface_config`.
+       :func:`~scgo.make_defected_graphite_surface_config`.
    * - Monovacancy graphene
      - Single-layer graphene with one removed carbon atom; placement can target
        the vacancy. Built with :func:`~scgo.make_graphene_surface_config`
@@ -76,22 +74,38 @@ The presets build the slab, configure deposition heights, and return a ready
 
 Both configs set ``fix_all_slab_atoms=False`` with ``n_relax_top_slab_layers=1``
 so the surface layer can relax with the deposited cluster. Raise the layer count
-or pass ``fix_all_slab_atoms=True`` to freeze the whole slab.
+or pass ``fix_all_slab_atoms=True`` to freeze the whole slab. Graphite presets
+stack odd layers with Bernal AB primitive-cell shift ``(2 * a1 + a2) / 3`` at
+``3.35`` Å interlayer spacing and shift the stack by ``vacuum / 2`` along ``z``
+inside ``cell_z = (layers - 1) * 3.35 + vacuum`` so equal vacuum clearance sits
+above and below the slab.
 
-Metal-carbon contacts (for example Pt on graphite or graphene) are often longer
-than a default ``1.4×`` covalent-radius sum. Loosen only that contact via
-``go_params["connectivity_factor"]`` (also used by the final structural check),
-for example ``{"Pt": 1.4, "C": 1.4, "Pt-C": 1.8}``.
+Metal–carbon contacts use the same ``1.2`` cutoff (Pt–C is about 2.54 Å).
+A longer contact is a pair override, for example
+``{"Pt": 1.2, "C": 1.2, "Pt-C": 1.8}``.
 
 Defective slabs
 ---------------
 
 Defects are recorded on the returned ``Atoms`` so the deposition pipeline can
-see them. Two pieces of metadata are written to ``slab.info``:
+see them. Defect builders populate ``slab.info`` (on top
+of the Bernal AB ``(2 * a1 + a2) / 3`` primitive-cell stacking and exact
+``vacuum / 2`` ``z``-centering used by all graphite builders):
 
-* ``vacancy_cartesian_angstrom``: the Cartesian position (3-vector) of the
-  removed atom (the first removed atom for multi-vacancy graphite).
-* ``vacancy_removed_original_index_zero_based``: its index in the pristine slab.
+* ``vacancies_cartesian_angstrom``: list of Cartesian positions (3-vectors, Å)
+  for every removed top-layer atom on defected graphite slabs
+  (:func:`~scgo.surface.presets.build_defected_graphite_slab`). When
+  multiple vacancies are present, defect-biased placement samples uniformly
+  across this list.
+* ``vacancy_cartesian_angstrom``: the Cartesian position (3-vector, Å) of the
+  removed atom (the first removed atom in index order for multi-vacancy
+  graphite), used directly for single-vacancy slabs.
+* ``vacancy_removed_original_index_zero_based`` and
+  ``vacancies_removed_original_indices_zero_based``: zero-based indices of the
+  first and all removed atoms in the pristine slab.
+* ``vacancies_sublattice``: list of ``"alpha"`` (atop a lower-layer carbon) or
+  ``"beta"`` (above a lower-layer hexagon center) Bernal sublattice labels for
+  each removed top-layer atom when ``layers >= 2``.
 
 Graphite with vacancies
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -146,11 +160,15 @@ N-doped graphite
 Defect-biased nanoparticle placement
 ------------------------------------
 
-By default the deposited cluster is placed on a random slab atom (with a small
-in-plane jitter). When a slab carries ``vacancy_cartesian_angstrom`` and you set
-``defect_bias_probability > 0`` on the config, a fraction of placements land on
-the vacancy, while the rest stay random. That keeps some defect coverage without
-losing diversity.
+By default, non-biased lateral placement centers the deposited cluster on a
+random **top-layer** slab atom (with ``0.1 * cluster_radius`` in-plane jitter,
+or a uniform fractional cell shift for a single atom). When a slab carries
+``vacancies_cartesian_angstrom`` or ``vacancy_cartesian_angstrom`` and you set
+``defect_bias_probability > 0`` on the config, that fraction of placements
+centers on a recorded vacancy (sampled uniformly when multiple vacancies exist)
+with in-plane jitter ``max(0.1 * cluster_radius, 0.2)`` Å (enforcing a ``0.2`` Å
+minimum lateral jitter even for single-atom deposits), while the rest stay
+random. That keeps defect coverage without losing diversity.
 
 .. code-block:: python
 
@@ -202,7 +220,12 @@ relax its surface region:
    )
 
 Add an adsorbate (for example ``OH``) and switch to ``surface_adsorbate`` to
-optimize the top layers plus the fragment. See :doc:`/quickstart` for the full
+optimize the top layers plus the fragment. On multimetallic slabs, initial
+candidates keep slot 0 at the input chemical ordering and diversify remaining
+slots across random-permuted, surface-segregated, and partially swapped alloy
+orderings; GA runs also enable ``anisotropic_rattle``, ``permutation``, and
+surface↔subsurface ``shell_swap`` mutations (plus alloy slab + adsorbate
+crossover on ``surface_adsorbate``). See :doc:`/quickstart` for the full
 adsorbate recipe.
 
 Tuning deposition
@@ -210,14 +233,16 @@ Tuning deposition
 
 Key options on :class:`~scgo.surface.config.SurfaceSystemConfig`:
 
-* ``adsorption_height_min`` / ``adsorption_height_max``: vertical gap between
-  slab top and cluster bottom. Graphene and n-doped graphite presets use
-  0.5-1.5 Å; graphite and defected-graphite presets use 0.5-1.0 Å. That range
-  keeps the cluster close to the surface (or to the vacancy neighbours). You
-  can widen or override it per run. Accepted placements still pass a clash
-  check (``blmin_ratio = 0.7``).
-* ``max_placement_attempts``: retries per structure (default 1000 for the
-  presets) before giving up on a sterically valid placement.
+* ``adsorption_height_min`` / ``adsorption_height_max``: optional gap between
+  the slab top and the lowest cluster atom. :class:`~scgo.surface.config.SurfaceSystemConfig`
+  and all graphite and graphene presets default both to ``None``, which samples
+  the species-derived covalent window from ``0.7 * (r_i + r_j)`` to
+  ``connectivity_factor * (r_i + r_j)``. Any explicit band is intersected with
+  that covalent window, and accepted placements must also pass the ``0.7``
+  steric clash check.
+* ``max_placement_attempts``: retries per structure (default ``200`` on
+  ``SurfaceSystemConfig``; ``1000`` on the graphite and graphene presets)
+  before giving up on a sterically valid placement.
 * ``defect_bias_probability``: fraction of placements targeting the vacancy
   (0.0-1.0; ignored when the slab has no recorded vacancy).
 * ``fix_all_slab_atoms`` / ``n_relax_top_slab_layers``: how much of the slab
@@ -239,16 +264,13 @@ For full control, build the ``Atoms`` directly and wrap them in a config:
 
    cfg = SurfaceSystemConfig(
        slab=defected,
-       adsorption_height_min=0.5,
-       adsorption_height_max=1.5,
+       fix_all_slab_atoms=False,
        n_relax_top_slab_layers=1,
        defect_bias_probability=0.5,
    )
 
 Available builders in :mod:`scgo.surface.presets`:
-``build_graphite_slab``, ``build_hopg_5x5_graphite_slab``,
-``build_defected_graphite_slab``, ``build_hopg_5x5_defected_graphite_slab``,
+``build_graphite_slab``, ``build_defected_graphite_slab``,
 ``build_n_doped_graphite_slab``, ``build_graphene_slab``,
 ``build_monovacancy_graphene_slab``. The config wrappers
-(``make_*_surface_config``, including the HOPG 5×5 helpers) are the
-recommended entry point for GO runs.
+(``make_*_surface_config``) are the recommended entry point for GO runs.

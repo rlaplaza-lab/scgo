@@ -21,7 +21,30 @@ Combine atoms
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: _*
+
+Geometry math
+-------------
+
+.. automodule:: scgo.utils.geometry_math
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+Cache
+-----
+
+.. automodule:: scgo.utils.cache
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+RNG helpers
+-----------
+
+.. automodule:: scgo.utils.rng_helpers
+   :members:
+   :undoc-members:
+   :show-inheritance:
 
 Logging
 -------
@@ -59,10 +82,10 @@ Output path helpers
    :show-inheritance:
    :exclude-members: _*
 
-Path keys
----------
+Search budget
+-------------
 
-.. automodule:: scgo.utils.path_keys
+.. automodule:: scgo.utils.search_budget
    :members:
    :undoc-members:
    :show-inheritance:

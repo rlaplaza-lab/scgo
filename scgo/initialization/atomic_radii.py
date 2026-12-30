@@ -1,35 +1,38 @@
-"""Atomic radii with ASE gap-filling, interpolation, and per-element caching.
+"""Atomic radii with Alvarez/ASE lookup and per-element caching.
 
-ASE's ``vdw_radii`` table has NaN for many transition metals and lanthanides.
-Missing values are resolved once per element via linear interpolation (or
-extrapolation) along atomic number, with a scaled-covalent fallback for VdW.
-Resolved values are cached so production runs do not repeat work or log noise.
-
-Important: interpolation is **VdW-only**. ASE's ``covalent_radii`` table has no
-gaps (every element is present), so there is nothing to interpolate there; the
-``covalent_radii * 1.3`` fallback only applies to VdW lookups. The VdW values
-feed two qualitative geometry estimates only: :func:`compute_cell_side` padding
-and :func:`estimate_fragment_footprint_radius`. They are NOT used for
-quantitative (bonding / clash) purposes — for that use
-``ase.data.vdw_alvarez`` or the gap-filled covalent radii.
+Van-der-Waals radii resolve first from ``ase.data.vdw_alvarez`` (complete
+experimental coverage across main-group, transition-metal, and lanthanide
+elements up to Z=103), then ``ase.data.vdw_radii``, falling back to
+``covalent_radii * 1.3`` only for unmeasured radioactive/superheavy elements.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+import threading
+from collections.abc import Callable, Iterable, Sequence
 from functools import lru_cache
-from typing import TYPE_CHECKING
 
 import numpy as np
-from ase.data import atomic_numbers, chemical_symbols, covalent_radii, vdw_radii
+from ase.data import (
+    atomic_numbers,
+    chemical_symbols,
+    covalent_radii,
+    vdw_alvarez,
+    vdw_radii,
+)
 
+from scgo.constants import (
+    DEFAULT_REFERENCE_BOND_DIAMETER_A,
+    DEFAULT_VDW_STACKING_SCALE,
+)
 from scgo.exceptions import (
     SCGOValidationError,
 )
-
-if TYPE_CHECKING:
-    from ase import Atoms
+from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
+    SURFACE_LAYER_THICKNESS_SCALE,
+)
 
 # NOTE: Keep stdlib logging here to avoid early package-import cycles during
 # scgo bootstrap (initialization imports can execute before scgo.utils is ready).
@@ -37,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 VDW_COVALENT_FALLBACK_SCALE = 1.3
 
+_patched_log_lock = threading.Lock()
 _patched_log_keys: set[tuple[str, str]] = set()
 
 
@@ -44,57 +48,12 @@ def _is_valid_radius(value: float) -> bool:
     return bool(np.isfinite(value) and value > 0)
 
 
-def _interpolate_radius_at_z(z: int, radii: np.ndarray) -> float | None:
-    """Linearly interpolate or extrapolate a radius at atomic number ``z``.
-
-    Scans left and right for the nearest elements with finite positive radii.
-    """
-    n = len(radii)
-    if z <= 0 or z >= n:
-        return None
-
-    left: tuple[int, float] | None = None
-    for zz in range(z - 1, 0, -1):
-        if zz < n and _is_valid_radius(float(radii[zz])):
-            left = (zz, float(radii[zz]))
-            break
-
-    right: tuple[int, float] | None = None
-    for zz in range(z + 1, n):
-        if _is_valid_radius(float(radii[zz])):
-            right = (zz, float(radii[zz]))
-            break
-
-    if left is not None and right is not None:
-        left_z, left_val = left
-        right_z, right_val = right
-        weight = (z - left_z) / (right_z - left_z)
-        return left_val + weight * (right_val - left_val)
-
-    if left is not None:
-        left_z, left_val = left
-        for zz in range(left_z - 1, 0, -1):
-            if zz < n and _is_valid_radius(float(radii[zz])):
-                weight = (z - zz) / (left_z - zz)
-                return float(radii[zz]) + weight * (left_val - float(radii[zz]))
-        return left_val
-
-    if right is not None:
-        right_z, right_val = right
-        for zz in range(right_z + 1, n):
-            if _is_valid_radius(float(radii[zz])):
-                weight = (z - right_z) / (zz - right_z)
-                return right_val + weight * (float(radii[zz]) - right_val)
-        return right_val
-
-    return None
-
-
 def _log_patch_once(kind: str, symbol: str, message: str) -> None:
     key = (kind, symbol)
-    if key in _patched_log_keys:
-        return
-    _patched_log_keys.add(key)
+    with _patched_log_lock:
+        if key in _patched_log_keys:
+            return
+        _patched_log_keys.add(key)
     logger.info(message)
 
 
@@ -102,8 +61,8 @@ def _resolve_ase_radius(
     symbol: str,
     *,
     kind: str,
-    radii_table: np.ndarray,
-    fallback: float | None = None,
+    radii_tables: Sequence[np.ndarray],
+    fallback: Callable[[], float] | None = None,
 ) -> float:
     try:
         z = atomic_numbers[symbol]
@@ -112,66 +71,48 @@ def _resolve_ase_radius(
             f"Unknown element symbol: {symbol}. Could not find {kind} radius."
         ) from exc
 
-    raw = float(radii_table[z])
-    if _is_valid_radius(raw):
-        return raw
-
-    patched = _interpolate_radius_at_z(z, radii_table)
-    if patched is not None:
-        _log_patch_once(
-            kind,
-            symbol,
-            f"{kind.capitalize()} radius for {symbol} is missing/NaN in ASE; "
-            f"using interpolated value {patched:.3f} Å",
-        )
-        return patched
+    for table in radii_tables:
+        if 0 <= z < len(table):
+            raw = float(table[z])
+            if _is_valid_radius(raw):
+                return raw
 
     if fallback is not None:
-        _log_patch_once(
-            kind,
-            symbol,
-            f"{kind.capitalize()} radius for {symbol} is missing/NaN in ASE; "
-            f"using fallback value {fallback:.3f} Å",
-        )
-        return fallback
+        fallback_value = float(fallback())
+        if _is_valid_radius(fallback_value):
+            _log_patch_once(
+                kind,
+                symbol,
+                f"{kind.capitalize()} radius for {symbol} is missing/NaN in ASE; "
+                f"using fallback value {fallback_value:.3f} Å",
+            )
+            return fallback_value
 
     raise SCGOValidationError(
         f"Could not resolve {kind} radius for {symbol}: ASE value is invalid "
-        "and interpolation/extrapolation failed."
+        "and fallback failed."
     )
 
 
 @lru_cache(maxsize=256)
 def get_covalent_radius(symbol: str) -> float:
     """Return the covalent radius for ``symbol`` in Angstroms."""
-    return _resolve_ase_radius(symbol, kind="covalent", radii_table=covalent_radii)
+    return _resolve_ase_radius(symbol, kind="covalent", radii_tables=(covalent_radii,))
 
 
 @lru_cache(maxsize=256)
 def get_vdw_radius(symbol: str) -> float:
     """Return the van-der-Waals radius for ``symbol`` in Angstroms.
 
-    Used only for qualitative geometry padding (cell side / fragment footprint),
-    never for quantitative bonding or clash gating. Missing/NaN values are filled
-    by linear interpolation along atomic number, falling back to
-    ``covalent_radius * 1.3``.
+    Resolves first from ``ase.data.vdw_alvarez.vdw_radii`` (complete across
+    transition metals and lanthanides), then ``ase.data.vdw_radii``, falling
+    back to ``covalent_radius * 1.3`` for unmeasured radioactive/superheavy Z.
     """
-    try:
-        z = atomic_numbers[symbol]
-    except KeyError as exc:
-        raise SCGOValidationError(
-            f"Unknown element symbol: {symbol}. Could not find vdw radius."
-        ) from exc
-
-    raw = float(vdw_radii[z])
-    if _is_valid_radius(raw):
-        return raw
-
     return _resolve_ase_radius(
         symbol,
         kind="vdw",
-        radii_table=vdw_radii,
-        fallback=get_covalent_radius(symbol) * VDW_COVALENT_FALLBACK_SCALE,
+        radii_tables=(vdw_alvarez.vdw_radii, vdw_radii),
+        fallback=lambda: get_covalent_radius(symbol) * VDW_COVALENT_FALLBACK_SCALE,
     )
 
 
@@ -180,18 +121,24 @@ def clear_atomic_radii_cache() -> None:
     get_covalent_radius.cache_clear()
     get_covalent_radius_by_z.cache_clear()
     get_vdw_radius.cache_clear()
-    _patched_log_keys.clear()
+    with _patched_log_lock:
+        _patched_log_keys.clear()
 
 
 @lru_cache(maxsize=256)
 def get_covalent_radius_by_z(z: int) -> float:
     """Return the covalent radius for atomic number ``z`` in Angstroms."""
-    return get_covalent_radius(chemical_symbols[int(z)])
+    z_int = int(z)
+    if not (1 <= z_int < len(chemical_symbols)):
+        raise SCGOValidationError(
+            f"Invalid atomic number: {z}. Expected 1 <= z < {len(chemical_symbols)}."
+        )
+    return get_covalent_radius(chemical_symbols[z_int])
 
 
 def build_blmin_from_zs(
     zs: Iterable[int],
-    ratio: float = 0.7,
+    ratio: float = BLMIN_RATIO_DEFAULT,
 ) -> dict[tuple[int, int], float]:
     """Build an ASE-compatible blmin table using scgo gap-filled covalent radii."""
     unique = sorted({int(z) for z in zs})
@@ -207,35 +154,77 @@ def build_blmin_from_zs(
     return out
 
 
+def symbols_to_atomic_numbers(symbols: Iterable[str]) -> list[int]:
+    """Convert element symbols to atomic numbers, raising on unknown symbols."""
+    zs: list[int] = []
+    for s in symbols:
+        sym = str(s)
+        z = atomic_numbers.get(sym)
+        if z is None:
+            raise SCGOValidationError(f"Unknown element symbol: {sym!r}")
+        zs.append(int(z))
+    return zs
+
+
 def build_blmin(
-    symbols: Iterable[str], ratio: float = 0.7
+    symbols: Iterable[str], ratio: float = BLMIN_RATIO_DEFAULT
 ) -> dict[tuple[int, int], float]:
     """Build an ASE-compatible blmin table for the given element symbols."""
-    zs = [atomic_numbers[str(s)] for s in symbols]
-    return build_blmin_from_zs(zs, ratio)
+    return build_blmin_from_zs(symbols_to_atomic_numbers(symbols), ratio)
 
 
-def cluster_passes_ga_blmin(
-    atoms: Atoms,
-    blmin_ratio: float,
-) -> bool:
-    """Return True if ``atoms`` satisfies ASE GA steric checks at ``blmin_ratio``."""
-    from ase_ga.utilities import atoms_too_close
-
-    blmin = build_blmin_from_zs(atoms.get_atomic_numbers(), ratio=blmin_ratio)
-    return not atoms_too_close(atoms, blmin, use_tags=False)
+def covalent_radii_array(symbols: Sequence[str]) -> np.ndarray:
+    """Covalent radii (Å) for every symbol, in the same order."""
+    return np.array([get_covalent_radius(s) for s in symbols], dtype=float)
 
 
 def resolve_steric_floor(
     min_distance_factor: float,
     blmin_ratio: float | None,
 ) -> float:
-    """Minimum clash factor for placement: at least ``blmin_ratio`` when set.
+    """Return the steric scale used for a placement clash check.
 
-    Returns ``max(min_distance_factor, blmin_ratio)`` so the tighter of the
-    validation fallback (``min_distance_factor``) and the GA steric scale
-    (``blmin_ratio``) wins. When ``blmin_ratio`` is None only the fallback applies.
+    The requested scale is ``min_distance_factor``, or the larger of that and
+    ``blmin_ratio`` when a ratio is set. The result is then raised to the
+    hard cap.
     """
+    # Importing ``scgo.system_types`` loads validation, which loads geometry
+    # helpers, which load this module. Keep the helper import local.
+    from scgo.system_types.connectivity_factor import effective_clash_factor
+
     if blmin_ratio is None:
-        return min_distance_factor
-    return max(min_distance_factor, blmin_ratio)
+        requested = min_distance_factor
+    else:
+        requested = max(min_distance_factor, blmin_ratio)
+    return effective_clash_factor(requested)
+
+
+def covalent_surface_layer_thickness(symbols: Iterable[str]) -> float:
+    """One covalent diameter of the largest species in ``symbols``."""
+    unique = {str(symbol) for symbol in symbols}
+    if not unique:
+        return 0.0
+    return SURFACE_LAYER_THICKNESS_SCALE * max(get_covalent_radius(s) for s in unique)
+
+
+def mean_covalent_bond_length(symbols: Iterable[str]) -> float:
+    """Mean covalent bond diameter ``2 * mean(r_cov)`` (Å) across ``symbols``."""
+    syms = [str(s) for s in symbols]
+    if not syms:
+        return DEFAULT_REFERENCE_BOND_DIAMETER_A
+    return float(2.0 * np.mean([get_covalent_radius(s) for s in syms]))
+
+
+def mean_covalent_bond_length_from_zs(zs: Iterable[int]) -> float:
+    """Mean covalent bond diameter ``2 * mean(r_cov)`` (Å) across atomic numbers."""
+    z_list = [int(z) for z in zs]
+    if not z_list:
+        return DEFAULT_REFERENCE_BOND_DIAMETER_A
+    return float(2.0 * np.mean([get_covalent_radius_by_z(z) for z in z_list]))
+
+
+def pair_vdw_threshold(
+    sym_a: str, sym_b: str, scale: float = DEFAULT_VDW_STACKING_SCALE
+) -> float:
+    """Alvarez van-der-Waals contact cutoff ``scale * (r_vdW(a) + r_vdW(b))`` (Å)."""
+    return (get_vdw_radius(str(sym_a)) + get_vdw_radius(str(sym_b))) * float(scale)

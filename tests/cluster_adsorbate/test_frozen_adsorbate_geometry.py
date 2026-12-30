@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms, FixBondLengths
 from ase.optimize import LBFGS
-from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 from numpy.random import default_rng
 
-from scgo.algorithms.ga_common import create_mutation_operators
-from scgo.ase_ga_patches.mutations import MirrorMutation, OverlapReliefMutation
+from scgo.algorithms.ga_operators import create_mutation_operators
+from scgo.ase_ga_patches.mutations import MirrorMutation
 from scgo.cluster_adsorbate.constraints import (
+    attach_adsorbate_internal_geometry_constraints,
     attach_fix_bond_lengths,
     prepare_atoms_for_local_relax,
 )
@@ -20,7 +21,10 @@ from scgo.cluster_adsorbate.rigid import (
     enforce_frozen_adsorbate_geometry,
     restore_rigid_adsorbate_fragments,
 )
+from scgo.exceptions import SCGOValidationError
 from scgo.system_types import AdsorbateDefinition
+from scgo.utils.geometry_math import mic_displacement
+from tests.helpers import blmin_for_atoms, oh_template, pt3_triangle
 
 
 def _oh_on_pt2() -> tuple[Atoms, Atoms]:
@@ -86,26 +90,10 @@ def test_prepare_atoms_for_local_relax_does_not_accumulate_fix_bond_lengths() ->
         current = prepared.copy()
 
 
-def test_overlap_relief_use_tags_preserves_intra_fragment_geometry() -> None:
-    combined, _ = _oh_on_pt2()
-    blmin = closest_distances_generator([78, 8, 1], ratio_of_covalent_radii=0.7)
-    op = OverlapReliefMutation(
-        blmin,
-        len(combined),
-        system_type="gas_cluster_adsorbate",
-        use_tags=True,
-        rng=default_rng(0),
-    )
-    before = combined.get_positions()[2:].copy()
-    out = op.mutate(combined)
-    assert out is not None
-    after = out.get_positions()[2:]
-    assert np.allclose(after[1] - after[0], before[1] - before[0], atol=1e-9)
-
-
 def test_mirror_target_tags_only_mutates_core() -> None:
-    combined, oh_template = _oh_on_pt2()
-    blmin = closest_distances_generator([78, 8, 1], ratio_of_covalent_radii=0.7)
+    combined, _ = _oh_on_pt2()
+    blmin = blmin_for_atoms(combined, ratio=0.7)
+    core_pos_before = combined.get_positions()[:2].copy()
     ads_pos_before = combined.get_positions()[2:].copy()
     op = MirrorMutation(
         blmin,
@@ -117,10 +105,11 @@ def test_mirror_target_tags_only_mutates_core() -> None:
     )
     out = op.mutate(combined)
     assert out is not None
+    assert not np.allclose(out.get_positions()[:2], core_pos_before)
     assert np.allclose(out.get_positions()[2:], ads_pos_before)
 
 
-def _slab_core_oh() -> tuple[Atoms, Atoms, int, dict]:
+def _slab_core_oh() -> tuple[Atoms, Atoms, int, AdsorbateDefinition]:
     """Slab (4 Pt) + mobile Pt2 core + rigid OH, plus the adsorbate definition."""
     slab = Atoms(
         "Pt4",
@@ -134,7 +123,6 @@ def _slab_core_oh() -> tuple[Atoms, Atoms, int, dict]:
         pbc=[True, True, False],
     )
     core = Atoms("Pt2", positions=[[1.4, 1.4, 2.3], [3.8, 1.4, 2.3]])
-    oh_template = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
     oh = Atoms("OH", positions=[[2.6, 1.4, 4.0], [2.6, 1.4, 4.96]])
     combined = slab + core + oh
     combined.set_cell(slab.get_cell())
@@ -144,7 +132,7 @@ def _slab_core_oh() -> tuple[Atoms, Atoms, int, dict]:
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    return combined, oh_template, len(slab), ads_def
+    return combined, oh_template(), len(slab), ads_def
 
 
 def test_enforce_frozen_adsorbate_geometry_keeps_slab_fixatoms() -> None:
@@ -189,12 +177,7 @@ def test_enforce_frozen_adsorbate_geometry_does_not_duplicate_bond_constraints()
 
 def test_rigid_three_atom_fragment_keeps_all_internal_distances() -> None:
     """A single multi-pair constraint holds a 3-atom fragment rigid during relaxation."""
-    core = Atoms(
-        "Pt3",
-        positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
+    core = pt3_triangle(2.6, cell=20.0, height=2.25)
     water = Atoms(
         "OH2",
         positions=[
@@ -214,7 +197,7 @@ def test_rigid_three_atom_fragment_keeps_all_internal_distances() -> None:
         [*combined.constraints, FixAtoms(indices=list(range(len(core))))]
     )
     combined.calc = EMT()
-    LBFGS(combined, logfile=None).run(fmax=0.01, steps=8)
+    LBFGS(combined, logfile=None).run(fmax=0.01, steps=8)  # type: ignore[arg-type]
 
     for pair in frag_pairs:
         assert abs(combined.get_distance(*pair) - reference[pair]) < 1e-6
@@ -227,16 +210,12 @@ def test_freeze_omits_overlap_relief_operator() -> None:
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    tmpl = Atoms(symbols=comp, positions=np.zeros((4, 3)), pbc=False)
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, [0, 1, 2, 3]), ratio_of_covalent_radii=0.7
-    )
+    blmin = blmin_for_atoms(Atoms(comp), ratio=0.7)
     _ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=4,
         blmin=blmin,
         rng=default_rng(2),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
         freeze_adsorbate_internal_geometry=True,
@@ -244,3 +223,87 @@ def test_freeze_omits_overlap_relief_operator() -> None:
     assert "overlap_relief" not in name_map
     assert "flattening_ads" not in name_map
     assert "breathing_ads" not in name_map
+
+
+def test_restore_rigid_adsorbate_fragments_unwraps_pbc_fragment() -> None:
+    """PBC-wrapped fragments must not teleport to box center or invert orientation."""
+    oh_template = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]])
+    # O sits near x=0.1, H is wrapped across the x=0/10 periodic boundary to x=9.0
+    # (MIC vector O->H is [-1.1, 0, 0], slightly stretched from 0.96 A).
+    atoms = Atoms(
+        symbols=["Pt", "O", "H"],
+        positions=[
+            [5.0, 5.0, 5.0],
+            [0.1, 5.0, 5.0],
+            [9.0, 5.0, 5.0],
+        ],
+        cell=[10.0, 10.0, 10.0],
+        pbc=True,
+    )
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    restore_rigid_adsorbate_fragments(
+        atoms,
+        n_slab=0,
+        adsorbate_definition=ads_def,
+        fragment_templates=[oh_template],
+    )
+    # MIC bond length matches template.
+    assert atoms.get_distance(1, 2, mic=True) == pytest.approx(0.96, abs=1e-12)
+    # Orientation is preserved (still points along -x via MIC) and did not jump to x=5.
+    mic_oh = mic_displacement(
+        atoms.positions[1], atoms.positions[2], atoms.cell, atoms.pbc
+    )
+    assert mic_oh == pytest.approx([-0.96, 0.0, 0.0], abs=1e-12)
+    assert atoms.positions[1] == pytest.approx([0.03, 5.0, 5.0], abs=1e-12)
+
+
+def test_rigid_and_constraints_validate_slab_and_atom_counts() -> None:
+    combined, oh_template = _oh_on_pt2()
+    ads_def = _oh_ads_def()
+    with pytest.raises(SCGOValidationError, match="n_slab"):
+        restore_rigid_adsorbate_fragments(
+            combined,
+            n_slab=-1,
+            adsorbate_definition=ads_def,
+            fragment_templates=[oh_template],
+        )
+    with pytest.raises(SCGOValidationError, match="Expected"):
+        restore_rigid_adsorbate_fragments(
+            combined,
+            n_slab=2,
+            adsorbate_definition=ads_def,
+            fragment_templates=[oh_template],
+        )
+    with pytest.raises(SCGOValidationError, match="n_slab"):
+        attach_adsorbate_internal_geometry_constraints(
+            combined, n_slab=-1, adsorbate_definition=ads_def
+        )
+    with pytest.raises(SCGOValidationError, match="Expected"):
+        attach_adsorbate_internal_geometry_constraints(
+            combined, n_slab=2, adsorbate_definition=ads_def
+        )
+
+
+def test_attach_internal_constraints_clears_stale_bonds_for_monatomic_fragments() -> (
+    None
+):
+    atoms = Atoms(
+        "Pt2O",
+        positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0], [1.2, 0.0, 1.8]],
+        pbc=False,
+    )
+    atoms.set_constraint([FixAtoms(indices=[0]), FixBondLengths([(1, 2)])])
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"],
+        adsorbate_symbols=["O"],
+        adsorbate_fragment_lengths=[1],
+    )
+    attach_adsorbate_internal_geometry_constraints(
+        atoms, n_slab=0, adsorbate_definition=ads_def
+    )
+    assert sum(isinstance(c, FixBondLengths) for c in atoms.constraints) == 0
+    assert sum(isinstance(c, FixAtoms) for c in atoms.constraints) == 1

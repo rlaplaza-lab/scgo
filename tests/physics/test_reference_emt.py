@@ -10,42 +10,37 @@ from ase.optimize import LBFGS
 from numpy.random import default_rng
 
 from scgo.cluster_adsorbate import ClusterAdsorbateConfig, place_fragment_on_cluster
-from scgo.cluster_adsorbate.placement import radii_derived_height_bounds
+from scgo.cluster_adsorbate.placement import _pair_height_bounds
 from scgo.initialization import create_initial_cluster
-from scgo.ts_search.transition_state import find_transition_state, interpolate_path
+from scgo.initialization.atomic_radii import get_covalent_radius
+from scgo.system_types import normalize_connectivity_factor
+from scgo.ts_search.neb_interpolation import interpolate_path
+from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.helpers import perform_local_relaxation
 from tests.constants import (
     EMT_PT2_BOND_ANG,
-    EMT_PT2_BOND_TOL_ANG,
     PT4_EMT_BARRIER_EV,
 )
-from tests.helpers import assert_nn_distances_in_band, assert_ts_result_valid
-
-
-def _oh_template() -> Atoms:
-    return Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]], pbc=False)
-
-
-def _pt3_triangle() -> Atoms:
-    return Atoms(
-        "Pt3",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.5, 0.0, 0.0],
-            [1.25, 2.165, 0.0],
-        ],
-        pbc=False,
-    )
+from tests.helpers import (
+    assert_nn_distances_in_band,
+    assert_ts_result_valid,
+    pt3_triangle,
+    ts_band_is_barrierless_endpoint,
+    ts_result_degraded_reason,
+)
+from tests.helpers import (
+    oh_template as _oh_template,
+)
 
 
 def test_pt2_bond_length_at_emt_minimum() -> None:
-    atoms = Atoms("Pt2", positions=[[0, 0, 0], [EMT_PT2_BOND_ANG, 0, 0]])
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
     atoms.calc = EMT()
     e0 = atoms.get_potential_energy()
-    energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.001, steps=20)
+    energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.001, steps=40)
     final_bond = atoms.get_distance(0, 1)
-    assert final_bond == pytest.approx(EMT_PT2_BOND_ANG, abs=EMT_PT2_BOND_TOL_ANG)
-    assert energy <= e0 + 1e-6
+    assert final_bond == pytest.approx(EMT_PT2_BOND_ANG, abs=0.02)
+    assert energy < e0 - 0.1
     assert np.isfinite(energy)
 
 
@@ -55,7 +50,7 @@ def test_pt3_nn_distances_after_init(rng) -> None:
 
 
 def test_oh_placement_height_within_bounds() -> None:
-    core = _pt3_triangle()
+    core = pt3_triangle()
     frag = _oh_template()
     cfg = ClusterAdsorbateConfig(max_placement_attempts=200)
     rng = default_rng(42)
@@ -71,7 +66,9 @@ def test_oh_placement_height_within_bounds() -> None:
     )
     assert placed is not None
     assert metadata.get("site_type") is not None
-    h_min, h_max = radii_derived_height_bounds(frag, core, anchor_index=0)
+    h_min, h_max = _pair_height_bounds(
+        "O", get_covalent_radius("O"), "Pt", normalize_connectivity_factor(1.2)
+    )
     combined = core + placed
     o_idx = len(core)
     min_pt_o = min(combined.get_distance(o_idx, i) for i in range(len(core)))
@@ -124,40 +121,42 @@ def test_pt4_isomerization_barrier_emt(pt4_tetrahedron, tmp_path) -> None:
         output_dir=str(output_dir),
         pair_id="pt4_tet_planar",
         n_images=9,
-        fmax=0.15,
-        neb_steps=250,
+        fmax=0.05,
+        neb_steps=400,
         climb=True,
         verbosity=0,
     )
+    assert ts_result_degraded_reason(result) is None, (
+        f"Pt4 EMT NEB degraded unexpectedly: {result.get('error')!r}"
+    )
+    assert result.get("status") == "success" or ts_band_is_barrierless_endpoint(
+        result
+    ), f"Pt4 EMT NEB failed without converging to a barrierless endpoint: {result!r}"
     assert_ts_result_valid(
         result,
         barrier_range=PT4_EMT_BARRIER_EV,
-        require_interior_ts=False,
+        require_interior_ts=(result.get("status") == "success"),
     )
-    if result.get("status") == "success":
-        assert_ts_result_valid(
-            result,
-            barrier_range=PT4_EMT_BARRIER_EV,
-            require_interior_ts=True,
-        )
 
 
 @pytest.mark.slow
 def test_misaligned_vs_aligned_neb_max_energy(h2_reactant, h2_product) -> None:
-    """Aligned interpolation should yield a lower maximum image energy than misaligned."""
+    """Permuted H2 product causes an atom-crossing clash unless endpoints are aligned."""
     calc = EMT()
+    permuted_product = h2_product[[1, 0]]
+    permuted_product.calc = EMT()
     aligned = interpolate_path(
         h2_reactant,
-        h2_product,
+        permuted_product,
         n_images=5,
-        method="idpp",
+        method="linear",
         align_endpoints=True,
     )
     misaligned = interpolate_path(
         h2_reactant,
-        h2_product,
+        permuted_product,
         n_images=5,
-        method="idpp",
+        method="linear",
         align_endpoints=False,
     )
     for img in aligned + misaligned:
@@ -166,4 +165,4 @@ def test_misaligned_vs_aligned_neb_max_energy(h2_reactant, h2_product) -> None:
     def _max_energy(images: list[Atoms]) -> float:
         return max(img.get_potential_energy() for img in images)
 
-    assert _max_energy(aligned) <= _max_energy(misaligned) + 0.05
+    assert _max_energy(aligned) < _max_energy(misaligned) - 1.0

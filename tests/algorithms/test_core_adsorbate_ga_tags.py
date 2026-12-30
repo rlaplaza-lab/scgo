@@ -5,18 +5,19 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
-from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
-from scgo.algorithms.ga_common import (
-    apply_mobile_core_ads_tags,
-    core_adsorbate_partition_counts,
-    core_adsorbate_partition_details,
+from scgo.algorithms.ga_operators import (
     create_ga_pairing,
     create_mutation_operators,
+)
+from scgo.algorithms.partition_metadata import (
+    apply_mobile_core_ads_tags,
+    core_adsorbate_partition_details,
     maybe_apply_mobile_core_ads_tags,
 )
 from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
 from scgo.system_types import AdsorbateDefinition
+from tests.helpers import blmin_for_atoms
 
 
 def test_apply_mobile_core_ads_tags() -> None:
@@ -37,7 +38,7 @@ def test_apply_mobile_core_ads_tags() -> None:
                 core_symbols=["Pt", "Pt"], adsorbate_symbols=["O", "H"]
             ),
             ["Pt", "Pt", "O", "H"],
-            (2, 2),
+            (2, [2]),
         ),
         (
             AdsorbateDefinition(
@@ -46,85 +47,145 @@ def test_apply_mobile_core_ads_tags() -> None:
             ["Pt", "Pt", "O", "H"],
             None,
         ),
+        (
+            AdsorbateDefinition(
+                core_symbols=["Pt", "Pt"],
+                adsorbate_symbols=["O", "H", "O", "H"],
+                adsorbate_fragment_lengths=[2, 2],
+            ),
+            ["Pt", "Pt", "O", "H", "O", "H"],
+            (2, [2, 2]),
+        ),
     ],
 )
-def test_core_adsorbate_partition_counts(
+def test_core_adsorbate_partition_details(
     ads: AdsorbateDefinition,
     composition: list[str],
-    expected: tuple[int, int] | None,
+    expected: tuple[int, list[int]] | None,
 ) -> None:
     assert (
-        core_adsorbate_partition_counts("gas_cluster_adsorbate", composition, ads)
+        core_adsorbate_partition_details("gas_cluster_adsorbate", composition, ads)
         == expected
     )
 
 
-def test_core_adsorbate_partition_details_fragment_lengths() -> None:
+@pytest.mark.parametrize(
+    ("helper_name", "bad_lengths"),
+    [
+        ("core_adsorbate_partition_details", [2]),
+        ("adsorbate_partition_metadata", [3]),
+    ],
+)
+def test_partition_helpers_reject_length_mismatch(
+    helper_name: str, bad_lengths: list[int]
+) -> None:
+    import scgo.algorithms.partition_metadata as pm
+    from scgo.exceptions import SCGOValidationError
+
     ads: AdsorbateDefinition = AdsorbateDefinition(
         core_symbols=["Pt", "Pt"],
         adsorbate_symbols=["O", "H", "O", "H"],
         adsorbate_fragment_lengths=[2, 2],
     )
-    details = core_adsorbate_partition_details(
-        "gas_cluster_adsorbate",
-        ["Pt", "Pt", "O", "H", "O", "H"],
-        ads,
-    )
-    assert details == (2, [2, 2])
-
-
-def test_core_adsorbate_partition_details_rejects_length_mismatch() -> None:
-    ads: AdsorbateDefinition = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H", "O", "H"],
-        adsorbate_fragment_lengths=[2],
-    )
-    from scgo.exceptions import SCGOValidationError
+    object.__setattr__(ads, "adsorbate_fragment_lengths", bad_lengths)
 
     with pytest.raises(SCGOValidationError, match="fragment_lengths"):
-        core_adsorbate_partition_details(
+        getattr(pm, helper_name)(
             "gas_cluster_adsorbate",
             ["Pt", "Pt", "O", "H", "O", "H"],
             ads,
         )
 
 
-def test_adsorbate_partition_metadata_rejects_length_mismatch() -> None:
-    from scgo.algorithms.ga_common import adsorbate_partition_metadata
-    from scgo.exceptions import SCGOValidationError
-
-    ads: AdsorbateDefinition = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H", "O", "H"],
-        adsorbate_fragment_lengths=[3],
-    )
-    with pytest.raises(SCGOValidationError, match="fragment_lengths"):
-        adsorbate_partition_metadata(
+@pytest.mark.parametrize(
+    (
+        "system_type",
+        "comp",
+        "ads",
+        "n_mobile",
+        "use_slab",
+        "expect_split",
+        "expect_targets",
+    ),
+    [
+        (
             "gas_cluster_adsorbate",
-            ["Pt", "Pt", "O", "H", "O", "H"],
-            ads,
+            ["Pt", "Pt", "O", "H"],
+            AdsorbateDefinition(
+                core_symbols=["Pt", "Pt"],
+                adsorbate_symbols=["O", "H"],
+            ),
+            4,
+            False,
+            True,
+            None,
+        ),
+        (
+            "surface_cluster_adsorbate",
+            ["Ag", "Ag", "Ag", "Ag", "O"],
+            AdsorbateDefinition(
+                core_symbols=["Ag", "Ag", "Ag", "Ag"],
+                adsorbate_symbols=["O"],
+                adsorbate_fragment_lengths=[1],
+            ),
+            5,
+            True,
+            True,
+            None,
+        ),
+        (
+            "surface_adsorbate",
+            ["O", "H"],
+            AdsorbateDefinition(
+                core_symbols=[],
+                adsorbate_symbols=["O", "H"],
+                adsorbate_fragment_lengths=[2],
+            ),
+            2,
+            True,
+            False,
+            [1],
+        ),
+    ],
+)
+def test_create_ga_pairing_split_core_by_system_type(
+    system_type, comp, ads, n_mobile, use_slab, expect_split, expect_targets
+) -> None:
+    slab = (
+        Atoms(
+            "C2",
+            positions=[[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]],
+            cell=[20, 20, 20],
+            pbc=True,
         )
-
-
-def test_create_ga_pairing_use_tags_for_two_block() -> None:
-    comp = ["Pt", "Pt", "O", "H"]
-    ads: AdsorbateDefinition = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H"],
+        if use_slab
+        else None
     )
-    at = Atoms(symbols=comp, positions=np.zeros((4, 3)), cell=[20, 20, 20], pbc=False)
+    mobile = Atoms(
+        symbols=comp,
+        positions=np.zeros((n_mobile, 3)),
+        cell=[20, 20, 20],
+        pbc=use_slab,
+    )
+    template = slab + mobile if slab is not None else mobile
     p = create_ga_pairing(
-        at,
-        4,
+        template,
+        n_mobile,
         np.random.default_rng(0),
-        system_type="gas_cluster_adsorbate",
+        system_type=system_type,
+        slab_atoms=slab,
         composition=comp,
         adsorbate_definition=ads,
         exploratory_crossover_probability=0.0,
     )
-    assert isinstance(p, CutAndSplicePairing)
-    assert p.use_tags is True
-    assert p.target_tags is None
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    assert isinstance(p, FragmentThenStructuralPairing)
+    structural = p.structural
+    assert isinstance(structural, CutAndSplicePairing)
+    assert structural.use_tags is True
+    assert structural.split_core_tag is expect_split
+    assert structural.target_tags == expect_targets
 
 
 def test_create_mutation_operators_two_block_tags_omit_distort() -> None:
@@ -135,15 +196,11 @@ def test_create_mutation_operators_two_block_tags_omit_distort() -> None:
         adsorbate_fragment_lengths=[2],
     )
     tmpl = Atoms(symbols=comp, positions=np.zeros((4, 3)), pbc=False)
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, [0, 1, 2, 3]), ratio_of_covalent_radii=0.7
-    )
     ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=4,
-        blmin=blmin,
+        blmin=blmin_for_atoms(tmpl),
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
     )
@@ -161,15 +218,11 @@ def test_create_mutation_operators_freeze_omits_ads_distort_ops() -> None:
         adsorbate_fragment_lengths=[2, 2],
     )
     tmpl = Atoms(symbols=comp, positions=np.zeros((6, 3)), pbc=False)
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, [0, 1, 2, 3, 4, 5]), ratio_of_covalent_radii=0.7
-    )
     _ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=6,
-        blmin=blmin,
+        blmin=blmin_for_atoms(tmpl),
         rng=np.random.default_rng(1),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
         freeze_adsorbate_internal_geometry=True,

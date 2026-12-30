@@ -1,193 +1,204 @@
-"""Mutation that translates adsorbate atoms parallel to the slab surface."""
-
-# fmt: off
+"""Mutation that translates adsorbate atoms along surface lattice vectors."""
 
 from __future__ import annotations
 
+from typing import Any, Unpack
 
 import numpy as np
 from ase import Atoms
-from ase_ga.offspring_creator import OffspringCreator
-from ase_ga.utilities import atoms_too_close, atoms_too_close_two_sets
 
-from scgo.ase_ga_patches.mutations._common import (
-    _filter_unique_tags,
-    _append_unique_unit_vector,
-    _ensure_rng,
-    _preserves_mobile_connectivity,
-    _resolve_op_connectivity_factor,
+from scgo.ase_ga_patches.mutations._context import _MutationContext
+from scgo.ase_ga_patches.mutations._geometry import (
+    _NORM_EPS,
+    _get_slab_top_layer,
+    _pca_sorted_eigenvectors,
+    iter_budgeted_candidates,
+    moved_past_identity,
 )
-from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
-from scgo.system_types import SystemType, get_system_policy
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _MutationOperatorKwargs,
+    _prepare_mobile_target,
+)
+from scgo.exceptions import SCGOValidationError
+from scgo.system_types import SystemType
+from scgo.utils.geometry_math import (
+    append_unique_unit_vector as _append_unique_unit_vector,
+    find_mic_fast,
+)
 
 __all__ = ["InPlaneSlideMutation"]
 
 
-class InPlaneSlideMutation(OffspringCreator):
-    """Translates adsorbate atoms parallel to the slab surface.
+class InPlaneSlideMutation(MutationOperator):
+    """Translate target mobile atoms along surface lattice vectors with local z-clearance."""
 
-    Candidate shifts combine directions from slab repulsion, the in-plane
-    principal axes and fixed in-plane axis/diagonal directions, scaled by
-    fixed fractions of ``max_displacement``; the first shift that violates
-    no *blmin* pair is accepted.
+    descriptor = "InPlaneSlideMutation"
 
-    Parameters
-    ----------
-    blmin : dict
-        Minimum allowed interatomic distances.
-    n_top : int
-        Number of adsorbate atoms optimized by the GA.
-    surface_normal_axis : int
-        Cartesian axis index (0, 1, or 2) normal to the surface.
-    max_displacement : float
-        Maximum displacement magnitude (Å) per in-plane direction.
-    rng : numpy.random.Generator or None
-        Random number generator.
-    max_inner_attempts : int
-        Upper bound on the number of candidate shifts per call (capped at 12).
-    """
-
-    def __init__(self, blmin, n_top, system_type: SystemType, surface_normal_axis=2,
-                 max_displacement=2.0, target_tags=None, rng=None, verbose=False,
-                 max_inner_attempts=1000):
-        rng = _ensure_rng(rng)
-        OffspringCreator.__init__(self, verbose, rng=rng)
-        self.blmin = blmin
-        self.n_top = n_top
-        self.surface_normal_axis = surface_normal_axis
-        self.max_displacement = max_displacement
-        self.target_tags = target_tags
-        self.system_type = system_type
-        self._policy = get_system_policy(system_type)
+    def __init__(
+        self,
+        blmin: Any,
+        n_top: int | None,
+        system_type: SystemType,
+        *,
+        max_displacement: float = 2.0,
+        min_displacement: float | None = None,
+        max_inner_attempts: int = 12,
+        **kwargs: Unpack[_MutationOperatorKwargs],
+    ) -> None:
+        max_disp = float(max_displacement)
+        min_disp = (
+            min(1.0, max_disp) if min_displacement is None else float(min_displacement)
+        )
+        if max_disp < min_disp:
+            raise SCGOValidationError(
+                f"max_displacement ({max_disp}) must be >= min_displacement ({min_disp})"
+            )
+        self._init_common(system_type, n_top=n_top, blmin=blmin, **kwargs)
+        self.max_displacement = max_disp
+        self.min_displacement = min_disp
         self.max_inner_attempts = max_inner_attempts
-        self.last_attempt_count = 0
-        self.test_dist_to_slab = True
-        self.descriptor = "InPlaneSlideMutation"
-        self.min_inputs = 1
 
-    def _candidate_shift_vectors(self, slab, positions, in_plane):
-        if self.max_displacement <= 1e-12:
+    def _candidate_shift_vectors(
+        self,
+        slab: Atoms,
+        positions: np.ndarray,
+        in_plane: list[int],
+        *,
+        cell: Any = None,
+    ) -> list[np.ndarray]:
+        if self.max_displacement <= _NORM_EPS:
             return []
-
-        max_candidates = max(1, min(int(self.max_inner_attempts), 12))
+        cell_arr = np.asarray(slab.get_cell() if cell is None else cell, dtype=float)
+        max_candidates = max(1, int(self.max_inner_attempts))
         positions_2d = positions[:, in_plane]
-        center_2d = np.mean(positions_2d, axis=0)
-        directions = []
-        primary_direction = None
+        directions: list[np.ndarray] = []
 
         if len(slab) > 0:
-            slab_2d = slab.get_positions()[:, in_plane]
-            delta = center_2d - slab_2d
-            distance_sq = np.sum(delta * delta, axis=1)
-            nearest = np.argsort(distance_sq)[:min(8, len(distance_sq))]
+            top_layer = _get_slab_top_layer(slab, self.surface_normal_axis)
+            slab_ref_pos = (
+                top_layer[0] if top_layer is not None else slab.get_positions()
+            )
+            raw_delta = np.mean(positions, axis=0) - slab_ref_pos
+            if bool(np.any(slab.get_pbc())):
+                raw_delta, _ = find_mic_fast(raw_delta, slab.get_cell(), slab.get_pbc())
+            delta = raw_delta[:, in_plane]
+            d_sq = np.sum(delta * delta, axis=1)
+            nearest = np.argsort(d_sq)[: min(8, len(d_sq))]
             if len(nearest) > 0:
-                weights = 1.0 / np.maximum(distance_sq[nearest], 1e-3)
-                repulsion = np.sum(delta[nearest] * weights[:, np.newaxis], axis=0)
-                _append_unique_unit_vector(directions, repulsion)
-                if len(directions) > 0:
-                    primary_direction = directions[0]
+                w = 1.0 / np.maximum(d_sq[nearest], 1e-3)
+                _append_unique_unit_vector(
+                    directions, np.sum(delta[nearest] * w[:, None], axis=0)
+                )
 
-        centered = positions_2d - center_2d
-        if len(centered) > 1:
-            covariance = np.dot(centered.T, centered)
-            eigenvalues, eigenvectors = np.linalg.eigh(covariance)
-            for index in np.argsort(eigenvalues)[::-1]:
-                _append_unique_unit_vector(directions, eigenvectors[:, index])
+        lat_a, lat_b = cell_arr[in_plane[0], in_plane], cell_arr[in_plane[1], in_plane]
+        na, nb = float(np.linalg.norm(lat_a)), float(np.linalg.norm(lat_b))
+        ua, ub = (
+            (lat_a / na, lat_b / nb)
+            if (na > 1e-8 and nb > 1e-8)
+            else (np.array([1.0, 0.0]), np.array([0.0, 1.0]))
+        )
+        for v in (ua, ub, ua + ub, ua - ub):
+            _append_unique_unit_vector(directions, v)
+        if len(positions_2d) > 1:
+            for ax in _pca_sorted_eigenvectors(
+                positions_2d - np.mean(positions_2d, axis=0), descending=True
+            ):
+                _append_unique_unit_vector(directions, ax)
 
-        _append_unique_unit_vector(directions, np.array([1.0, 0.0]))
-        _append_unique_unit_vector(directions, np.array([0.0, 1.0]))
-        _append_unique_unit_vector(directions, np.array([1.0, 1.0]))
-        _append_unique_unit_vector(directions, np.array([1.0, -1.0]))
+        ordered: list[np.ndarray] = []
+        if directions:
+            d0 = directions[0]
+            perp = np.array([-d0[1], d0[0]])
+            for d in (d0, perp, -perp, -d0):
+                _append_unique_unit_vector(ordered, d)
+        for d in directions:
+            _append_unique_unit_vector(ordered, d)
+            _append_unique_unit_vector(ordered, -d)
+        if len(ordered) > 2:
+            c_end = min(4, len(ordered))
+            c_tail, e_tail = list(range(1, c_end)), list(range(c_end, len(ordered)))
+            self.rng.shuffle(c_tail)
+            self.rng.shuffle(e_tail)
+            ordered = [
+                ordered[0],
+                *(ordered[k] for k in c_tail),
+                *(ordered[k] for k in e_tail),
+            ]
 
-        if primary_direction is None and len(directions) > 0:
-            primary_direction = directions[0]
+        lo, hi = (
+            self.min_displacement,
+            max(self.min_displacement, self.max_displacement),
+        )
+        mags: list[float] = []
+        for val in (float(self.rng.uniform(lo, hi)), lo, 0.5 * (lo + hi), hi):
+            if (
+                val > _NORM_EPS
+                and val >= lo - 1e-9
+                and all(abs(val - m) > 1e-8 for m in mags)
+            ):
+                mags.append(float(val))
 
-        ordered_directions = []
-        if primary_direction is not None:
-            ordered_directions.append(primary_direction)
-            perpendicular = np.array([-primary_direction[1], primary_direction[0]])
-            _append_unique_unit_vector(ordered_directions, perpendicular)
-            _append_unique_unit_vector(ordered_directions, -perpendicular)
-            _append_unique_unit_vector(ordered_directions, -primary_direction)
+        shifts: list[np.ndarray] = []
+        batch_size = max(4, max_candidates // max(1, len(mags)))
+        for start in range(0, max(1, len(ordered)), batch_size):
+            for mag in mags:
+                for direction in ordered[start : start + batch_size]:
+                    shift = np.zeros(3, dtype=float)
+                    shift[in_plane[0]] = mag * direction[0]
+                    shift[in_plane[1]] = mag * direction[1]
+                    if all(np.linalg.norm(prev - shift) > 1e-8 for prev in shifts):
+                        shifts.append(shift)
+                    if len(shifts) >= max_candidates:
+                        return shifts
+        return shifts
 
-        for direction in directions:
-            _append_unique_unit_vector(ordered_directions, direction)
-            _append_unique_unit_vector(ordered_directions, -direction)
+    def _random_shift_vector(self, in_plane: list[int]) -> np.ndarray:
+        lo = max(_NORM_EPS, self.min_displacement)
+        hi = max(lo, self.max_displacement)
+        theta = float(self.rng.uniform(0.0, 2.0 * np.pi))
+        mag = lo if hi <= lo + 1e-9 else float(self.rng.uniform(lo, hi))
+        shift = np.zeros(3, dtype=float)
+        shift[in_plane[0]] = mag * float(np.cos(theta))
+        shift[in_plane[1]] = mag * float(np.sin(theta))
+        return shift
 
-        magnitudes = [
-            min(0.4, 0.05 * self.max_displacement),
-            0.1 * self.max_displacement,
-            0.25 * self.max_displacement,
-            0.5 * self.max_displacement,
-            self.max_displacement,
-        ]
-        candidate_shifts = []
-        for direction in ordered_directions:
-            for magnitude in magnitudes:
-                if magnitude <= 1e-12:
-                    continue
-                shift_2d = magnitude * direction
-                shift = np.zeros(3, dtype=float)
-                shift[in_plane[0]] = shift_2d[0]
-                shift[in_plane[1]] = shift_2d[1]
-                duplicate = False
-                for existing in candidate_shifts:
-                    if np.linalg.norm(existing - shift) <= 1e-8:
-                        duplicate = True
-                        break
-                if not duplicate:
-                    candidate_shifts.append(shift)
-                if len(candidate_shifts) >= max_candidates:
-                    return candidate_shifts
-
-        return candidate_shifts[:max_candidates]
-
-    def get_new_individual(self, parents):
-        f = parents[0]
-        indi = self.mutate(f)
-        return _finalize_mutant(self, f, indi, "mutation: in_plane_slide")
-
-    def mutate(self, atoms):
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[:len(atoms) - N]
-        top = atoms[len(atoms) - N:]
-        pos = top.get_positions()
-        num = top.get_atomic_numbers()
-        cell = top.get_cell()
-        pbc = top.get_pbc()
-        tags = top.get_tags()
-
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
-        if unique_tags is None:
-            return None
-
-        # Filter positions to only include targeted tags
-        mask = np.isin(tags, unique_tags)
-        if not np.any(mask):
-            return None
-
-        # Determine in-plane axes (excluding surface normal)
-        in_plane = [i for i in range(3) if i != self.surface_normal_axis]
-
+    def mutate(self, atoms: Atoms) -> Atoms | None:
         self.last_attempt_count = 0
-        use_mic = bool(self._policy.uses_surface)
-        for shift in self._candidate_shift_vectors(slab, pos[mask], in_plane):
+        prepared = _prepare_mobile_target(self, atoms, unwrap=True)
+        if prepared is None:
+            return None
+        slab, top, pos, _num, cell, pbc, _tags, mask = prepared
+
+        in_plane = [i for i in range(3) if i != self.surface_normal_axis]
+        ctx = _MutationContext.from_operator(self, slab, top)
+        already_gathered = bool(np.any(pbc))
+        can_lift = bool(self.test_dist_to_slab and len(slab) > 0)
+
+        def _try_shift(shift: np.ndarray) -> Atoms | None:
             self.last_attempt_count += 1
             new_pos = pos.copy()
             new_pos[mask] += shift
-            cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
-            if atoms_too_close(cand, self.blmin):
-                continue
-            if self.test_dist_to_slab and len(slab) > 0 and atoms_too_close_two_sets(slab, cand, self.blmin):
-                continue
-            if not _preserves_mobile_connectivity(
-                top,
-                cand,
-                use_mic=use_mic,
-                connectivity_factor=_resolve_op_connectivity_factor(self),
-            ):
-                continue
-            return slab + cand
-        return None
+            if not moved_past_identity(pos, new_pos, cell=cell, pbc=pbc):
+                return None
+            return ctx.try_accept_or_lift(
+                new_pos,
+                movable_mask=mask,
+                can_lift=can_lift,
+                already_gathered=already_gathered,
+            )
 
-# fmt: on
+        rand_shift_fn = (
+            (lambda: self._random_shift_vector(in_plane))
+            if self.max_displacement > _NORM_EPS
+            else None
+        )
+        for shift in iter_budgeted_candidates(
+            self._candidate_shift_vectors(slab, pos[mask], in_plane, cell=cell),
+            rand_shift_fn,
+            max(1, int(self.max_inner_attempts)),
+        ):
+            offspring = _try_shift(shift)
+            if offspring is not None:
+                return offspring
+        return None

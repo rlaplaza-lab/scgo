@@ -22,11 +22,14 @@ number of tasks so small batches never spawn idle workers.
 
 from __future__ import annotations
 
+import math
 import os
+from pathlib import Path
 
 from scgo.exceptions import (
     SCGOValidationError,
 )
+from scgo.utils.validation import validate_int_bounds
 
 DEFAULT_N_JOBS = 1
 """Project-wide parallelism default.
@@ -40,13 +43,97 @@ own worker count.
 """
 
 
+def _read_cgroup_cpu_quota() -> int | None:
+    """Return integer CPU quota from Linux cgroup v2 or v1, or ``None`` if unbounded."""
+    limits: list[int] = []
+    v2_paths: list[Path] = []
+    v1_dirs: list[Path] = []
+    root = Path("/sys/fs/cgroup")
+    if (proc := Path("/proc/self/cgroup")).is_file():
+        try:
+            for line in proc.read_text(encoding="utf-8").splitlines():
+                hier, ctrl, rel = (line.split(":", 2) + ["", ""])[:3]
+                rel_p = rel.lstrip("/")
+                if hier == "0" and not ctrl:
+                    cur = root / rel_p if rel_p else root
+                    while True:
+                        v2_paths.append(cur / "cpu.max")
+                        if cur in (root, cur.parent):
+                            break
+                        cur = cur.parent
+                elif "cpu" in ctrl.split(","):
+                    v1_dirs.extend(
+                        b / rel_p if rel_p else b
+                        for b in (root / "cpu", root / "cpu,cpuacct")
+                        if b.is_dir()
+                    )
+        except OSError:
+            pass
+
+    for p in v2_paths or [root / "cpu.max"]:
+        try:
+            toks = p.read_text(encoding="utf-8").split()
+            if (
+                len(toks) >= 2
+                and toks[0] != "max"
+                and int(toks[0]) > 0
+                and int(toks[1]) > 0
+            ):
+                limits.append(max(1, math.floor(int(toks[0]) / int(toks[1]))))
+        except (OSError, ValueError):
+            pass
+
+    if not limits:
+        for d in v1_dirs or [root / "cpu"]:
+            try:
+                q = int((d / "cpu.cfs_quota_us").read_text(encoding="utf-8").strip())
+                per = int((d / "cpu.cfs_period_us").read_text(encoding="utf-8").strip())
+                if q > 0 and per > 0:
+                    limits.append(max(1, math.floor(q / per)))
+            except (OSError, ValueError):
+                pass
+    return min(limits) if limits else None
+
+
+def _available_cpu_count() -> int:
+    """Return usable CPU count respecting process affinity, cgroup, and SLURM limits."""
+    avail: int | None = None
+    if (
+        callable(pcc := getattr(os, "process_cpu_count", None))
+        and isinstance(cnt := pcc(), int)
+        and cnt >= 1
+    ):
+        avail = cnt
+    if avail is None and callable(sga := getattr(os, "sched_getaffinity", None)):
+        try:
+            if aff := sga(0):
+                avail = len(aff)
+        except OSError:
+            pass
+    avail = avail or os.cpu_count() or 1
+    if (cg := _read_cgroup_cpu_quota()) is not None:
+        avail = min(avail, cg)
+    try:
+        if (slurm := int(os.environ.get("SLURM_CPUS_PER_TASK", "").strip())) >= 1:
+            avail = min(avail, slurm)
+    except ValueError:
+        pass
+    return max(1, int(avail))
+
+
 def validate_n_jobs(n_jobs: int, name: str = "n_jobs") -> None:
-    """Reject ``n_jobs`` values outside ``-1``, ``-2``, or ``>= 1``.
+    """Reject ``n_jobs`` values outside non-bool integers ``-1``, ``-2``, or ``>= 1``.
 
     Raises:
         SCGOValidationError: If ``n_jobs`` is not a supported value.
     """
-    if n_jobs not in (-1, -2) and n_jobs < 1:
+    try:
+        value = validate_int_bounds(name, n_jobs)
+    except SCGOValidationError as exc:
+        raise SCGOValidationError(
+            f"{name} must be an integer (-1, -2, or >= 1), got {n_jobs!r}"
+        ) from exc
+    if value not in (-1, -2) and value < 1:
         raise SCGOValidationError(f"{name} must be -1, -2, or >= 1, got {n_jobs}")
 
 
@@ -54,7 +141,7 @@ def resolve_n_jobs(n_jobs: int | None, name: str = "n_jobs") -> int:
     """Resolve an optional ``n_jobs`` to a concrete, validated setting.
 
     ``None`` means "use the project default" (``DEFAULT_N_JOBS``); any
-    other value is validated and returned unchanged.
+    other value is validated and returned as a Python ``int``.
 
     Raises:
         SCGOValidationError: If ``n_jobs`` is not ``None``, ``-1``, ``-2``, or
@@ -63,7 +150,7 @@ def resolve_n_jobs(n_jobs: int | None, name: str = "n_jobs") -> int:
     if n_jobs is None:
         return DEFAULT_N_JOBS
     validate_n_jobs(n_jobs, name)
-    return n_jobs
+    return int(n_jobs)
 
 
 def resolve_n_jobs_to_workers(n_jobs: int | None) -> int:
@@ -74,15 +161,15 @@ def resolve_n_jobs_to_workers(n_jobs: int | None) -> int:
     - ``None``: the project default (``DEFAULT_N_JOBS``).
     - ``1``: sequential (callers using ``max_workers == 1`` stay single-threaded).
     - ``> 1``: use that many workers.
-    - ``-1``: all logical CPUs.
-    - ``-2``: all logical CPUs except one.
+    - ``-1``: all available CPUs (respecting CPU affinity / cgroup limits).
+    - ``-2``: all available CPUs except one.
 
     Raises:
         SCGOValidationError: If ``n_jobs`` is not ``None``, ``-1``, ``-2``, or
             ``>= 1``.
     """
     resolved = resolve_n_jobs(n_jobs)
-    cpu = os.cpu_count() or 1
+    cpu = _available_cpu_count()
     if resolved == -1:
         return cpu
     if resolved == -2:

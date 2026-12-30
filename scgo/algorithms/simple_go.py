@@ -8,6 +8,8 @@ optimization without iterations.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -15,22 +17,45 @@ from ase import Atoms
 from ase.optimize import LBFGS
 from ase.optimize.optimize import Optimizer
 
+from scgo.algorithms.search_context import (
+    bootstrap_unrelaxed_seed_candidate,
+    collect_run_minima,
+    is_failed_relaxation,
+    kill_candidate_if_present,
+    open_search_db,
+    resolve_auto_relax_budget,
+    resolve_exact_point_group,
+    resolve_validation_n_slab_deposit,
+)
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.constants import DEFAULT_FMAX_THRESHOLD
-from scgo.database import HPC_DATABASE_EXCEPTIONS, close_data_connection, setup_database
+from scgo.constants import (
+    DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_LOCAL_RELAX_STEPS,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+)
+from scgo.database import setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.symmetry.constraints import (
+    attach_point_group_constraint,
+    strip_point_group_constraints,
+)
 from scgo.system_types import (
     AdsorbateDefinition,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    StructureValidationPolicy,
     SystemType,
+    uses_surface,
     validate_minimum_structure,
 )
+from scgo.utils.geometry_math import random_unit_vector
 from scgo.utils.helpers import (
-    extract_minima_from_database,
+    calculator_detached,
     perform_local_relaxation,
 )
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
@@ -41,40 +66,30 @@ from scgo.utils.validation import (
     validate_positive,
 )
 
+logger = get_logger(__name__)
+
 # Atoms closer than this (Å) are effectively coincident: the local relaxation
-# would see non-finite forces, so a small rng-drawn displacement is applied.
+# would see non-finite forces, so a covalent-sum displacement is applied.
 _COINCIDENT_ATOM_TOLERANCE = 1e-3
-# Displacement (Å) used when breaking a coincident-atom starting geometry.
-_SYMMETRY_BREAK_DISPLACEMENT = 0.5
 
 
 def _break_coincident_atoms(
-    atoms: Atoms | None,
+    atoms: Atoms,
     rng: np.random.Generator,
 ) -> bool:
-    """Displace coincident atoms so the local relaxation stays well defined.
-
-    Args:
-        atoms: Structure to fix in place (no-op for None or single atoms).
-        rng: Generator used to draw the displacement direction.
-
-    Returns:
-        True if a displacement was applied.
-    """
-    if atoms is None or len(atoms) < 2:
+    """Separate coincident atoms to their equilibrium covalent bond sum ``r_0 + r_1``."""
+    if len(atoms) < 2:
         return False
     positions = atoms.get_positions()
     distance = float(np.linalg.norm(positions[1] - positions[0]))
     if distance >= _COINCIDENT_ATOM_TOLERANCE:
         return False
 
-    direction = np.asarray(rng.normal(size=3), dtype=float)
-    norm = float(np.linalg.norm(direction))
-    if norm <= 0.0:
-        direction = np.array([1.0, 0.0, 0.0])
-        norm = 1.0
-    positions[1] = positions[1] + direction / norm * _SYMMETRY_BREAK_DISPLACEMENT
-    atoms.set_positions(positions)
+    syms = atoms.get_chemical_symbols()
+    target_sep = get_covalent_radius(syms[0]) + get_covalent_radius(syms[1])
+    direction = random_unit_vector(rng)
+    positions[1] = positions[0] + direction * target_sep
+    atoms.set_positions(positions, apply_constraint=False)
     return True
 
 
@@ -82,9 +97,8 @@ def simple_go(
     atoms: Atoms,
     output_dir: str,
     rng: np.random.Generator,
-    niter: int = 1,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    niter_local_relaxation: int = 250,
+    niter_local_relaxation: int | str = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = LBFGS,
     verbosity: int = 1,
     run_id: str | None = None,
@@ -100,50 +114,24 @@ def simple_go(
     allow_cluster_fragmentation: bool = False,
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
+    target_point_group: str | None = None,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     logfile: str | None = None,
     trajectory: str | None = None,
 ) -> list[tuple[float, Atoms]]:
-    """Simple local optimization for 1-2 atom clusters.
-
-    Performs a single local optimization without Basin Hopping iterations.
-
-    Args:
-        atoms: Initial Atoms object representing the cluster. Calculator must be attached.
-        output_dir: Directory where ASE database will be stored.
-        rng: Random number generator (numpy.random.Generator). Required. Used to
-            break a degenerate (coincident-atom) starting geometry reproducibly.
-        niter: Accepted for signature parity with the other optimizers and
-            ignored; exactly one local relaxation is performed. Default 1.
-        fmax: Maximum force criterion for convergence (eV/Å). Default 0.05.
-        niter_local_relaxation: Maximum steps for each local relaxation. Default 250.
-        optimizer: ASE optimizer class (e.g., BFGS) for local relaxations. Default LBFGS.
-        verbosity: Verbosity level (0=quiet, 1=normal, 2=debug, 3=trace). Default 1.
-            Gates the progress/diagnostic logging emitted by this function.
-        run_id: Optional run id for database provenance (same as other optimizers).
-        clean: If True, remove an existing database in the trial directory.
-        system_type: Structural gate system type (default ``gas_cluster``).
-        logfile: Optional ASE optimizer logfile path.
-        trajectory: Optional ASE optimizer trajectory path.
-
-    Returns:
-        List of (energy, Atoms) tuples for local minima found. With
-        ``clean=False``, this is every relaxed row already in the trial
-        database (same ``get_all_relaxed_candidates`` +
-        :func:`~scgo.utils.helpers.extract_minima_from_database` contract as
-        BH/GA), so prior runs in the same ``.db`` can appear alongside the
-        structure just optimized. Downstream ``run_trials`` dedupes via
-        :func:`~scgo.utils.helpers.filter_unique_minima`. Typically a single
-        structure when ``clean=True`` or the DB is empty.
-
-    Raises:
-        SCGOValidationError: If atoms is not an ASE Atoms object, no calculator
-            is attached, fmax is not positive, or the cluster is not 1-2 atoms.
-    """
-    logger = get_logger(__name__)
-
+    """Single local optimization for 1-2 atom clusters (returns all relaxed DB minima)."""
     validate_atoms(atoms)
     calculator = validate_calculator_attached(atoms, "simple optimization")
     validate_positive("fmax", fmax, strict=True)
+    niter_local_relaxation = resolve_auto_relax_budget(
+        niter_local_relaxation,
+        composition=atoms.get_chemical_symbols(),
+        system_type=system_type,
+        fmax=float(fmax),
+        surface_config=surface_config,
+        adsorbate_definition=adsorbate_definition,
+    )
     rng = ensure_rng_or_create(rng)
 
     n_atoms = len(atoms)
@@ -157,18 +145,18 @@ def simple_go(
         relaxation_kwargs["logfile"] = logfile
     if trajectory is not None:
         relaxation_kwargs["trajectory"] = trajectory
+    db_file = str(Path(output_dir).resolve() / "simple_go.db")
+    db_preexisted = not clean and os.path.exists(db_file)
     # Detach calculator temporarily for DB setup to avoid pickling issues
-    calc = atoms.calc
-    atoms.calc = None
-    da = setup_database(
-        output_dir,
-        "simple_go.db",
-        atoms,
-        initial_candidate=atoms,
-        remove_existing=clean,
-        run_id=run_id,
-    )
-    atoms.calc = calc
+    with calculator_detached(atoms):
+        da = setup_database(
+            output_dir,
+            "simple_go.db",
+            atoms,
+            initial_candidate=None if db_preexisted else atoms,
+            remove_existing=clean,
+            run_id=run_id,
+        )
 
     log_info_v(
         logger,
@@ -177,25 +165,57 @@ def simple_go(
         verbosity=verbosity,
     )
 
-    try:
-        a_optimized = database_retry(
-            da.get_an_unrelaxed_candidate,
-            config=PRESET_HPC,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
+    with open_search_db(da):
+        a_optimized = bootstrap_unrelaxed_seed_candidate(
+            da,
+            atoms,
+            db_preexisted=db_preexisted,
+            run_id=run_id,
         )
         if _break_coincident_atoms(a_optimized, create_child_rng(rng)):
             logger.warning(
                 "Coincident atoms in starting geometry: applied a random "
                 "symmetry-breaking displacement before relaxation"
             )
-        energy = perform_local_relaxation(
-            a_optimized,
-            calculator,
-            optimizer,
-            fmax,
-            niter_local_relaxation,
-            **relaxation_kwargs,
-        )
+        exact_pg = resolve_exact_point_group(system_type, target_point_group)
+        if exact_pg is not None:
+            try:
+                attach_point_group_constraint(
+                    a_optimized,
+                    point_group=exact_pg,
+                    tol=symmetry_tol,
+                    n_slab=n_slab if n_slab is not None else 0,
+                    adsorbate_definition=adsorbate_definition,
+                )
+            except SCGOValidationError as exc:
+                kill_candidate_if_present(da, a_optimized)
+                logger.warning(
+                    "simple_go rejecting structure: cannot attach point-group "
+                    "projection (%s)",
+                    exc,
+                )
+                return collect_run_minima(
+                    da,
+                    run_id=run_id,
+                    ga_eligible_default=True,
+                )
+        surface_mode = uses_surface(system_type)
+        try:
+            energy = perform_local_relaxation(
+                a_optimized,
+                calculator,
+                optimizer,
+                fmax,
+                niter_local_relaxation,
+                center_after_relax=not surface_mode,
+                surface_mode=surface_mode,
+                n_slab=n_slab or 0,
+                assign_penalty_on_non_finite=False,
+                **relaxation_kwargs,
+            )
+        finally:
+            if exact_pg is not None:
+                strip_point_group_constraints(a_optimized)
         log_debug_v(
             logger,
             "Simple optimization finished (energy: %.4f eV)",
@@ -203,43 +223,54 @@ def simple_go(
             verbosity=verbosity,
         )
 
-        if run_id is not None and a_optimized is not None:
-            set_tags(a_optimized, run_id=run_id)
-
-        database_retry(
-            lambda: da.add_relaxed_step(a_optimized),
-            config=PRESET_HPC,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
-        )
-
-        all_candidates = database_retry(
-            da.get_all_relaxed_candidates,
-            config=PRESET_HPC,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
-        )
-        all_minima = extract_minima_from_database(all_candidates)
-
-        if not all_minima:
-            return []
-
-        try:
-            validate_minimum_structure(
-                a_optimized,
-                system_type=system_type,
-                surface_config=surface_config,
-                n_slab=n_slab,
-                adsorbate_definition=adsorbate_definition,
-                connectivity_factor=connectivity_factor,
-                cluster_adsorbate_config=cluster_adsorbate_config,
-                allow_cluster_fragmentation=allow_cluster_fragmentation,
-                allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+        is_valid = True
+        if is_failed_relaxation(energy, a_optimized):
+            is_valid = False
+            logger.warning(
+                "simple_go rejecting failed/non-finite relaxation output (energy=%r)",
+                energy,
             )
-        except SCGOValidationError as exc:
-            logger.warning("simple_go rejecting invalid relaxed structure (%s)", exc)
-            return []
+        else:
+            try:
+                n_slab_deposit = resolve_validation_n_slab_deposit(
+                    system_type, surface_config=surface_config
+                )
+                validate_minimum_structure(
+                    a_optimized,
+                    system_type=system_type,
+                    surface_config=surface_config,
+                    n_slab=n_slab,
+                    adsorbate_definition=adsorbate_definition,
+                    rewrite_point_group=False,
+                    validation=StructureValidationPolicy(
+                        connectivity_factor=connectivity_factor,
+                        cluster_adsorbate_config=cluster_adsorbate_config,
+                        allow_cluster_fragmentation=allow_cluster_fragmentation,
+                        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+                        enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+                        n_slab_deposit=n_slab_deposit,
+                        target_point_group=target_point_group,
+                        symmetry_tol=symmetry_tol,
+                        symmetry_rmsd_max=symmetry_rmsd_max,
+                    ),
+                )
+            except SCGOValidationError as exc:
+                is_valid = False
+                logger.warning(
+                    "simple_go rejecting invalid relaxed structure (%s)", exc
+                )
 
-        return all_minima
+        if is_valid:
+            set_tags(a_optimized, ga_eligible=True, run_id=run_id)
+            database_retry(
+                lambda: da.add_relaxed_step(a_optimized),
+                config=PRESET_HPC,
+            )
+        else:
+            kill_candidate_if_present(da, a_optimized)
 
-    finally:
-        close_data_connection(da, log_errors=False)
+        return collect_run_minima(
+            da,
+            run_id=run_id,
+            ga_eligible_default=True,
+        )

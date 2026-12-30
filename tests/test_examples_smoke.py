@@ -6,11 +6,21 @@ import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from ase import Atoms
 
+from scgo.runner_params import (
+    SLOT_IDENTITY_KEYS as _IDENTITY_KEYS,
+)
+from scgo.runner_params import (
+    _prepare_run_go_context,
+    _prepare_run_go_ts_context,
+)
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.system_types import get_system_policy
+from tests.helpers import make_pt111_surface_config
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 EXAMPLE_SCRIPTS = sorted(EXAMPLES_DIR.glob("example_*.py"))
@@ -37,20 +47,11 @@ def test_every_example_script_is_classified() -> None:
     assert {p.name for p in _GO_TS_SCRIPTS} | _GO_ONLY_SCRIPTS == names
 
 
-_IDENTITY_KEYS = {
-    "system_type",
-    "surface_config",
-    "adsorbate_definition",
-    "adsorbate_fragment_template",
-    "cluster_adsorbate_config",
-}
-
-
-def _load_example_module(path: Path):
+def _load_example_module(path: Path, monkeypatch: pytest.MonkeyPatch):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[path.stem] = module
+    monkeypatch.setitem(sys.modules, path.stem, module)
     spec.loader.exec_module(module)
     return module
 
@@ -76,12 +77,10 @@ def _fake_ts_params(**kwargs: Any) -> dict[str, Any]:
 
 
 def _fake_surface_config(**_kwargs):
-    from ase.build import graphene
-
-    return SurfaceSystemConfig(
-        slab=graphene(size=(2, 2, 1), vacuum=8.0),
+    return make_pt111_surface_config(
+        size=(2, 2, 1),
         fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
+        n_relax_top_slab_layers=None,
         name="fake_surface",
     )
 
@@ -89,9 +88,7 @@ def _fake_surface_config(**_kwargs):
 def _patch_surface_makers(module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     for maker in (
         "make_graphite_surface_config",
-        "make_hopg_5x5_graphite_surface_config",
         "make_defected_graphite_surface_config",
-        "make_hopg_5x5_defected_graphite_surface_config",
         "make_n_doped_graphite_surface_config",
     ):
         if hasattr(module, maker):
@@ -115,14 +112,14 @@ def _fragment_symbols(adsorbates: Atoms | list[Atoms]) -> tuple[str, ...]:
 def test_example_main_calls_run_go_ts_with_current_api(
     monkeypatch: pytest.MonkeyPatch, script_path: Path, tmp_path: Path
 ) -> None:
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     def _fake_run_go_ts(*args, **kwargs):
         captured["args"] = args
         captured["kwargs"] = kwargs
         return {"ts_results": []}
 
-    module = _load_example_module(script_path)
+    module = _load_example_module(script_path, monkeypatch)
     monkeypatch.setattr(module, "get_low_effort_torchsim_ga_params", _fake_go_params)
     monkeypatch.setattr(module, "get_low_effort_ts_search_params", _fake_ts_params)
     monkeypatch.setattr(module, "run_go_ts", _fake_run_go_ts)
@@ -140,19 +137,21 @@ def test_example_main_calls_run_go_ts_with_current_api(
     assert "system_type" not in kwargs["ts_params"]
     assert kwargs.get("verbosity", 1) >= 1
     assert kwargs["seed"] == kwargs["go_params"]["seed"] == kwargs["ts_params"]["seed"]
+    assert "connectivity_factor" not in kwargs["go_params"]
+    assert "connectivity_factor" not in kwargs["ts_params"]
+    assert "neb_steps" not in kwargs["ts_params"]
     assert kwargs["output_root"] == tmp_path / "results"
     assert kwargs["output_stem"] == _EXPECTED_OUTPUT_STEMS[script_path.name]
     _assert_ga_timing_and_identity(kwargs["go_params"])
     assert kwargs["ts_params"]["write_timing_json"] is True
-    if kwargs.get("surface_config") is not None:
-        # Surface examples may stamp top-level surface_config via the preset;
-        # it must agree with the run argument when both are set.
-        go_sc = kwargs["go_params"].get("surface_config")
-        if go_sc is not None:
-            assert go_sc is kwargs["surface_config"]
-        ts_sc = kwargs["ts_params"].get("surface_config")
-        if ts_sc is not None:
-            assert ts_sc is kwargs["surface_config"]
+    if get_system_policy(kwargs["system_type"]).uses_surface:
+        assert isinstance(kwargs.get("surface_config"), SurfaceSystemConfig)
+        assert kwargs["go_params"]["surface_config"] is kwargs["surface_config"]
+        assert kwargs["ts_params"]["surface_config"] is kwargs["surface_config"]
+    else:
+        assert kwargs.get("surface_config") is None
+        assert "surface_config" not in kwargs["go_params"]
+        assert "surface_config" not in kwargs["ts_params"]
 
 
 @pytest.mark.parametrize("script_path", _GO_ONLY_SCRIPT_PATHS, ids=lambda p: p.name)
@@ -165,7 +164,7 @@ def test_example_main_calls_run_go_with_current_api(
         captured_calls.append({"args": args, "kwargs": kwargs})
         return []
 
-    module = _load_example_module(script_path)
+    module = _load_example_module(script_path, monkeypatch)
     monkeypatch.setattr(module, "get_low_effort_torchsim_ga_params", _fake_go_params)
     monkeypatch.setattr(module, "run_go", _fake_run_go)
     _patch_surface_makers(module, monkeypatch)
@@ -184,16 +183,13 @@ def test_example_main_calls_run_go_with_current_api(
         assert "system_type" not in kwargs["params"]
         assert kwargs.get("verbosity", 1) >= 1
         assert kwargs["seed"] == kwargs["params"]["seed"]
-        assert kwargs["params"]["connectivity_factor"] == 1.8
+        assert "connectivity_factor" not in kwargs["params"]
         assert kwargs["params"]["n_jobs"] == -2
         _assert_ga_timing_and_identity(kwargs["params"])
-        go_sc = kwargs["params"].get("surface_config")
-        if go_sc is not None:
-            assert go_sc is kwargs["surface_config"]
-        assert kwargs["surface_config"] is not None
+        assert isinstance(kwargs["surface_config"], SurfaceSystemConfig)
+        assert kwargs["params"]["surface_config"] is kwargs["surface_config"]
         output_dir = Path(kwargs["output_dir"])
-        assert output_dir.parent == campaign_root
-        assert output_dir.name.endswith("_searches")
+        assert output_dir == campaign_root
         ads = kwargs.get("adsorbates")
         if ads is None:
             assert kwargs["system_type"] == "surface_cluster"
@@ -228,3 +224,93 @@ def test_example_uses_low_effort_presets(script_path: Path) -> None:
         assert "run_go(" in source
         return
     assert "get_low_effort_ts_search_params(" in source
+
+
+@pytest.mark.parametrize("script_path", EXAMPLE_SCRIPTS, ids=lambda p: p.name)
+def test_example_real_presets_validate_through_runner_context(
+    monkeypatch: pytest.MonkeyPatch, script_path: Path, tmp_path: Path
+) -> None:
+    """Execute real preset & slab builders and validate via runner context helpers."""
+    monkeypatch.setattr(
+        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
+        MagicMock(name="StubTorchSimBatchRelaxer"),
+    )
+    monkeypatch.setattr(
+        "scgo.utils.torchsim_policy._require_torchsim_mace",
+        lambda: None,
+    )
+    module = _load_example_module(script_path, monkeypatch)
+    monkeypatch.setattr(
+        module, "DEFAULT_OUTPUT_ROOT", tmp_path / "results", raising=False
+    )
+
+    if script_path.name in _GO_ONLY_SCRIPTS:
+        contexts = []
+
+        def _validate_run_go(composition, **kwargs):
+            ctx = _prepare_run_go_context(
+                composition,
+                params=kwargs.get("params"),
+                seed=kwargs.get("seed"),
+                verbosity=kwargs.get("verbosity", 1),
+                run_id=kwargs.get("run_id"),
+                clean=kwargs.get("clean", False),
+                output_dir=kwargs.get("output_dir"),
+                calculator_for_global_optimization=kwargs.get(
+                    "calculator_for_global_optimization"
+                ),
+                surface_config=kwargs.get("surface_config"),
+                system_type=kwargs.get("system_type"),
+                adsorbates=kwargs.get("adsorbates"),
+            )
+            contexts.append(ctx)
+            return []
+
+        monkeypatch.setattr(module, "run_go", _validate_run_go)
+        module.main()
+        assert len(contexts) == 4
+        assert [c.system_type for c in contexts] == [
+            "surface_cluster",
+            "surface_cluster_adsorbate",
+            "surface_cluster_adsorbate",
+            "surface_cluster_adsorbate",
+        ]
+        for ctx in contexts:
+            _assert_ga_timing_and_identity(ctx.params)
+        return
+
+    contexts_ts = []
+
+    def _validate_run_go_ts(composition, **kwargs):
+        ctx = _prepare_run_go_ts_context(
+            composition,
+            go_params=kwargs.get("go_params"),
+            ts_params=kwargs.get("ts_params"),
+            seed=kwargs.get("seed"),
+            verbosity=kwargs.get("verbosity", 1),
+            output_dir=kwargs.get("output_dir"),
+            output_root=kwargs.get("output_root"),
+            output_stem=kwargs.get("output_stem"),
+            surface_config=kwargs.get("surface_config"),
+            system_type=kwargs.get("system_type"),
+            adsorbates=kwargs.get("adsorbates"),
+        )
+        contexts_ts.append(ctx)
+        return {"ts_results": []}
+
+    monkeypatch.setattr(module, "run_go_ts", _validate_run_go_ts)
+    module.main()
+    assert len(contexts_ts) == 1
+    ctx_ts = contexts_ts[0]
+    _assert_ga_timing_and_identity(ctx_ts.go_params)
+    assert ctx_ts.ts_kwargs["write_timing_json"] is True
+    assert ctx_ts.ts_kwargs["use_torchsim"] is True
+    assert ctx_ts.ts_kwargs["use_parallel_neb"] is True
+    assert ctx_ts.ts_kwargs["neb_steps"] == "auto"
+
+
+def test_examples_readme_has_no_stale_overrides() -> None:
+    """Examples README stays in sync with default connectivity and current NEB API."""
+    readme = (EXAMPLES_DIR / "README.md").read_text(encoding="utf-8")
+    assert "connectivity_factor=1.8" not in readme
+    assert "lattice rotation" not in readme.lower()

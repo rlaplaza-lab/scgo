@@ -1,5 +1,177 @@
 # Changelog
 
+## 0.9.8
+
+### Added
+
+- **Python 3.14 support & packaging hardening**: Official support across Python
+  3.12, 3.13, and 3.14 with PEP 639 SPDX metadata, `scgo`-only universal wheel
+  discovery (`include = ["scgo*"]`), full `[mace]`/`[uma]`/`[upet]` CI matrix,
+  out-of-tree wheel/sdist smoke verification before PyPI publish, and
+  `SystemType` / `DatabaseSetupError` exported at top-level `scgo`.
+- **Point-group symmetry search & Wyckoff initialization (`scgo.symmetry`, `libmolsymm>=3.3.0`)**:
+  - Exact and soft point-group search across initialization, GA, and Basin
+    Hopping with finite/linear group-axiom verification, cached GPU Reynolds
+    projection (`TorchSimPointGroupProjection`) with zero per-step CPU
+    `molsymm` round-trips, and symmetry-safe `exact`, `seed+growth`, `coset`
+    motif replication, and PG-filtered `template` initialization (rescuing
+    slightly broken seeds via `symmetrize_cluster_core` and growing remaining
+    atoms via canonical Cotton-frame Wyckoff packing).
+- **Multimetallic GA machinery & balanced adsorbate site sampling**:
+  - Core/slab-scoped `permutation` and `shell_swap` mutations across all six
+    `SystemType` values with entropy-scaled adaptive weights, surface↔subsurface
+    coordination/height ranking, alloy slab homotop diversification in
+    `SurfaceSlabStartGenerator`, multi-element template homotop variants
+    (`janus`, `inverted`, `random`, `core_shell`), and alloy slab+adsorbate
+    crossover.
+  - Site-type-first fragment placement with multi-fragment `batch_site_counts`
+    tracking, Voronoi-ridge dual bridges, stepped-surface exposed top-layer
+    detection, inverse-frequency chemical-environment stratification, and
+    defected-graphite sublattice metadata (`vacancies_sublattice`,
+    `vacancies_removed_original_indices_zero_based`).
+- **Native multi-band TorchSim CI-NEB, analytical Hessians & TS mechanism targeting**:
+  - `TorchSimBatchRelaxer.relax_neb_bands` built on `torch_sim.workflows.neb`
+    with static endpoint caching, two-stage valley pre-relaxation, runtime
+    live-VRAM batch auto-calibration (`parallel_neb_max_batch_atoms="auto"`),
+    and binary-split non-OOM band isolation.
+  - Analytical backpropagation Hessians (`get_hessian(atoms)`) for `MACE`
+    (+ chunked r²SCAN-D3), `UMA` (non-Nitro FairChem `eSCN`), and `UPET`
+    (`AtomisticModel` under `SDPBackend.MATH`, conservative &
+    `non_conservative=True`), with unconstrained `0.002` Å central-FD fallback.
+  - Constrained vibrational saddle verification (`constrained_vibrational_spectrum`,
+    `require_first_order_saddle`, `hessian_max_mobile`, and
+    `DEFAULT_MIN_TS_MODE_TANGENT_OVERLAP = 0.25` tangent-overlap gate) plus
+    `_ConstrainedNEB` holonomic `FixBondLengths` force projection.
+  - Cluster+adsorbate mechanism targeting (`go_target_mode` / `ts_target_mode`:
+    `"adsorbate_repositioning"` vs. `"nanoparticle_restructuring"`,
+    `ts_mechanism` classification) and rigid-core GO/NEB
+    (`freeze_core_geometry=True`, `reference_core`).
+- **Presets & public APIs**:
+  - `effort="benchmark"` preset tier, `MaceUrls.mace_mp_0b_small`, keyword-only
+    `blmin_ratio` on public cluster initializers, `batch_init_diagnostics_scope()`
+    for exception-safe ContextVar cleanup, `clear_surface_caches()`, and
+    registered GA adaptive-retry parameters (`ga_adaptive_retry_enabled`,
+    `ga_retry_floor_multiplier`, `ga_retry_ceiling_multiplier`).
+  - Exact 2D periodic Voronoi MIC (`in_plane_mic_distance_sq`), adaptive
+    crystallographic slab-layer clustering (`resolve_layer_cluster_threshold("auto")`),
+    and covalent-radius steric projectability checks (`is_blmin_projectable`).
+
+### Changed
+
+- **Unified campaign-root layout & declarative MLIP presets**:
+  - `run_go(output_dir=...)` now treats `output_dir` as the shared campaign
+    root (`{output_dir}/{path_key}_searches/`, matching `run_go_campaign`,
+    `run_go_ts`, and `run_ts_search`), while preserving explicit `*_searches`
+    paths.
+  - Default MACE uses MatPES r²SCAN + DFT-D3(BJ) (`mace_matpes_0`,
+    `dispersion_xc="r2scan"`, single shared `D3DispersionModel`);
+    `MaceUrls.mace_mp_small` aligns with upstream MP-0 small. Default UMA is
+    `uma-s-1p2p1` (`oc25`); default UPET is `pet-mad-s` `v1.6.0`.
+  - Upgraded `torch-sim-atomistic` to `0.7.0` (`fairchem-core>=2.26.0`,
+    `metatomic-ase>=0.1.4`, `metatomic-torchsim>=0.1.7`, `mace-torch==0.3.17`,
+    `upet>=0.3.1`, `libmolsymm>=3.3.0`, `packaging>=23.0`).
+  - Made MLIP GA presets declarative (`ga["relaxer"] = None` with lazy
+    weight-sharing `TorchSimBatchRelaxer` construction) and standardized GO,
+    BH, uniqueness, slab-layering, and TS defaults onto covalent-radii- and
+    lattice-animal-scaled `"auto"` sentinels (`bond cutoff = 1.2×`,
+    `steric floor = 0.7×`, `prescreen clash = 0.4×`, `surface_cluster`
+    energy-gap cap `4.0 eV`, `SURFACE_GA_MIN_LOCAL_RELAX_STEPS = 400` honored
+    with a warning when overridden lower).
+- **Crossover, mutation & GA pipeline overhaul**:
+  - Rebuilt Deaven-Ho `CutAndSplicePairing` with motif-preserving cuts
+    (`split_core_tag` cutting metal cores atom-by-atom while keeping adsorbate
+    fragments rigid), index-invariant Chamfer alignment, surface in-plane cut
+    normals, exact rigid-half seam separation, and parent-clone avoidance.
+  - Enforced non-identity mutation acceptance with fixed-schedule 16-attempt
+    rattle, `draw_successful_mutation`, credit-based adaptive operator weights
+    (with undecayed `raw_trials`/`raw_unique` logging), unary exploration
+    fallback, one shared GPU relax worker per GA run (double-buffered CPU/GPU
+    offspring/relax overlap), and distinct generation indexing (`0` for initial
+    seeds, `1..niter` for GA evolution).
+  - Structural validation in `run_trials` runs before deduplication so an
+    invalid lower-energy structure cannot shadow a valid near-degenerate
+    minimum.
+- **Architectural modularization, performance & CI hardening**:
+  - Split monolithic orchestrators into focused subpackages/helpers across
+    `ts_search/`, `algorithms/`, `ase_ga_patches/`, `calculators/`,
+    `initialization/`, and `symmetry/`, unified shared caching
+    (`BoundedLRUCache` / `UnifiedCache`), `StructureValidationPolicy`,
+    `build_autobatcher`, `effective_mic_pbc`, `run_items_recovering_oom`, and
+    `release_gpu_memory`.
+  - Eliminated per-step GPU→CPU syncs in TorchSim SHAKE/RATTLE, FairChem/UPET
+    batching, and `_TrackedNEBModel`; lowered `target_vram_fraction` default to
+    `0.70`; added host NumPy autobatcher fast paths, Prim's MST, single-pass
+    MIC self-clash checks, cached 2D Gauss-reduced Voronoi MIC, cached ragged
+    `DiversityScorer` descriptors, batched SQLite `species`/`final_id` queries,
+    and single-open `setup_database` initialization.
+  - Converged Kaggle/Modal GPU CI on `.github/scripts/gpu_ci_common.py`,
+    enforced `ruff` (including `S101`), `vulture`, `mypy`, `filterwarnings = error`,
+    `timeout = 300`, orphan-bytecode checks, and per-test cache/DB/logging
+    isolation.
+
+### Fixed
+
+- **GO / GA / BH & initialization**:
+  - Fixed heteronuclear comparator blindness (`(z_i, z_j)` pair-type keys),
+    frozen-support uniqueness (distinct adsorption sites stay unique while
+    lattice translates match), `NaN`/penalty-energy filtering, `exclude_pairs`
+    exhaustion in `Population.get_two_candidates`, unified `clean=False`
+    leftover draining without crediting stale rows into the new bandit state,
+    `BrokenProcessPool` serial fallback, and `ProcessPoolExecutor` cleanup.
+  - Fixed rigid-moiety preservation across all mutation and crossover
+    operators, `last_attempt_count` reset on early-`None` paths,
+    neighbor-bin energy deduplication in `deduplicate_seed_candidates`,
+    contiguous leading-run batching in `grow_template_via_facets`, and
+    out-of-range template `allocation` index validation.
+- **Surface, cluster-adsorbate & symmetry**:
+  - Fixed Bernal-AB graphite slab stacking (`3.35` Å, `(2*a1+a2)/3`),
+    independent shortest-first `FixBondLengths` distance basis for linear/planar/3D
+    adsorbates, surface-normal PBC blanking across deposit/clash/NEB validation,
+    primary-cell COM shift after `unwrap_core_for_hull_sites`, and
+    `surface_mode=True` with `surface_config=None` validation.
+  - Added linear-group `verify_group_representation` checks (`Cinfv`/`Dinfh`),
+    omitted/filtered non-Schoenflies `"empty"` point-group tags in
+    `apply_symmetry_tags` / `read_symmetry_tags`, warned when symmetry
+    operators are constructed with `rng=None`, validated `paired_rmsd` `tol`
+    and canonicalized pair cache keys, and filtered `None` parent `confid`s.
+- **Calculators & TorchSim**:
+  - Fixed mixed-batch `FixAtoms` + `FixBondLengths` / `TorchSimPointGroupProjection`
+    slicing and permutation remapping, FairChem/UMA mixed-PBC `(n_systems, 3)`
+    compatibility and `charge`/`spin` forwarding, UPET 2D-PBC CUDA `vesin`
+    routing and non-conservative Hessian fallback, Warp CUDA pool OOM recovery,
+    MACE committee extraction and reload warnings, dtype normalization in
+    `MACE.get_hessian`, and `scgo_sys_id` order verification in TorchSim NEB.
+- **Database, metadata & persistence**:
+  - Patched ASE `SQLite3Database.__exit__` handle cleanup, closed/rolled back
+    `DataConnection` on `setup_database` error, required `.db` suffix and
+    existing files in `stamp_db`, raised `SCGODatabaseError` on active
+    rollback/savepoint failure, prevented inconclusive read-only WAL probes
+    from dropping DBs in `discover_db_files`, rejected conflicting
+    `pattern` + `merge_registry=True`, preserved row-owned `run_id` tags,
+    scoped `clear_db_paths` per run, and added directory `fsync` to
+    `atomic_json`.
+- **Transition-state search & NEB**:
+  - Fixed GO→TS explicit structural-validity override inheritance and default
+    divergence logging, NEB checkpoint resume band-definition verification,
+    consistent `n_slab` MIC unwrapping between ASE and TorchSim NEB,
+    frozen-core product polish convergence checks, all-pairs-failed summary
+    artifact persistence before re-raising, discrete surface symmetry and
+    rigid-fragment Slerp alignment, and XYZ export constraint ordering.
+
+### Removed
+
+- Deleted superseded legacy batch-NEB modules (`force_batch.py`,
+  `ParallelNEBBatch`, `TorchSimNEB`, `variable_spring_constants`), dead
+  operators/wrappers (`OverlapReliefMutation`, `CustomPermutationMutation`,
+  `SCGODatabaseManager`, `DatabaseDiscovery`, `make_surface_config`,
+  `*_hopg_5x5_*` aliases, `steric_deficit`, `steric_deficit_two_sets`,
+  `align_seed_to_cotton_frame`, `validate_connectivity_policy`,
+  `StructureValidationPolicy.from_search_flags`, `DEFAULT_ENERGY_TOLERANCE`,
+  `SCGONotImplementedError`, `retry_on_lock`, `auto_niter`,
+  `auto_population_size`, `cleanup_torch_cuda`, `simple_go(niter=...)`,
+  `requires_molsymm`), legacy pre-3.28 ASE / DB v1 fallbacks, and ~15 thin
+  consolidated internal modules.
+
 ## 0.9.1
 
 ### Changed

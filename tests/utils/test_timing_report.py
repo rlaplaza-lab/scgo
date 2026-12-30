@@ -14,11 +14,8 @@ from scgo.utils.timing_report import (
     build_timing_payload,
     cpu_non_relax_seconds_from_timings,
     emit_timing_data,
-    flatten_run_timing_payload,
     ga_relax_seconds_from_timings,
-    load_run_timing_payload,
     log_timing_summary,
-    read_timing_file,
     relax_seconds_from_timings,
     sum_neb_seconds_from_ts_results,
     write_timing_file,
@@ -88,27 +85,26 @@ def test_emit_timing_data_collector_and_write(tmp_path: Path):
     assert (out / "timing.json").is_file()
 
 
-def test_load_run_timing_payload(tmp_path: Path):
-    run_dir = tmp_path / "run_001"
-    run_dir.mkdir(parents=True)
-
-    assert load_run_timing_payload(str(run_dir)) is None
-
-    write_timing_file(
-        str(run_dir), {"backend": "x", "timings_s": {"total_wall_s": 9.0}}
-    )
-    loaded = load_run_timing_payload(str(run_dir))
-    assert loaded is not None
-    assert loaded["timings_s"]["total_wall_s"] == 9.0
-    assert flatten_run_timing_payload(loaded)["timings_s"]["total_wall_s"] == 9.0
+def test_ga_relax_seconds_prefers_initial_batch_over_local_relaxation():
+    timings = {
+        "kind": "ga",
+        "initial_relax_batch_s": 12.5,
+        "local_relaxation_s": 99.0,
+    }
+    assert ga_relax_seconds_from_timings(timings) == pytest.approx(12.5)
 
 
-def test_read_timing_file_warns_on_corrupt_json(tmp_path: Path, caplog):
-    path = tmp_path / "timing.json"
-    path.write_text("{not valid json", encoding="utf-8")
-    with caplog.at_level(logging.WARNING):
-        assert read_timing_file(str(path)) is None
-    assert "Failed to read timing file" in caplog.text
+@pytest.mark.parametrize(
+    "bad_filename",
+    ["", "   ", ".", "..", "../escape.json", "sub/timing.json", r"sub\timing.json"],
+)
+def test_write_timing_file_rejects_unsafe_filename(tmp_path: Path, bad_filename: str):
+    with pytest.raises(SCGOValidationError, match="safe single basename"):
+        write_timing_file(
+            str(tmp_path),
+            {"backend": "test", "timings_s": {}},
+            filename=bad_filename,
+        )
 
 
 @pytest.mark.parametrize(
@@ -130,6 +126,8 @@ def test_relax_seconds_from_timings_branches(kind: str, timings: dict, expected:
 def test_cpu_non_relax_uses_precomputed_when_present():
     timings = {"cpu_non_relax_s": 8.0, "total_wall_s": 20.0}
     assert cpu_non_relax_seconds_from_timings(timings) == 8.0
+    # Explicit relax_s overrides precomputed cpu_non_relax_s.
+    assert cpu_non_relax_seconds_from_timings(timings, relax_s=5.0) == 15.0
 
 
 def test_cpu_non_relax_infers_from_total_minus_relax():
@@ -140,27 +138,6 @@ def test_cpu_non_relax_infers_from_total_minus_relax():
         "relax_batch_s": 10.0,
     }
     assert cpu_non_relax_seconds_from_timings(timings) == 30.0
-
-
-def test_flatten_run_timing_payload_rejects_multi_trial():
-    doc = {
-        "schema_version": 1,
-        "trials": [
-            {"backend": "ga", "timings_s": {"total_wall_s": 1.0}},
-        ],
-    }
-    with pytest.raises(SCGOValidationError, match="Multi-trial timing"):
-        flatten_run_timing_payload(doc)
-
-
-def test_read_timing_file_invalid_json(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-):
-    bad = tmp_path / "timing.json"
-    bad.write_text("{not json", encoding="utf-8")
-    caplog.set_level(logging.DEBUG)
-    assert read_timing_file(str(bad)) is None
-    assert "Failed to read timing file" in caplog.text
 
 
 def test_log_timing_summary_respects_verbosity(caplog: pytest.LogCaptureFixture):
@@ -197,23 +174,6 @@ def test_sum_neb_seconds_mixes_serial_and_parallel_pairs():
         {"timings_s": {"neb_optimization_avg_s": 2.0}},
     ]
     assert sum_neb_seconds_from_ts_results(results) == pytest.approx(3.0)
-
-
-@pytest.mark.parametrize(
-    ("kind", "timings", "expected"),
-    [
-        ("ga", {"initial_relax_batch_s": 100.0, "relax_batch_s": 50.0}, 150.0),
-        ("bh", {"local_relaxation_s": 3.0}, 3.0),
-        ("neb", {"neb_optimization_s": 7.0}, 7.0),
-        ("neb", {"neb_optimization_avg_s": 8.0}, 8.0),
-        ("go_ts", {"go_phase_s": 10.0, "ts_neb_sum_s": 5.0}, 15.0),
-    ],
-)
-def test_relax_seconds_from_timings_dispatches_by_kind(kind, timings, expected):
-    """kind discriminator routes to the matching extractor."""
-    assert relax_seconds_from_timings({**timings, "kind": kind}) == pytest.approx(
-        expected
-    )
 
 
 def test_relax_seconds_from_timings_unknown_kind_raises():

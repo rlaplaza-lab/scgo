@@ -1,50 +1,19 @@
 """Tests for batch initialization with deterministic strategy allocation."""
 
-from collections import Counter
-
 import pytest
 
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization import compute_cell_side, create_initial_cluster_batch
-from scgo.initialization.initialization_config import (
-    CONNECTIVITY_FACTOR,
-    MIN_DISTANCE_FACTOR_DEFAULT,
-    PLACEMENT_RADIUS_SCALING_DEFAULT,
-    SEED_BASE_PCT,
-    SEED_PREFACTOR,
-    TEMPLATE_BASE_PCT,
-    TEMPLATE_PREFACTOR,
-    VACUUM_DEFAULT,
-)
-from scgo.initialization.initializers import (
-    _allocate_initialization_strategies,
-    _discover_available_strategies,
-    _filter_candidates_by_geometry,
-    _find_smaller_candidates,
-    _find_valid_seed_combinations,
-)
-from scgo.utils.helpers import get_composition_counts
+from scgo.initialization import create_initial_cluster_batch
+from scgo.initialization import initializers as init_mod
+from scgo.initialization.initializers import BatchInitPlan, plan_batch_initialization
+from scgo.initialization.strategy_allocation import _max_template_slots
 from tests.helpers import (
+    assert_batch_init_reproducible,
     assert_cluster_valid,
     create_paired_rngs,
     get_structure_signature,
     positions_equal,
 )
-
-
-def _precompute_seeds(
-    composition: list[str],
-    previous_search_glob: str = ".__scgo_no_prior_runs__/**/*.db",
-) -> tuple[dict[str, list[tuple[float, object]]], list[tuple[str, ...]]]:
-    candidates_by_formula = _find_smaller_candidates(composition, previous_search_glob)
-    candidates_by_formula = _filter_candidates_by_geometry(candidates_by_formula)
-    if not candidates_by_formula:
-        return {}, []
-    target_counts = get_composition_counts(composition)
-    valid_combinations = _find_valid_seed_combinations(
-        candidates_by_formula, target_counts
-    )
-    return candidates_by_formula, valid_combinations
 
 
 def test_batch_multi_element_has_consistent_atom_order(rng):
@@ -59,7 +28,8 @@ def test_batch_multi_element_has_consistent_atom_order(rng):
     )
     assert len(batch) == 10
     reference_numbers = batch[0].numbers
-    for atoms in batch[1:]:
+    for atoms in batch:
+        assert_cluster_valid(atoms, composition)
         assert (atoms.numbers == reference_numbers).all()
 
 
@@ -88,55 +58,27 @@ def test_batch_multi_element_reproducible():
 
 
 @pytest.mark.slow
-def test_batch_allocation_metropolis(rng):
-    """Test that batch allocation uses Metropolis algorithm for diversity."""
-    # Use smaller magic number (13) with large n_structures for diversity testing
-    composition = ["Pt"] * 13  # Magic number (faster than 55)
-    n_structures = 100  # Large n_structures for diversity testing
-
+@pytest.mark.parametrize(
+    ("n_atoms", "n_structures", "min_unique"),
+    [(13, 100, 50), (30, 30, 20)],
+    ids=["magic_13", "non_magic_30"],
+)
+def test_batch_allocation_diversity(rng, n_atoms, n_structures, min_unique):
+    """Metropolis batch allocation produces valid, diverse structures for magic and non-magic sizes."""
+    composition = ["Pt"] * n_atoms
     batch = create_initial_cluster_batch(
         composition=composition,
         n_structures=n_structures,
         rng=rng,
         mode="smart",
-        n_jobs=-2,  # Use all CPUs except one for stress testing
+        n_jobs=-2,
     )
-
-    # Count unique structures (proxy for strategy diversity)
-    signatures = [get_structure_signature(a) for a in batch]
-    unique_count = len(set(signatures))
-
-    # With Metropolis allocation, we should get good diversity
-    # (much more than the ~3 unique templates alone would provide)
-    assert unique_count >= 50, (
-        f"Expected at least 50 unique structures with Metropolis allocation, "
-        f"got {unique_count}"
-    )
-
-
-@pytest.mark.slow
-def test_batch_allocation_non_magic(rng):
-    """Test batch allocation for non-magic numbers."""
-    # Test non-magic number cluster (30 atoms) with fewer structures for speed
-    composition = ["Pt"] * 30  # Not a magic number
-    n_structures = 30  # Reduced from 100 for faster execution
-
-    batch = create_initial_cluster_batch(
-        composition=composition,
-        n_structures=n_structures,
-        rng=rng,
-        mode="smart",
-        n_jobs=-2,  # Use all CPUs except one for stress testing
-    )
-
-    # For non-magic numbers, Metropolis allocation will use templates from nearest magic number,
-    # seed+growth, and random_spherical based on availability
-    signatures = [get_structure_signature(a) for a in batch]
-    unique_count = len(set(signatures))
-
-    # Should have good diversity (adjusted for smaller n_structures)
-    assert unique_count >= 20, (
-        f"Expected at least 20 unique structures for non-magic number, "
+    assert len(batch) == n_structures
+    for atoms in batch:
+        assert_cluster_valid(atoms, composition)
+    unique_count = len({get_structure_signature(a) for a in batch})
+    assert unique_count >= min_unique, (
+        f"Expected at least {min_unique} unique structures for Pt{n_atoms}, "
         f"got {unique_count}"
     )
 
@@ -155,6 +97,8 @@ def test_batch_allocation_single_strategy(rng):
     )
 
     assert len(batch) == n_structures
+    for atoms in batch:
+        assert_cluster_valid(atoms, composition)
     # All should be unique (random_spherical produces diverse structures)
     signatures = [get_structure_signature(a) for a in batch]
     unique_count = len(set(signatures))
@@ -165,7 +109,7 @@ def test_batch_allocation_single_strategy(rng):
 
 def test_cluster_start_generator_allocation():
     """Test that ClusterStartGenerator uses Metropolis allocation when population_size is provided."""
-    from scgo.algorithms.ga_common import ClusterStartGenerator
+    from scgo.algorithms.start_generators import ClusterStartGenerator
 
     # Test large cluster (30 atoms) but with fewer structures for speed
     composition = ["Pt"] * 30  # Large cluster
@@ -201,13 +145,14 @@ def test_cluster_start_generator_allocation():
         f"Generator 2 produced {len(pop2)} candidates, expected {population_size}"
     )
 
-    # Check reproducibility
+    # Check reproducibility and validity
     for i, (a1, a2) in enumerate(zip(pop1, pop2, strict=True)):
+        assert_cluster_valid(a1, composition)
         sig1 = get_structure_signature(a1)
         sig2 = get_structure_signature(a2)
         assert sig1 == sig2, (
             f"Structure {i}: not reproducible. "
-            f"This indicates Metropolis allocation is working correctly."
+            f"This indicates Metropolis allocation is not deterministic."
         )
 
     # Check diversity
@@ -224,278 +169,43 @@ def test_cluster_start_generator_allocation():
 
 
 @pytest.mark.slow
-def test_batch_allocation_strategy_distribution(rng):
-    """Test that batch allocation distributes strategies as expected."""
-    # Test large cluster (30 atoms) but with fewer structures for speed
-    composition = ["Pt"] * 30  # Large cluster
-    n_structures = 30  # Reduced from 100 for faster execution
+def test_smart_mode_template_index_alignment(rng):
+    """Allocated template indices stay in range for discovery_templates."""
+    composition = ["Pt"] * 13
+    n_structures = 40
 
-    # Generate batch
-    batch = create_initial_cluster_batch(
+    plan = plan_batch_initialization(
         composition=composition,
         n_structures=n_structures,
         rng=rng,
         mode="smart",
-        n_jobs=-2,  # Use all CPUs except one for stress testing
     )
-
-    # Verify we got the right number
-    assert len(batch) == n_structures
-
-    # All should have correct composition
-    for atoms in batch:
-        assert_cluster_valid(atoms, composition)
-
-    # Check diversity (should be high due to Metropolis allocation across strategies)
-    # (adjusted for smaller n_structures)
-    signatures = [get_structure_signature(a) for a in batch]
-    unique_count = len(set(signatures))
-    assert unique_count >= 15, (
-        f"Expected good diversity with Metropolis allocation, got {unique_count} unique"
-    )
-
-
-@pytest.mark.slow
-def test_smart_mode_template_index_alignment():
-    """Test that each discovery template is used at least once in smart-mode batch.
-
-    With discovery_templates fix, batch generation uses the pre-discovered template
-    list and template_index from allocation. This ensures each template is used
-    as intended (no index mismatch from re-running generate_template_matches).
-    """
-    seed = 42
-    rng_discover, rng_batch = create_paired_rngs(seed)
-
-    composition = ["Pt"] * 13  # Magic number: several templates available
-    n_atoms = len(composition)
-    cell_side = compute_cell_side(composition, vacuum=VACUUM_DEFAULT)
-
-    candidates_by_formula, valid_combinations = _precompute_seeds(composition)
-    discovery = _discover_available_strategies(
-        composition=composition,
-        n_atoms=n_atoms,
-        cell_side=cell_side,
-        rng=rng_discover,
-        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-        min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-        connectivity_factor=CONNECTIVITY_FACTOR,
-        candidates_by_formula=candidates_by_formula,
-        valid_combinations=valid_combinations,
-    )
-    templates = discovery["templates"]
+    templates = plan.discovery_templates
     if not templates:
         pytest.fail("No templates discovered for Pt13; template coverage requires them")
 
-    template_sigs = [get_structure_signature(t) for t in templates]
-    n_seed_combinations = discovery["n_seed_combinations"]
-    # Minimum needed: n_templates (fallback) or n_templates + n_seed_combinations (full guarantee)
-    # Use full guarantee to ensure all templates are used
-    n_structures = len(templates) + max(n_seed_combinations, 0)
+    template_idxs = [
+        idx for strategy, idx in plan.allocations if strategy == "template"
+    ]
+    assert template_idxs
+    assert all(
+        isinstance(idx, int) and 0 <= idx < len(templates) for idx in template_idxs
+    )
+    assert len(template_idxs) == len(set(template_idxs))
+    assert len(template_idxs) <= _max_template_slots(n_structures, len(templates))
 
     batch = create_initial_cluster_batch(
         composition=composition,
         n_structures=n_structures,
-        rng=rng_batch,
+        rng=rng,
         mode="smart",
         n_jobs=1,
+        plan=plan,
     )
 
     assert len(batch) == n_structures
     for atoms in batch:
         assert_cluster_valid(atoms, composition)
-
-    output_sigs = [get_structure_signature(a) for a in batch]
-    output_sig_set = set(output_sigs)
-
-    missing = [i for i, sig in enumerate(template_sigs) if sig not in output_sig_set]
-    assert len(missing) == 0, (
-        f"Discovery templates at indices {missing} were not used in batch output. "
-        f"Template index alignment (use discovery_templates) may be broken."
-    )
-
-
-@pytest.mark.slow
-def test_metropolis_allocation_logarithmic_scaling_and_cap(rng):
-    """Test Metropolis allocation logarithmic scaling and the one-per-template cap.
-
-    Verifies:
-    - Templates get logarithmically scaled allocation (capped at 1 per template)
-    - Seed+growth gets logarithmically scaled allocation (if seeds available), otherwise 0
-    - All templates are used when n_structures >= n_templates
-    - Template cap of 1 per template is enforced
-    """
-    import numpy as np
-
-    composition = ["Pt"] * 13  # Magic number with templates
-    n_structures = 100
-
-    # Discover strategies
-    cell_side = compute_cell_side(composition, vacuum=VACUUM_DEFAULT)
-    candidates_by_formula, valid_combinations = _precompute_seeds(composition)
-    discovery = _discover_available_strategies(
-        composition=composition,
-        n_atoms=len(composition),
-        cell_side=cell_side,
-        rng=rng,
-        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-        min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-        connectivity_factor=CONNECTIVITY_FACTOR,
-        candidates_by_formula=candidates_by_formula,
-        valid_combinations=valid_combinations,
-    )
-
-    # Get allocations
-    allocations = _allocate_initialization_strategies(
-        n_structures=n_structures,
-        templates=discovery["templates"],
-        n_seed_formulas=discovery["n_seed_formulas"],
-        n_seed_combinations=discovery["n_seed_combinations"],
-        rng=rng,
-    )
-
-    # Count strategy usage
-    template_count = sum(1 for s, _ in allocations if s == "template")
-    seed_count = sum(1 for s, _ in allocations if s == "seed+growth")
-    random_count = sum(1 for s, _ in allocations if s == "random_spherical")
-
-    # Calculate expected logarithmic scaling (symmetric for templates and seeds)
-    n_templates = len(discovery["templates"])
-    n_seed_combinations = discovery["n_seed_combinations"]
-
-    template_scaling = 0.0
-    if n_templates > 0:
-        template_scaling = TEMPLATE_BASE_PCT * np.log(
-            1 + n_templates * TEMPLATE_PREFACTOR
-        )
-        expected_template_raw = int(n_structures * template_scaling)
-        # Cap at one use per template.
-        expected_template = min(expected_template_raw, n_structures, n_templates)
-    else:
-        expected_template = 0
-
-    seed_scaling = 0.0
-    if n_seed_combinations > 0:
-        seed_scaling = SEED_BASE_PCT * np.log(1 + n_seed_combinations * SEED_PREFACTOR)
-        expected_seed_raw = int(n_structures * seed_scaling)
-        # Cap at 2 per seed combination.
-        expected_seed = min(expected_seed_raw, 2 * n_seed_combinations, n_structures)
-    else:
-        expected_seed = 0
-
-    # Ensure minimum allocations when we have enough structures
-    if n_structures >= n_templates + n_seed_combinations:
-        expected_template = max(expected_template, n_templates)
-        expected_seed = max(expected_seed, n_seed_combinations)
-
-    # Adjust for rounding and proportional scaling if needed
-    total_expected = expected_template + expected_seed
-    if total_expected > n_structures:
-        # Preserve minimums if guaranteed
-        min_template = (
-            n_templates if n_structures >= n_templates + n_seed_combinations else 0
-        )
-        min_seed = (
-            n_seed_combinations
-            if n_structures >= n_templates + n_seed_combinations
-            else 0
-        )
-
-        if min_template > 0 or min_seed > 0:
-            guaranteed_total = min_template + min_seed
-            if guaranteed_total <= n_structures:
-                excess_template = expected_template - min_template
-                excess_seed = expected_seed - min_seed
-                excess_total = excess_template + excess_seed
-                if excess_total > 0:
-                    available_for_excess = n_structures - guaranteed_total
-                    if available_for_excess > 0:
-                        scale_factor = available_for_excess / excess_total
-                        expected_template = min_template + int(
-                            excess_template * scale_factor
-                        )
-                        expected_seed = min_seed + int(excess_seed * scale_factor)
-                    else:
-                        expected_template = min_template
-                        expected_seed = min_seed
-                else:
-                    expected_template = min_template
-                    expected_seed = min_seed
-            else:
-                # Can't satisfy both minimums, scale proportionally
-                scale_factor = n_structures / total_expected
-                expected_template = int(expected_template * scale_factor)
-                expected_seed = int(expected_seed * scale_factor)
-        else:
-            # No minimums, scale proportionally
-            scale_factor = n_structures / total_expected
-            expected_template = int(expected_template * scale_factor)
-            expected_seed = int(expected_seed * scale_factor)
-
-    # Verify allocations match expected logarithmic scaling (with tolerance for rounding)
-    TOLERANCE = (
-        3  # Allow 3 structures tolerance for rounding and proportional adjustments
-    )
-
-    assert abs(template_count - expected_template) <= TOLERANCE, (
-        f"Template allocation {template_count} deviates from expected logarithmic scaling "
-        f"{expected_template} (scaling: {template_scaling:.3f}) by more than {TOLERANCE}"
-    )
-
-    if discovery["n_seed_combinations"] > 0:
-        assert abs(seed_count - expected_seed) <= TOLERANCE, (
-            f"Seed+growth allocation {seed_count} deviates from expected logarithmic scaling "
-            f"{expected_seed} (scaling: {seed_scaling:.3f}) by more than {TOLERANCE}"
-        )
-    else:
-        assert seed_count == 0, (
-            f"Seed+growth allocation should be 0 when no seeds available, got {seed_count}"
-        )
-
-    # Verify total
-    assert template_count + seed_count + random_count == n_structures, (
-        f"Allocation mismatch: {template_count} + {seed_count} + {random_count} != {n_structures}"
-    )
-
-    # Verify one-per-template cap
-    if n_templates > 0:
-        template_usage = Counter(
-            idx for s, idx in allocations if s == "template" and idx is not None
-        )
-        total_template_allocations = sum(template_usage.values())
-        max_per_template_cap = n_templates
-
-        assert total_template_allocations <= max_per_template_cap, (
-            f"Total template allocations {total_template_allocations} exceed cap "
-            f"{max_per_template_cap} (1 per template * {n_templates} templates). "
-            f"Usage: {dict(template_usage)}"
-        )
-
-        # Verify all templates are used when n_structures >= n_templates + n_seed_combinations
-        if n_structures >= n_templates + n_seed_combinations:
-            template_indices_used = set(template_usage.keys())
-            assert len(template_indices_used) == n_templates, (
-                f"Expected all {n_templates} templates to be used when "
-                f"n_structures ({n_structures}) >= n_templates ({n_templates}) + "
-                f"n_seed_combinations ({n_seed_combinations}), "
-                f"but only {len(template_indices_used)} were used. "
-                f"Indices used: {sorted(template_indices_used)}"
-            )
-
-    # Verify seed cap (2 per seed combination) - symmetric to template cap
-    if n_seed_combinations > 0:
-        max_seed_cap = 2 * n_seed_combinations
-        assert seed_count <= max_seed_cap, (
-            f"Total seed+growth allocations {seed_count} exceed cap "
-            f"{max_seed_cap} (2 per combination * {n_seed_combinations} combinations)"
-        )
-
-        # Verify minimum seed allocation when n_structures >= n_templates + n_seed_combinations
-        if n_structures >= n_templates + n_seed_combinations:
-            assert seed_count >= n_seed_combinations, (
-                f"Expected at least {n_seed_combinations} seed+growth allocations when "
-                f"n_structures ({n_structures}) >= n_templates ({n_templates}) + "
-                f"n_seed_combinations ({n_seed_combinations}), but got {seed_count}"
-            )
 
 
 @pytest.mark.slow
@@ -517,43 +227,19 @@ def test_large_batch_validity(rng):
     )
 
     assert len(batch) == n_structures
-
-    # Check all invariants and track failures
-    invalid_count = 0
-    failures = []
-    for i, atoms in enumerate(batch):
-        try:
-            assert_cluster_valid(atoms, composition)
-        except AssertionError as e:
-            invalid_count += 1
-            failures.append((i, str(e)))
-            if len(failures) <= 5:  # Keep first 5 failures for reporting
-                pass
-
-    # Allow very small failure rate (< 1%) for edge cases
-    failure_rate = invalid_count / n_structures
-    assert failure_rate < 0.01, (
-        f"Invalid cluster rate {failure_rate:.1%} exceeds 1% threshold. "
-        f"Found {invalid_count} invalid clusters out of {n_structures}. "
-        f"First failures: {failures[:5]}"
-    )
+    for atoms in batch:
+        assert_cluster_valid(atoms, composition)
 
 
-def test_create_initial_cluster_batch_parallel(rng):
-    """Test parallel batch generation with n_jobs > 1."""
-    composition = ["Pt"] * 10
-    n_structures = 10
-    results = create_initial_cluster_batch(
-        composition=composition,
-        n_structures=n_structures,
-        rng=rng,
+def test_create_initial_cluster_batch_parallel():
+    """Test parallel batch generation with n_jobs > 1 matches serial output."""
+    assert_batch_init_reproducible(
+        composition=["Pt"] * 10,
+        n_structures=10,
+        seed=42,
+        n_jobs_multi=2,
         mode="smart",
-        n_jobs=2,
     )
-    assert len(results) == n_structures
-    from ase import Atoms
-
-    assert all(isinstance(r, Atoms) for r in results)
 
 
 @pytest.mark.parametrize(
@@ -584,3 +270,152 @@ def test_create_initial_cluster_batch_rejects_invalid_numeric_params(
             n_jobs=1,
             **kwargs,
         )
+
+
+def test_batch_diagnostics_open_resets_on_success_and_exception(
+    rng, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_BATCH_DIAGNOSTICS_OPEN must return to False after emit_diagnostics=True calls."""
+    init_mod._BATCH_DIAGNOSTICS_OPEN.set(False)
+    create_initial_cluster_batch(
+        ["Pt", "Pt"], n_structures=2, rng=rng, mode="random_spherical", n_jobs=1
+    )
+    assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is False
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("injected batch failure")
+
+    monkeypatch.setattr(init_mod, "run_indexed_tasks", _boom)
+    with pytest.raises(RuntimeError, match="injected batch failure"):
+        create_initial_cluster_batch(
+            ["Pt", "Pt"], n_structures=2, rng=rng, mode="random_spherical", n_jobs=1
+        )
+    assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is False
+
+
+def test_empty_templates_allocation_raises_validation_error(rng) -> None:
+    """Out-of-range template allocation raises even when discovery_templates is []."""
+    empty_tpl_plan = BatchInitPlan(
+        allocations=[("random_spherical", None)],
+        discovery_templates=[],
+        precomputed_candidates_by_formula={},
+        valid_seed_combinations=[],
+    )
+    with pytest.raises(SCGOValidationError, match="out of range"):
+        create_initial_cluster_batch(
+            ["Pt"] * 4,
+            n_structures=1,
+            rng=rng,
+            plan=empty_tpl_plan,
+            allocation=("template", 0),
+            n_jobs=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_alloc",
+    [
+        "template",
+        ["template", 0],
+        ("template",),
+        ("template", 0, 1),
+        ("template", -1),
+        ("template", 0),
+    ],
+)
+def test_allocation_validation_rejects_malformed_shapes_and_negative_index(
+    rng, bad_alloc
+) -> None:
+    """Malformed allocation shapes, negative, and out-of-range template indices raise SCGOValidationError."""
+    with pytest.raises(SCGOValidationError, match="allocation|template_index"):
+        create_initial_cluster_batch(
+            ["Pt"] * 4,
+            n_structures=1,
+            rng=rng,
+            mode="random_spherical",
+            allocation=bad_alloc,
+            n_jobs=1,
+        )
+
+
+def test_public_min_distance_factor_below_blmin_ratio_warns_and_honors_escape_hatch(
+    rng, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Default blmin_ratio logs when clamping min_distance_factor < 0.7; blmin_ratio=None allows denser seeds."""
+    import logging
+
+    from scgo.initialization import create_initial_cluster
+
+    with caplog.at_level(logging.WARNING, logger="scgo.initialization.initializers"):
+        create_initial_cluster(
+            ["Pt"] * 4,
+            rng=rng,
+            mode="random_spherical",
+            min_distance_factor=0.5,
+            connectivity_factor=1.2,
+            verbosity=0,
+        )
+    assert any("blmin_ratio" in r.getMessage() for r in caplog.records)
+
+    # With blmin_ratio=None, connectivity_factor=0.6 is allowed above min_distance_factor=0.5.
+    caplog.clear()
+    cluster = create_initial_cluster(
+        ["Pt"] * 3,
+        rng=rng,
+        mode="random_spherical",
+        min_distance_factor=0.5,
+        blmin_ratio=None,
+        connectivity_factor=1.2,
+        verbosity=0,
+    )
+    assert len(cluster) == 3
+    assert not any("blmin_ratio" in r.getMessage() for r in caplog.records)
+
+
+def test_batch_init_diagnostics_scope_resets_on_exception() -> None:
+    """batch_init_diagnostics_scope restores _BATCH_DIAGNOSTICS_OPEN even when body raises."""
+    from scgo.initialization import initializers as init_mod
+
+    assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is False
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        init_mod.batch_init_diagnostics_scope(),
+    ):
+        assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is True
+        raise RuntimeError("boom")
+    assert init_mod._BATCH_DIAGNOSTICS_OPEN.get() is False
+
+
+def test_seed_growth_forwards_blmin_ratio_none(
+    rng, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_try_seed_growth forwards blmin_ratio=None into combine_and_grow."""
+    from ase import Atoms
+
+    from scgo.initialization import initializers as init_mod
+
+    seen: list[float | None] = []
+    seed = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.165, 0.0]],
+    )
+    real_combine = init_mod.combine_and_grow
+
+    def _spy_combine(*args, **kwargs):
+        seen.append(kwargs.get("blmin_ratio", "MISSING"))
+        return real_combine(*args, **kwargs)
+
+    monkeypatch.setattr(init_mod, "combine_and_grow", _spy_combine)
+    out = init_mod._try_seed_growth(
+        composition=["Pt", "Pt", "Pt", "Pt"],
+        cell_side=15.0,
+        rng=rng,
+        placement_radius_scaling=1.0,
+        min_distance_factor=0.5,
+        connectivity_factor=1.2,
+        candidates_by_formula={"Pt3": [(-1.0, seed)]},
+        valid_combinations=[("Pt3",)],
+        blmin_ratio=None,
+    )
+    assert out is not None
+    assert seen == [None]

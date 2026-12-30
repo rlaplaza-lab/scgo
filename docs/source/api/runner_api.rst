@@ -58,8 +58,9 @@ See :doc:`/parameters` for merge rules.
 Output directories
 ------------------
 
-``output_dir`` semantics differ by runner. See :doc:`/output_layout` for the
-full table and directory-tree examples.
+Every runner treats ``output_dir`` as the shared **campaign root** (or accepts
+an explicit ``*_searches/`` / ``*_ts_results/`` directory). See
+:doc:`/output_layout` for the full table and directory-tree examples.
 
 Complete Examples
 -----------------
@@ -108,7 +109,9 @@ Timing and Profiling
 **TS timing**: set ``write_timing_json`` in ``ts_params`` for ``{ts_run_dir}/timing.json``.
 
 **GO+TS pipeline rollup**: when timing JSON is enabled in ``go_params`` and/or
-``ts_params``, ``run_go_ts`` also writes ``go_ts_timing.json`` at the campaign root.
+``ts_params``, ``run_go_ts`` writes ``go_ts_timing.json`` at the campaign root,
+and ``run_go_ts_campaign`` writes ``{path_key}_go_ts_timing.json`` per
+composition at the shared campaign root.
 
 See :doc:`/api/utils` for timing JSON layout and output-path helpers. On-disk layout and
 provenance: :doc:`/output_layout`.

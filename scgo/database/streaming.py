@@ -6,125 +6,118 @@ everything into memory at once.
 
 from __future__ import annotations
 
+import contextlib
+import math
 import sqlite3
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 from ase import Atoms
+from ase.db.row import AtomsRow
 
-from scgo.database.connection import get_connection
-from scgo.database.constants import SYSTEMS_JSON_COLUMN
-from scgo.exceptions import SCGOValidationError
+from scgo.constants import is_penalty_energy
+from scgo.database.constants import DEFAULT_STREAM_CHUNK_SIZE, SYSTEMS_JSON_COLUMN
+from scgo.database.sync import is_retryable_error
 from scgo.metadata.atoms import set_tags
-from scgo.metadata.db_stamp import is_scgo_db
-from scgo.utils.helpers import copy_atoms, extract_energy_from_atoms
+from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import TRACE, get_logger
+from scgo.utils.validation import validate_int_bounds
 
 logger = get_logger(__name__)
 
-# ASE sqlite ``_select`` projects 26 ``systems`` fields plus ``data``.
-_ASE_SYSTEMS_COLUMN_COUNT = 26
-_ASE_ROW_VALUE_COUNT = _ASE_SYSTEMS_COLUMN_COUNT + 1
+_BLOB_SPECS: tuple[tuple[str, Any, tuple[int, ...] | None], ...] = (
+    ("numbers", np.int32, None),
+    ("positions", np.float64, (-1, 3)),
+    ("cell", np.float64, (3, 3)),
+    ("initial_magmoms", np.float64, None),
+    ("initial_charges", np.float64, None),
+    ("masses", np.float64, None),
+    ("tags", np.int32, None),
+    ("momenta", np.float64, (-1, 3)),
+    ("forces", np.float64, (-1, 3)),
+    ("stress", np.float64, None),
+    ("dipole", np.float64, None),
+    ("magmoms", np.float64, None),
+    ("charges", np.float64, None),
+)
+_SCALAR_COLS: tuple[str, ...] = (
+    "id",
+    "unique_id",
+    "ctime",
+    "mtime",
+    "username",
+    "constraints",
+    "calculator",
+    "energy",
+    "free_energy",
+    "magmom",
+)
+_STREAM_SYSTEMS_COLUMNS: tuple[str, ...] = (
+    *_SCALAR_COLS,
+    "pbc",
+    *(c for c, _, _ in _BLOB_SPECS),
+    "calculator_parameters",
+    "key_value_pairs",
+    "data",
+)
 
 
-def _load_atoms_chunk_via_get_atoms(row_ids: list[int], da) -> list[tuple[int, Atoms]]:
-    """Decode one id at a time when bulk sqlite projection is unavailable."""
-    out: dict[int, Atoms] = {}
-    for row_id in row_ids:
-        try:
-            atoms = da.get_atoms(row_id)
-        except (
-            KeyError,
-            IndexError,
-            sqlite3.DatabaseError,
-            ValueError,
-            TypeError,
-        ) as row_exc:
-            logger.warning(
-                "Failed to fetch atoms id=%s from chunked stream: %s",
-                row_id,
-                row_exc,
-            )
-            continue
-        if atoms is not None:
-            out[int(row_id)] = atoms
-    return [(row_id, out[row_id]) for row_id in row_ids if row_id in out]
+def _decode_row_by_name(
+    backend: Any,
+    row_map: dict[str, Any],
+    external_tables: tuple[str, ...],
+) -> AtomsRow:
+    """Decode column-name-mapped ``systems`` row without private ASE tuple indexing."""
+    deblob, decode = backend.deblob, backend.decode
+    dct: dict[str, Any] = {
+        ("user" if c == "username" else c): row_map[c]
+        for c in _SCALAR_COLS
+        if row_map.get(c) is not None
+    }
+    for col, dtype, shape in _BLOB_SPECS:
+        if (val := row_map.get(col)) is not None:
+            dct[col] = deblob(val, dtype=dtype, shape=shape)
+    if (pbc_val := row_map.get("pbc")) is not None:
+        dct["pbc"] = (pbc_val & np.array([1, 2, 4])).astype(bool)
+    if (cp := row_map.get("calculator_parameters")) is not None:
+        dct["calculator_parameters"] = decode(cp)
+    if (kvp := row_map.get("key_value_pairs")) not in (None, "{}"):
+        dct["key_value_pairs"] = decode(kvp)
+    if (data_raw := row_map.get("data")) not in (None, "null"):
+        dct["data"] = decode(data_raw, lazy=True)
+    for tab in external_tables:
+        dct[tab] = backend._read_external_table(tab, dct["id"])
+    return AtomsRow(dct)
 
 
-def _load_atoms_chunk(row_ids: list[int], da) -> list[tuple[int, Atoms]]:
-    """Load atom rows for a chunk of ids through ASE's row decoder.
-
-    ASE's public ``select`` accepts only a single id, so we fetch the chunk with
-    one ``WHERE id IN (...)`` using ASE's column projection, then
-    ``_convert_tuple_to_row`` + ``toatoms(add_additional_information=True)``.
-    """
-    if not row_ids:
-        return []
-
-    convert = getattr(da.c, "_convert_tuple_to_row", None)
-    colnames = getattr(da.c, "columnnames", None)
-    if convert is None or colnames is None or len(colnames) < _ASE_ROW_VALUE_COUNT:
-        return _load_atoms_chunk_via_get_atoms(row_ids, da)
-
-    columnindex = list(range(_ASE_SYSTEMS_COLUMN_COUNT)) + [_ASE_SYSTEMS_COLUMN_COUNT]
-    what = ", ".join("systems." + colnames[i] for i in columnindex)
-    placeholders = ",".join("?" * len(row_ids))
-    try:
-        with da.c.managed_connection() as conn:
-            cur = conn.execute(
-                f"SELECT {what} FROM systems WHERE id IN ({placeholders})",
-                tuple(int(i) for i in row_ids),
-            )
-            value_rows = cur.fetchall()
-    except (
-        sqlite3.DatabaseError,
-        OSError,
-        ValueError,
-        TypeError,
-        AttributeError,
-    ) as exc:
-        logger.warning(
-            "Failed to select atoms chunk ids=%s (%s); falling back to per-id get_atoms",
-            row_ids,
-            exc,
+def _yield_candidate(
+    row_id: int,
+    candidate: Atoms,
+    *,
+    include_penalty: bool = False,
+) -> Generator[tuple[float, Atoms], None, None]:
+    """Attach ``systems_row_id`` and yield ``(energy, candidate)`` if energy is valid."""
+    energy = extract_energy_from_atoms(candidate)
+    if energy is None or not math.isfinite(energy):
+        logger.log(
+            TRACE, "Skipping candidate id=%s: missing or non-finite energy", row_id
         )
-        return _load_atoms_chunk_via_get_atoms(row_ids, da)
-
-    loaded: dict[int, Atoms] = {}
-    for shortvalues in value_rows:
-        try:
-            values: list[object | None] = [None] * _ASE_ROW_VALUE_COUNT
-            for idx, col_i in enumerate(columnindex):
-                values[col_i] = shortvalues[idx]
-            row = convert(tuple(values))
-            atoms = row.toatoms(add_additional_information=True)
-        except (
-            KeyError,
-            IndexError,
-            sqlite3.DatabaseError,
-            ValueError,
-            TypeError,
-            AttributeError,
-        ) as exc:
-            row_id = shortvalues[0] if shortvalues else None
-            logger.warning(
-                "Failed to decode atoms id=%s from chunked stream: %s",
-                row_id,
-                exc,
-            )
-            continue
-        if atoms is not None:
-            loaded[int(row.id)] = atoms
-
-    return [(row_id, loaded[row_id]) for row_id in row_ids if row_id in loaded]
+        return
+    if not include_penalty and is_penalty_energy(energy):
+        logger.log(
+            TRACE, "Skipping candidate id=%s: penalty energy (%s)", row_id, energy
+        )
+        return
+    set_tags(candidate, systems_row_id=row_id)
+    yield (energy, candidate)
 
 
 def relaxed_rows_where_clause(
     *,
     require_final_minimum: bool = False,
     exclude_transition_states: bool = False,
-    require_transition_state: bool = False,
-    require_final_ts: bool = False,
 ) -> str:
     """Build SQL WHERE fragment for relaxed-row streaming filters."""
     col = SYSTEMS_JSON_COLUMN
@@ -133,33 +126,42 @@ def relaxed_rows_where_clause(
         clauses.append(f"json_extract({col}, '$.final_unique_minimum') = 1")
     if exclude_transition_states:
         clauses.append(f"COALESCE(json_extract({col}, '$.is_transition_state'), 0) = 0")
-    if require_transition_state:
-        clauses.append(f"json_extract({col}, '$.is_transition_state') = 1")
-    if require_final_ts:
-        clauses.append(f"json_extract({col}, '$.final_unique_ts') = 1")
     return " AND ".join(clauses)
 
 
 def iter_relaxed_structures(
     da,
     db_path: Path,
-    chunk_size: int = 100,
+    chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
     *,
     require_final_minimum: bool = False,
     exclude_transition_states: bool = False,
-    require_transition_state: bool = False,
-    require_final_ts: bool = False,
-):
-    """Yield (energy, atoms_copy) for relaxed rows using chunked id queries."""
-    if chunk_size is None or chunk_size <= 0:
-        raise SCGOValidationError("chunk_size must be a positive integer")
+    include_penalty: bool = False,
+) -> Generator[tuple[float, Atoms], None, None]:
+    """Yield ``(energy, atoms)`` for relaxed rows via a single projected stream.
+
+    Note:
+        This generator holds a SQLite read transaction open across ``yield``
+        points (WAL is disabled by default). Exhaust or close the generator
+        before issuing writes to the same database file.
+    """
+    chunk_size = validate_int_bounds("chunk_size", chunk_size, min_val=1)
 
     where_sql = relaxed_rows_where_clause(
         require_final_minimum=require_final_minimum,
         exclude_transition_states=exclude_transition_states,
-        require_transition_state=require_transition_state,
-        require_final_ts=require_final_ts,
     )
+
+    available_cols = set(getattr(da.c, "columnnames", _STREAM_SYSTEMS_COLUMNS))
+    row_columns = tuple(c for c in _STREAM_SYSTEMS_COLUMNS if c in available_cols)
+    what = ", ".join(f"systems.{col}" for col in row_columns)
+    get_ext = getattr(da.c, "_get_external_table_names", None)
+    external_tables: tuple[str, ...] = ()
+    if callable(get_ext):
+        try:
+            external_tables = tuple(get_ext())
+        except (sqlite3.DatabaseError, OSError, AttributeError):
+            external_tables = ()
 
     with da.c.managed_connection() as conn:
         json_col = SYSTEMS_JSON_COLUMN
@@ -178,62 +180,46 @@ def iter_relaxed_structures(
                 chunk_size,
             )
 
-        try:
-            cursor = conn.execute(
-                f"SELECT id FROM systems WHERE {where_sql} "
-                f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
-            )
-        except sqlite3.OperationalError:
-            cursor = conn.execute(
-                f"SELECT id FROM systems WHERE {where_sql} ORDER BY id"
-            )
-
-        while True:
-            rows = cursor.fetchmany(chunk_size)
-            if not rows:
-                break
-            row_ids = [int(row_id) for (row_id,) in rows]
-            for row_id, candidate in _load_atoms_chunk(row_ids, da):
-                energy = extract_energy_from_atoms(candidate)
-                if energy is None:
-                    logger.trace("Skipping candidate id=%s: no energy", row_id)
-                    continue
-
-                out = copy_atoms(candidate)
-                try:
-                    set_tags(out, systems_row_id=int(row_id))
-                except (TypeError, ValueError) as e:
-                    logger.debug("Failed to attach systems_row_id tag: %s", e)
-                yield (energy, out)
-
-
-def iter_database_minima(
-    db_path: str | Path,
-    chunk_size: int = 100,
-    *,
-    require_final_minimum: bool = False,
-    exclude_transition_states: bool = False,
-    require_transition_state: bool = False,
-    require_final_ts: bool = False,
-) -> Generator[tuple[float, Atoms], None, None]:
-    """Iterate over minima from database in memory-efficient chunks."""
-    db_path = Path(db_path)
-
-    if not db_path.exists():
-        logger.warning("Database does not exist: %s", db_path)
-        return
-
-    if not is_scgo_db(db_path):
-        logger.debug("Skipping non-SCGO database: %s", db_path)
-        return
-
-    with get_connection(str(db_path)) as da:
-        yield from iter_relaxed_structures(
-            da,
-            db_path,
-            chunk_size,
-            require_final_minimum=require_final_minimum,
-            exclude_transition_states=exclude_transition_states,
-            require_transition_state=require_transition_state,
-            require_final_ts=require_final_ts,
+        cursor = conn.execute(
+            f"SELECT {what} FROM systems WHERE {where_sql} "
+            f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC, "
+            "systems.id ASC"
         )
+        try:
+            while True:
+                rows = cursor.fetchmany(chunk_size)
+                if not rows:
+                    break
+                for values in rows:
+                    try:
+                        row_map = dict(zip(row_columns, values, strict=True))
+                        row = _decode_row_by_name(da.c, row_map, external_tables)
+                        candidate = row.toatoms(add_additional_information=True)
+                        row_id = int(row.id)
+                    except (
+                        KeyError,
+                        IndexError,
+                        sqlite3.DatabaseError,
+                        ValueError,
+                        TypeError,
+                        AttributeError,
+                    ) as exc:
+                        if isinstance(
+                            exc, sqlite3.OperationalError
+                        ) and is_retryable_error(exc):
+                            raise
+                        raw_id = values[0] if values else None
+                        logger.warning(
+                            "Failed to decode atoms id=%s from chunked stream: %s",
+                            raw_id,
+                            exc,
+                        )
+                        continue
+                    if candidate is None:
+                        continue
+                    yield from _yield_candidate(
+                        row_id, candidate, include_penalty=include_penalty
+                    )
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                cursor.close()

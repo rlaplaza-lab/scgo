@@ -26,12 +26,12 @@ from .geometry_helpers import (
 )
 from .initializers import (
     BatchInitPlan,
+    batch_init_diagnostics_scope,
     compute_cell_side,
     create_initial_cluster,
     create_initial_cluster_batch,
     emit_init_diagnostics,
     plan_batch_initialization,
-    reset_init_diagnostics,
 )
 from .random_spherical import (
     grow_from_seed,
@@ -60,8 +60,8 @@ __all__ = [
     # Diagnostics and utilities
     "BatchInitPlan",
     "StructureDiagnostics",
+    "batch_init_diagnostics_scope",
     "emit_init_diagnostics",
-    "reset_init_diagnostics",
     "get_covalent_radius",
     "get_vdw_radius",
     "get_structure_diagnostics",

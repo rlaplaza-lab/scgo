@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
+import numpy as np
 from ase import Atoms
-from ase.constraints import FixBondLengths
+from ase.constraints import FixAtoms, FixBondLengths
 
-from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
+from scgo.cluster_adsorbate.helpers import resolve_adsorbate_slice_layout
 from scgo.exceptions import SCGOValidationError
+from scgo.utils.geometry_math import unwrap_connected_pbc
+from scgo.utils.validation import extract_fixatoms_indices, normalize_atom_index
 
 if TYPE_CHECKING:
     from scgo.surface.config import SurfaceSystemConfig
@@ -56,35 +59,205 @@ def attach_fix_bond_lengths(
     atoms.set_constraint(new_constraints)
 
 
+def _independent_distance_pairs_for_fragment(
+    positions: np.ndarray,
+    start_idx: int,
+) -> list[tuple[int, int]]:
+    """Select a shortest-first full-row-rank pairwise-distance basis for one fragment.
+
+    Candidate pairs are sorted by ascending ``(d_ij, i, j)`` and orthogonalized
+    greedily with Modified Gram-Schmidt on their distance-Jacobian rows so
+    covalent bonds are always selected first while producing an exact-rank,
+    non-redundant basis (e.g. rank 2 for linear CO2, 3 for H2O, 5 for planar
+    H2CO, 6 for NH3, 9 for CH4, 12 for CH3OH). Collinear (``n >= 3``) bending
+    and planar (``n >= 4``) out-of-plane modes have zero first-order
+    pairwise-distance gradient, so the rank-reduced ``FixBondLengths`` basis
+    preserves bond lengths and in-plane angles without SHAKE singularity.
+    """
+    frag_len = len(positions)
+    if frag_len <= 1:
+        return []
+    if frag_len == 2:
+        return [(start_idx, start_idx + 1)]
+
+    cands: list[tuple[float, int, int]] = []
+    for i in range(frag_len):
+        for j in range(i + 1, frag_len):
+            d_ij = float(np.linalg.norm(positions[i] - positions[j]))
+            if np.isfinite(d_ij) and d_ij > 1e-12:
+                cands.append((d_ij, i, j))
+    if not cands:
+        return []
+    cands.sort()
+
+    tol = 1e-8 * float(np.sqrt(2.0))
+    max_rank = max(1, 3 * frag_len - 6)
+    basis: list[np.ndarray] = []
+    selected: list[tuple[int, int]] = []
+    for d_ij, i, j in cands:
+        vec = np.zeros(3 * frag_len, dtype=float)
+        u_vec = (positions[i] - positions[j]) / d_ij
+        vec[3 * i : 3 * i + 3] = u_vec
+        vec[3 * j : 3 * j + 3] = -u_vec
+        for _ in range(2):
+            for q in basis:
+                vec -= float(np.dot(q, vec)) * q
+        norm = float(np.linalg.norm(vec))
+        if norm > tol:
+            basis.append(vec / norm)
+            selected.append((start_idx + i, start_idx + j))
+            if len(selected) >= max_rank:
+                break
+    return selected
+
+
+def compute_adsorbate_internal_bond_pairs(
+    atoms: Atoms,
+    *,
+    n_slab: int,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> list[tuple[int, int]]:
+    """Return an independent intra-fragment distance basis for adsorbate atoms."""
+    if adsorbate_definition is None:
+        return []
+    raw_fragment_lengths = adsorbate_definition.effective_fragment_lengths
+    if not raw_fragment_lengths:
+        return []
+    ads_start, fragment_lengths = resolve_adsorbate_slice_layout(
+        len(atoms),
+        n_slab=n_slab,
+        n_core=len(adsorbate_definition.core_symbols),
+        raw_fragment_lengths=raw_fragment_lengths,
+    )
+    positions = atoms.get_positions()
+    cell = atoms.get_cell()
+    pbc = atoms.get_pbc()
+    bond_pairs: list[tuple[int, int]] = []
+    cursor = ads_start
+    for frag_len in fragment_lengths:
+        frag_pos = unwrap_connected_pbc(
+            positions[cursor : cursor + frag_len], cell, pbc
+        )
+        bond_pairs.extend(_independent_distance_pairs_for_fragment(frag_pos, cursor))
+        cursor += frag_len
+    return bond_pairs
+
+
 def attach_adsorbate_internal_geometry_constraints(
     atoms: Atoms,
     *,
     n_slab: int,
     adsorbate_definition: AdsorbateDefinition | None,
 ) -> None:
-    """Freeze pairwise distances inside each adsorbate fragment.
+    """Freeze an independent distance basis inside each adsorbate fragment.
 
-    This enforces rigid internal geometry for adsorbates while still allowing
+    Preserves bond lengths and in-plane angles via rank-reduced
+    ``FixBondLengths`` (collinear ``n >= 3`` bending and planar ``n >= 4``
+    out-of-plane modes have zero first-order distance gradient) while allowing
     collective translation/rotation of each adsorbate fragment.
     """
-    if adsorbate_definition is None:
+    if (
+        adsorbate_definition is None
+        or not adsorbate_definition.effective_fragment_lengths
+    ):
         return
-    core_symbols = adsorbate_definition.core_symbols
-    fragment_lengths = parse_positive_fragment_lengths(
-        adsorbate_definition.adsorbate_fragment_lengths
+    bond_pairs = compute_adsorbate_internal_bond_pairs(
+        atoms, n_slab=n_slab, adsorbate_definition=adsorbate_definition
     )
+    attach_fix_bond_lengths(atoms, bond_pairs)
 
-    ads_start = int(n_slab) + len(core_symbols)
-    bond_pairs: list[tuple[int, int]] = []
-    cursor = ads_start
-    for frag_len in fragment_lengths:
-        for i in range(cursor, cursor + frag_len):
-            for j in range(i + 1, cursor + frag_len):
-                bond_pairs.append((i, j))
-        cursor += frag_len
 
-    if bond_pairs:
-        attach_fix_bond_lengths(atoms, bond_pairs)
+def merge_fixatoms(
+    atoms: Atoms,
+    add_indices: Iterable[int] | None,
+    *,
+    replace_below: int | None = None,
+) -> None:
+    """Merge ``FixAtoms`` indices on ``atoms``, preserving non-``FixAtoms`` constraints.
+
+    Normalizes negative ``FixAtoms`` indices via
+    :func:`~scgo.utils.validation.extract_fixatoms_indices`. When
+    ``replace_below`` is set, existing ``FixAtoms`` indices strictly below
+    ``replace_below`` are dropped before unioning ``add_indices``.
+    """
+    existing = extract_fixatoms_indices(atoms)
+    if replace_below is not None:
+        cutoff = int(replace_below)
+        existing = {idx for idx in existing if idx >= cutoff}
+    n_atoms = len(atoms)
+    added = {
+        normalize_atom_index(int(idx), n_atoms, context="FixAtoms")
+        for idx in (add_indices or ())
+    }
+    kept = [con for con in (atoms.constraints or []) if not isinstance(con, FixAtoms)]
+    merged = sorted(existing | added)
+    if merged:
+        kept.insert(0, FixAtoms(indices=merged))
+    atoms.set_constraint(kept)
+
+
+def attach_core_fixatoms(
+    atoms: Atoms,
+    *,
+    n_slab: int,
+    n_core: int,
+) -> None:
+    """Union nanoparticle core indices ``[n_slab, n_slab + n_core)`` into ``FixAtoms``."""
+    n_core_i = int(n_core)
+    if n_core_i <= 0:
+        return
+    n_slab_i = int(n_slab)
+    if n_slab_i < 0:
+        raise SCGOValidationError(
+            f"attach_core_fixatoms: n_slab must be >= 0, got {n_slab}"
+        )
+    end = n_slab_i + n_core_i
+    if end > len(atoms):
+        raise SCGOValidationError(
+            f"attach_core_fixatoms: n_slab + n_core ({end}) exceeds len(atoms) ({len(atoms)})"
+        )
+    merge_fixatoms(atoms, range(n_slab_i, end))
+
+
+def resolve_reference_core_atoms(
+    reference_core: Atoms,
+    *,
+    core_symbols: Sequence[str],
+    slab_ref: Atoms | None = None,
+) -> Atoms:
+    """Validate ``reference_core`` (``n_core`` or ``n_slab + n_core``) and return the ``n_core`` slice."""
+    core_list = [str(s) for s in core_symbols]
+    n_core = len(core_list)
+    ref = reference_core.copy()
+    if slab_ref is not None:
+        n_slab = len(slab_ref)
+        if len(ref) == n_slab + n_core:
+            if (
+                list(ref.get_chemical_symbols()[:n_slab])
+                != list(slab_ref.get_chemical_symbols())
+                or list(ref.get_chemical_symbols()[n_slab:]) != core_list
+            ):
+                raise SCGOValidationError(
+                    "reference_core (slab + core) symbols do not match "
+                    "surface_config.slab + core_symbols."
+                )
+            core_out = ref[n_slab:].copy()
+        elif len(ref) == n_core and list(ref.get_chemical_symbols()) == core_list:
+            core_out = ref
+        else:
+            raise SCGOValidationError(
+                f"reference_core must have {n_core} atoms matching {core_list} "
+                f"(or {n_slab + n_core} slab+core atoms), got {ref.get_chemical_symbols()}."
+            )
+        core_out.set_cell(slab_ref.get_cell())
+        core_out.set_pbc(slab_ref.get_pbc())
+        return core_out
+    if len(ref) != n_core or list(ref.get_chemical_symbols()) != core_list:
+        raise SCGOValidationError(
+            f"reference_core must have {n_core} atoms matching {core_list}, "
+            f"got {ref.get_chemical_symbols()}."
+        )
+    return ref
 
 
 def prepare_atoms_for_local_relax(
@@ -96,27 +269,46 @@ def prepare_atoms_for_local_relax(
     freeze_adsorbate_internal_geometry: bool,
     adsorbate_definition: AdsorbateDefinition | None,
     adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+    freeze_core_geometry: bool = False,
 ) -> Atoms:
-    """Copy ``atoms`` and attach slab + adsorbate constraints for local relaxation.
+    """Copy ``atoms`` and attach slab, core, and adsorbate constraints for relaxation.
 
     Mirrors the freeze/constrain sequence used by both basin hopping and the
-    genetic algorithm: optional slab ``FixAtoms`` plus optional rigid
-    adsorbate-internal-geometry constraints. Returns the copied, constrained
-    structure (the input is not modified).
+    genetic algorithm: optional slab ``FixAtoms``, optional rigid nanoparticle
+    core ``FixAtoms``, plus optional rigid adsorbate-internal-geometry
+    constraints. Returns the copied, constrained structure (input unmodified).
     """
     from scgo.cluster_adsorbate.rigid import enforce_frozen_adsorbate_geometry
-    from scgo.surface.constraints import attach_slab_constraints
+    from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 
     eff_n_slab = n_slab if surface_mode else 0
+    if surface_mode and surface_config is None and eff_n_slab > 0:
+        raise SCGOValidationError(
+            "prepare_atoms_for_local_relax: surface_mode=True with n_slab > 0 "
+            "requires surface_config so slab FixAtoms constraints are attached"
+        )
     c = atoms.copy()
-    if surface_mode and surface_config is not None and n_slab > 0:
-        attach_slab_constraints(
+    if surface_mode and surface_config is not None:
+        if n_slab < 0 or n_slab > len(surface_config.slab):
+            raise SCGOValidationError(
+                f"prepare_atoms_for_local_relax: n_slab={n_slab} must be in "
+                f"[0, {len(surface_config.slab)}] for surface_config.slab"
+            )
+        if n_slab > 0:
+            if n_slab == len(surface_config.slab):
+                attach_slab_constraints_from_surface_config(c, surface_config)
+            else:
+                if n_slab > len(c):
+                    raise SCGOValidationError(
+                        f"prepare_atoms_for_local_relax: n_slab={n_slab} exceeds "
+                        f"len(atoms)={len(c)}"
+                    )
+                merge_fixatoms(c, range(n_slab), replace_below=n_slab)
+    if freeze_core_geometry and adsorbate_definition is not None:
+        attach_core_fixatoms(
             c,
-            n_slab,
-            fix_all_slab_atoms=surface_config.fix_all_slab_atoms,
-            n_fix_bottom_slab_layers=surface_config.n_fix_bottom_slab_layers,
-            n_relax_top_slab_layers=surface_config.n_relax_top_slab_layers,
-            surface_normal_axis=surface_config.surface_normal_axis,
+            n_slab=eff_n_slab,
+            n_core=len(adsorbate_definition.core_symbols),
         )
     if freeze_adsorbate_internal_geometry:
         enforce_frozen_adsorbate_geometry(

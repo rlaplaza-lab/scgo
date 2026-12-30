@@ -6,27 +6,31 @@ based on composition subsets and structural validation.
 
 from __future__ import annotations
 
-import glob
 import os
 import re
 import sqlite3
-import threading
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
 from ase import Atoms
+from ase.data import atomic_numbers
 from scipy.spatial.distance import pdist
 
-from scgo.database.cache import get_global_cache
+from scgo.database.discovery import discover_db_files
 from scgo.database.helpers import extract_minima_from_database_file
 from scgo.exceptions import SCGODatabaseError
 from scgo.metadata.atoms import get_tag as _get_db_tag
 from scgo.metadata.run_dir import resolve_run_id_from_db_path
+from scgo.utils.cache import get_global_cache
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.geometry_math import triu_indices_cached
 from scgo.utils.helpers import (
+    energy_bin_index,
     get_cluster_formula,
     get_composition_counts,
 )
-from scgo.utils.logging import get_logger
+from scgo.utils.logging import get_logger, log_info_v
 
 from .initialization_config import (
     _COMPOSITION_CACHE_NS,
@@ -37,12 +41,37 @@ from .initialization_config import (
 logger = get_logger(__name__)
 
 CandidateEntry = tuple[tuple[str, ...], float, Atoms]
+StructureSignature = tuple[float, ...] | tuple[tuple[str, str, float], ...]
 
-# Lock to protect mtime caching for database files
-_DB_MTIME_LOCK = threading.Lock()
-
-# Cache of canonical mtimes for database files to ensure stable cache keys
-_DB_CANONICAL_MTIME: dict[str, float] = {}
+_VALID_ELEMENT_SYMBOLS: frozenset[str] = frozenset(
+    sym for sym in atomic_numbers if sym != "X"
+)
+_FORMULA_TOKEN_RE = re.compile(r"([A-Z][a-z]?)(\d*)")
+_NON_FORMULA_PATH_TOKENS: frozenset[str] = frozenset(
+    {
+        "BH",
+        "GA",
+        "GO",
+        "MC",
+        "MD",
+        "NEB",
+        "PSO",
+        "PT",
+        "TS",
+        "DFT",
+        "ML",
+        "MLIP",
+        "MACE",
+        "EMT",
+        "XTB",
+        "UMA",
+        "VASP",
+        "ORCA",
+    }
+)
+_SURFACE_FACET_SEGMENT_RE = re.compile(
+    r"^[A-Z][a-z]?(?:100|110|111|210|211|221|311|321|0001|1010|1120)$"
+)
 
 
 def is_composition_subset(
@@ -55,19 +84,26 @@ def is_composition_subset(
     )
 
 
-def _safe_mtime(path: str) -> float:
-    """Return file mtime or 0.0 on error. Used for cache signature without loading."""
+def _safe_file_stat(path: str) -> tuple[int, int] | None:
+    """Return ``(st_mtime_ns, st_size)`` for ``path``, or ``None`` on OSError."""
     try:
-        return os.path.getmtime(path)
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
     except OSError:
-        return 0.0
+        return None
 
 
-def _load_candidates_from_file(db_file: str) -> list[CandidateEntry]:
+def _load_candidates_from_file(
+    db_file: str,
+    *,
+    require_final: bool = True,
+) -> list[CandidateEntry]:
     """Load minima from a single database file.
 
     Args:
         db_file: Path to the database file to read.
+        require_final: When True (default), load only rows tagged
+            ``final_unique_minimum``.
 
     Returns:
         List of ``(symbols, energy, atoms)`` entries, or an empty list if the
@@ -80,11 +116,13 @@ def _load_candidates_from_file(db_file: str) -> list[CandidateEntry]:
         minima = extract_minima_from_database_file(
             db_file,
             run_id or "",
-            require_final=False,
+            require_final=require_final,
         )
         results: list[CandidateEntry] = []
         for energy, atoms in minima:
             symbols = tuple(atoms.get_chemical_symbols())
+            atoms.info.pop("scgo_validation_complete", None)
+            atoms.info.pop("scgo_validation_params", None)
             if db_file:
                 atoms.info.setdefault("key_value_pairs", {})["scgo_source_db"] = db_file
             if run_id is not None:
@@ -98,83 +136,96 @@ def _load_candidates_from_file(db_file: str) -> list[CandidateEntry]:
         return []
 
 
-def invalidate_db_canonical_mtime(db_file: str | None = None) -> None:
-    """Invalidate the canonical mtime cache for one or all database files."""
-    with _DB_MTIME_LOCK:
-        if db_file is None:
-            _DB_CANONICAL_MTIME.clear()
-        else:
-            _DB_CANONICAL_MTIME.pop(db_file, None)
+def _load_db_candidates(
+    db_file: str,
+    *,
+    clone: bool = True,
+) -> tuple[float, list[CandidateEntry]]:
+    """Load candidates from a database with ``(abspath, mtime_ns, size)`` caching."""
+    stat_sig = _safe_file_stat(db_file)
+    if stat_sig is None:
+        return 0.0, []
+
+    mtime_ns, file_size = stat_sig
+    abs_path = os.path.abspath(db_file)
+    cache_key = (abs_path, mtime_ns, file_size)
+
+    cached: list[CandidateEntry] = get_global_cache().get_or_compute(
+        "db_candidates",
+        cache_key,
+        lambda: _load_candidates_from_file(db_file, require_final=True),
+    )
+    if not clone:
+        return mtime_ns / 1e9, cached
+    cloned = [(symbols, energy, copy_atoms(atoms)) for symbols, energy, atoms in cached]
+    return mtime_ns / 1e9, cloned
 
 
-def _load_db_candidates(db_file: str) -> tuple[float, list[CandidateEntry]]:
-    """Load candidates from database with mtime-based caching."""
-    mtime = _safe_mtime(db_file)
+def _symbols_from_formula_segment(segment: str) -> Counter[str] | None:
+    """Parse one chemical-formula segment into element counts, or ``None``.
 
-    with _DB_MTIME_LOCK:
-        if db_file in _DB_CANONICAL_MTIME:
-            canonical_mtime = _DB_CANONICAL_MTIME[db_file]
-        else:
-            canonical_mtime = mtime
-            _DB_CANONICAL_MTIME[db_file] = mtime
-
-    cache_ns = "db_candidates"
-    cache_key = (db_file, canonical_mtime)
-
-    # Cache candidates per file to avoid re-reading large DBs
-    cached = get_global_cache().get(cache_ns, cache_key)
-    if cached is not None:
-        return canonical_mtime, cached
-
-    candidates = _load_candidates_from_file(db_file)
-    get_global_cache().set(cache_ns, cache_key, candidates)
-    return canonical_mtime, candidates
-
-
-def _symbols_from_formula_segment(segment: str) -> list[str] | None:
-    """Parse one chemical-formula segment, or None if not a pure formula token."""
+    Rejects tokens containing unknown element symbols (including dummy ``"X"``),
+    non-formula characters, or zero counts. Stores counts directly without
+    expanding ``[symbol] * count`` so large numbers in directory names cannot
+    exhaust memory.
+    """
     if not segment or not segment[0].isupper():
         return None
-    pattern = r"([A-Z][a-z]?)(\d*)"
-    matches = list(re.finditer(pattern, segment))
+    matches = list(_FORMULA_TOKEN_RE.finditer(segment))
     if not matches:
         return None
     covered = "".join(m.group(0) for m in matches)
     if covered != segment:
         return None
-    composition: list[str] = []
+
+    counts: Counter[str] = Counter()
     for match in matches:
         symbol = match.group(1)
+        if symbol not in _VALID_ELEMENT_SYMBOLS:
+            return None
         count_str = match.group(2)
+        if len(count_str) > 6:
+            return None
         count = int(count_str) if count_str else 1
-        composition.extend([symbol] * count)
-    return composition
+        if count < 1:
+            return None
+        counts[symbol] += count
+    return counts
 
 
-def _parse_composition_from_path(path: str) -> list[str] | None:
-    """Parse mobile composition from a ``*_searches`` directory path.
+def _parse_composition_from_path(path: str) -> Counter[str] | None:
+    """Parse mobile composition counts from the innermost ``*_searches`` directory.
 
     Accepts component path keys (``Pt5_OH_OH_graphite_searches``) and pure
     cluster formulas (``Pt5_searches``, ``Au2Pt3_searches``). Non-formula tokens
-    such as surface names (``graphite``, ``slab``) are skipped.
+    such as surface names (``graphite``, ``slab``, ``Cu111``) or algorithm tags
+    (``GA``, ``BH``, ``PSO``) are skipped.
     """
-    parts = path.split(os.sep)
-    for part in parts:
+    for part in reversed(Path(path).parts):
         if not part.endswith("_searches"):
             continue
         comp_str = part[: -len("_searches")]
         if not comp_str:
             continue
-        composition: list[str] = []
+        counts: Counter[str] = Counter()
         parsed_any = False
-        for segment in comp_str.split("_"):
-            symbols = _symbols_from_formula_segment(segment)
-            if symbols is None:
+        segments = comp_str.split("_")
+        for seg_idx, segment in enumerate(segments):
+            if (len(segments) > 1 and segment in _NON_FORMULA_PATH_TOKENS) or (
+                seg_idx > 0 and _SURFACE_FACET_SEGMENT_RE.match(segment) is not None
+            ):
+                if parsed_any:
+                    break
                 continue
-            composition.extend(symbols)
+            seg_counts = _symbols_from_formula_segment(segment)
+            if seg_counts is None:
+                if parsed_any:
+                    break
+                continue
+            counts.update(seg_counts)
             parsed_any = True
         if parsed_any:
-            return composition
+            return counts
     return None
 
 
@@ -183,26 +234,66 @@ def _path_relevance_status(
     target_counts: Counter[str],
 ) -> tuple[bool, bool]:
     """Return (is_relevant, is_parseable) for candidate discovery path filtering."""
-    path_comp = _parse_composition_from_path(path)
-    if path_comp is None:
+    path_counts = _parse_composition_from_path(path)
+    if path_counts is None:
         return False, False
 
-    path_counts = get_composition_counts(path_comp)
     return is_composition_subset(path_counts, target_counts), True
 
 
-def _compute_files_signature(files: list[str]) -> tuple[tuple[str, float], ...]:
-    """Compute a signature for a list of files based on their mtimes."""
-    return tuple(sorted((f, _safe_mtime(f)) for f in files))
+def _compute_files_signature(
+    files: list[str],
+) -> tuple[tuple[str, int, int], ...]:
+    """Compute a signature for a list of files based on abspath, mtime_ns, and size."""
+    entries: list[tuple[str, int, int]] = []
+    for f in files:
+        abs_path = os.path.abspath(f)
+        stat_sig = _safe_file_stat(f)
+        if stat_sig is None:
+            entries.append((abs_path, 0, 0))
+        else:
+            entries.append((abs_path, stat_sig[0], stat_sig[1]))
+    entries.sort()
+    return tuple(entries)
 
 
-def get_structure_signature(atoms: Atoms, precision: int = 4) -> tuple[float, ...]:
-    """Create a signature based on sorted interatomic distances."""
+def get_structure_signature(
+    atoms: Atoms,
+    precision: int = 4,
+) -> StructureSignature:
+    """Create a rotation- and permutation-invariant structure signature.
+
+    For single-element clusters, returns sorted rounded interatomic distances.
+    For multi-element clusters, includes canonical element-pair labels
+    ``(elem_a, elem_b, distance)`` so distinct homotops are not collapsed as
+    duplicates.
+    """
     positions = atoms.get_positions()
-    if len(positions) <= 1:
+    n = len(positions)
+    if n <= 1:
         return ()
-    distances = pdist(positions)
-    return tuple(np.round(np.sort(distances), precision))
+    distances = np.round(pdist(positions), precision)
+    symbols = atoms.get_chemical_symbols()
+    unique_syms = sorted(set(symbols))
+    if len(unique_syms) <= 1:
+        return tuple(np.sort(distances).tolist())
+
+    sym_to_id = {sym: idx for idx, sym in enumerate(unique_syms)}
+    sym_ids = np.fromiter((sym_to_id[s] for s in symbols), dtype=np.int32, count=n)
+    iu, ju = triu_indices_cached(n)
+    a_ids = sym_ids[iu]
+    b_ids = sym_ids[ju]
+    first_ids = np.minimum(a_ids, b_ids)
+    second_ids = np.maximum(a_ids, b_ids)
+    order = np.lexsort((distances, second_ids, first_ids))
+    return tuple(
+        zip(
+            (unique_syms[i] for i in first_ids[order].tolist()),
+            (unique_syms[j] for j in second_ids[order].tolist()),
+            distances[order].tolist(),
+            strict=True,
+        )
+    )
 
 
 def deduplicate_seed_candidates(
@@ -230,35 +321,60 @@ def deduplicate_seed_candidates(
         return entries
 
     if energy_bin is None:
-        energies = [energy for energy, _ in entries]
-        if not energies:
-            return entries
-        energy_range = max(energies) - min(energies)
-        energy_bin = energy_range / 100.0 if energy_range > 0 else 0.0
+        e_arr = np.asarray([energy for energy, _ in entries], dtype=float)
+        finite_e = e_arr[np.isfinite(e_arr)]
+        if finite_e.size >= 2:
+            e_min = float(np.min(finite_e))
+            robust_span = float(np.quantile(finite_e, 0.75)) - e_min
+            if robust_span <= 0.0:
+                robust_span = float(np.max(finite_e)) - e_min
+            energy_bin = robust_span / 100.0 if robust_span > 0.0 else 0.0
+        else:
+            energy_bin = 0.0
     elif energy_bin <= 0:
         energy_bin = 0.0
 
-    if energy_bin == 0.0:
-        unique: dict[tuple[float, ...], tuple[float, Atoms]] = {}
-        for energy, atoms in entries:
+    def _dedup_signatures(
+        items: list[tuple[float, Atoms]],
+    ) -> list[tuple[float, Atoms]]:
+        unique: dict[StructureSignature, tuple[float, Atoms]] = {}
+        for energy, atoms in items:
             signature = get_structure_signature(atoms, precision=precision)
             if signature not in unique:
                 unique[signature] = (energy, atoms)
         return list(unique.values())
 
-    binned: dict[int, list[tuple[float, Atoms]]] = {}
-    for energy, atoms in entries:
-        energy_key = int(round(energy / energy_bin))
-        binned.setdefault(energy_key, []).append((energy, atoms))
+    if energy_bin == 0.0:
+        return _dedup_signatures(entries)
 
+    finite: list[tuple[float, Atoms]] = []
+    non_finite: list[tuple[float, Atoms]] = []
+    for energy, atoms in entries:
+        if np.isfinite(energy):
+            finite.append((energy, atoms))
+        else:
+            non_finite.append((energy, atoms))
+
+    finite.sort(key=lambda item: item[0])
+    seen_bins: dict[int, dict[StructureSignature, list[float]]] = {}
     deduped: list[tuple[float, Atoms]] = []
-    for bucket in binned.values():
-        unique_bucket: dict[tuple[float, ...], tuple[float, Atoms]] = {}
-        for energy, atoms in bucket:
-            signature = get_structure_signature(atoms, precision=precision)
-            if signature not in unique_bucket:
-                unique_bucket[signature] = (energy, atoms)
-        deduped.extend(unique_bucket.values())
+    for energy, atoms in finite:
+        bin_idx = energy_bin_index(energy, energy_bin)
+        signature = get_structure_signature(atoms, precision=precision)
+        is_dup = False
+        for check_bin in (bin_idx - 1, bin_idx):
+            prior_energies = seen_bins.get(check_bin, {}).get(signature)
+            if prior_energies and any(
+                abs(energy - prev_e) <= energy_bin for prev_e in prior_energies
+            ):
+                is_dup = True
+                break
+        if not is_dup:
+            deduped.append((energy, atoms))
+            seen_bins.setdefault(bin_idx, {}).setdefault(signature, []).append(energy)
+
+    if non_finite:
+        deduped.extend(_dedup_signatures(non_finite))
 
     return deduped
 
@@ -269,13 +385,16 @@ def _postprocess_candidate_bucket(
     """Sort, deduplicate and cap a formula->candidates bucket.
 
     Mirrors the ordering used by the historical ``_find_smaller_candidates``:
-    candidates are grouped by formula, sorted by energy, deduplicated by
-    geometry signature (energy-binned), re-sorted by energy, and truncated to
-    ``_MAX_CANDIDATES_PER_FORMULA`` entries per formula.
+    candidates are grouped by formula, filtered to finite energies, sorted by
+    energy, deduplicated by geometry signature (energy-binned), re-sorted by
+    energy, and truncated to ``_MAX_CANDIDATES_PER_FORMULA`` entries per formula.
     """
     processed: dict[str, list[tuple[float, Atoms]]] = {}
     for formula, entries in candidates_by_formula.items():
-        sorted_entries = sorted(entries, key=lambda e: e[0])
+        finite_entries = [(e, a) for e, a in entries if np.isfinite(e)]
+        if not finite_entries:
+            continue
+        sorted_entries = sorted(finite_entries, key=lambda e: e[0])
         deduped_entries = deduplicate_seed_candidates(sorted_entries)
 
         # Deduplication groups by energy bin and geometry signature, so the
@@ -289,32 +408,22 @@ def _postprocess_candidate_bucket(
     return processed
 
 
-def _copy_candidate_buckets(
-    buckets: tuple[
-        dict[str, list[tuple[float, Atoms]]],
-        dict[str, list[tuple[float, Atoms]]],
-    ],
-) -> tuple[
-    dict[str, list[tuple[float, Atoms]]],
-    dict[str, list[tuple[float, Atoms]]],
-]:
-    """Deep-copy the atoms in a cached ``(sub, exact)`` tuple for callers."""
-    sub, exact = buckets
-    return (
-        {
-            formula: [(energy, atom.copy()) for energy, atom in entries]
-            for formula, entries in sub.items()
-        },
-        {
-            formula: [(energy, atom.copy()) for energy, atom in entries]
-            for formula, entries in exact.items()
-        },
-    )
+def _copy_candidate_bucket(
+    bucket: dict[str, list[tuple[float, Atoms]]],
+) -> dict[str, list[tuple[float, Atoms]]]:
+    """Deep-copy the atoms and metadata in a cached formula bucket for callers."""
+    return {
+        formula: [(energy, copy_atoms(atom)) for energy, atom in entries]
+        for formula, entries in bucket.items()
+    }
 
 
 def _discover_all_candidates(
     target_composition: list[str],
     db_glob_pattern: str,
+    verbosity: int = 1,
+    *,
+    include_exact: bool = True,
 ) -> tuple[
     dict[str, list[tuple[float, Atoms]]],
     dict[str, list[tuple[float, Atoms]]],
@@ -342,8 +451,17 @@ def _discover_all_candidates(
         Tuple of ``(sub_dict, exact_dict)``. Atoms objects are copied so callers
         can mutate them safely.
     """
+    if not target_composition:
+        return {}, {}
+
     cwd = os.getcwd()
-    matches = glob.glob(os.path.join(cwd, db_glob_pattern), recursive=True)
+    discovered = discover_db_files(
+        cwd,
+        pattern=db_glob_pattern,
+        merge_registry=False,
+        require_scgo=False,
+    )
+    matches = [str(p) for p in discovered]
     sub_by_formula: dict[str, list[tuple[float, Atoms]]] = {}
     exact_by_formula: dict[str, list[tuple[float, Atoms]]] = {}
     target_counts = get_composition_counts(target_composition)
@@ -364,13 +482,15 @@ def _discover_all_candidates(
             filtered_matches.append(db_file)
 
     if matches:
-        logger.info(
+        log_info_v(
+            logger,
             "Candidate discovery: %d DB path(s) matched glob, "
             "%d relevant after composition filter, "
             "%d skipped (unparseable *_searches path)",
             len(matches),
             len(filtered_matches),
             skipped_unparseable,
+            verbosity=verbosity,
         )
 
     signature_tuple = _compute_files_signature(filtered_matches)
@@ -382,32 +502,14 @@ def _discover_all_candidates(
     )
     cached_entry = get_global_cache().get(_COMPOSITION_CACHE_NS, cache_key)
     if cached_entry is not None:
-        stale_cache = False
-        for bucket in cached_entry:
-            for entries in bucket.values():
-                for _energy, atom in entries:
-                    if not _get_db_tag(atom, "final_unique_minimum", False):
-                        stale_cache = True
-                        break
-                if stale_cache:
-                    break
-            if stale_cache:
-                break
-
-        if not stale_cache:
-            return _copy_candidate_buckets(cached_entry)
+        sub_cached, exact_cached = cached_entry
+        return (
+            _copy_candidate_bucket(sub_cached),
+            _copy_candidate_bucket(exact_cached) if include_exact else {},
+        )
 
     for db_file in filtered_matches:
-        try:
-            _mtime, entries = _load_db_candidates(db_file)
-        except (sqlite3.Error, OSError, RuntimeError) as e:
-            logger.debug(
-                "Failed to load candidates from %s during discovery scan: %s: %s",
-                db_file,
-                type(e).__name__,
-                e,
-            )
-            continue
+        _mtime, entries = _load_db_candidates(db_file, clone=False)
 
         for symbols, energy, atoms in entries:
             if not _get_db_tag(atoms, "final_unique_minimum", False):
@@ -433,55 +535,7 @@ def _discover_all_candidates(
 
     get_global_cache().set(_COMPOSITION_CACHE_NS, cache_key, (sub, exact))
 
-    return _copy_candidate_buckets((sub, exact))
-
-
-def _find_smaller_candidates(
-    target_composition: list[str],
-    db_glob_pattern: str,
-) -> dict[str, list[tuple[float, Atoms]]]:
-    """Find all relaxed database candidates that are sub-compositions of target.
-
-    Only entries tagged as ``final_unique_minimum`` and holding strictly fewer
-    atoms than the target are kept. Results are grouped by cluster formula,
-    sorted by energy, deduplicated by geometry, and truncated to
-    ``_MAX_CANDIDATES_PER_FORMULA`` entries per formula.
-
-    This is the historical seed tier; the exact-match tier is exposed separately
-    via :func:`_find_exact_candidates`.
-
-    Args:
-        target_composition: Target composition as a list of element symbols.
-        db_glob_pattern: Glob pattern (relative to the current working
-            directory) used to locate database files.
-
-    Returns:
-        Mapping of cluster formula to ``(energy, atoms)`` candidates, with the
-        atoms objects copied so callers can mutate them safely.
-    """
-    sub, _exact = _discover_all_candidates(target_composition, db_glob_pattern)
-    return sub
-
-
-def _find_exact_candidates(
-    target_composition: list[str],
-    db_glob_pattern: str,
-) -> dict[str, list[tuple[float, Atoms]]]:
-    """Find relaxed database candidates with the exact target composition.
-
-    Only entries tagged as ``final_unique_minimum`` whose element counts match
-    the target exactly (and have the same atom count) are kept. Results are
-    grouped by cluster formula, sorted by energy, deduplicated by geometry, and
-    truncated to ``_MAX_CANDIDATES_PER_FORMULA`` entries per formula.
-
-    Args:
-        target_composition: Target composition as a list of element symbols.
-        db_glob_pattern: Glob pattern (relative to the current working
-            directory) used to locate database files.
-
-    Returns:
-        Mapping of cluster formula to ``(energy, atoms)`` candidates, with the
-        atoms objects copied so callers can mutate them safely.
-    """
-    _sub, exact = _discover_all_candidates(target_composition, db_glob_pattern)
-    return exact
+    return (
+        _copy_candidate_bucket(sub),
+        _copy_candidate_bucket(exact) if include_exact else {},
+    )

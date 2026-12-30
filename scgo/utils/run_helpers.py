@@ -7,90 +7,148 @@ to eliminate code duplication and improve maintainability.
 
 from __future__ import annotations
 
-import contextlib
-import gc
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 from ase.calculators.emt import EMT
+from ase.optimize import BFGS, FIRE, LBFGS
 
 from scgo.cluster_adsorbate.config import resolve_cluster_adsorbate_config
-from scgo.constants import SURFACE_GA_MIN_LOCAL_RELAX_STEPS
-from scgo.exceptions import (
-    SCGOValidationError,
+from scgo.constants import (
+    DEFAULT_DIVERSITY_MAX_REFERENCES,
+    DEFAULT_DIVERSITY_UPDATE_INTERVAL,
+    DEFAULT_FMAX_THRESHOLD,
+    SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+    is_auto_sentinel,
+    normalize_calculator_name,
 )
+from scgo.exceptions import SCGOValidationError
 from scgo.param_presets import (
+    _get_default_params_template,
     default_calculator_kwargs,
     get_default_params,
     get_ts_search_params,
+    normalize_mace_dispersion_kwargs,
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
+    AdsorbateDefinition,
     SystemType,
+    extract_adsorbate_definition_from_params,
     get_system_policy,
+    validate_cluster_adsorbate_targeting,
     validate_system_type_settings,
 )
 from scgo.utils.fitness_strategies import resolve_fitness_strategy
 from scgo.utils.helpers import (
-    auto_niter,
-    auto_niter_local_relaxation,
-    auto_population_size,
     deep_merge_dicts,
+    get_cluster_formula,
 )
 from scgo.utils.logging import get_logger
-from scgo.utils.optimizer_utils import get_optimizer_class
 from scgo.utils.parallel_workers import inherit_n_jobs
+from scgo.utils.search_budget import (
+    bh_auto_budget,
+    ga_auto_budget,
+)
+from scgo.utils.ts_runner_kwargs import ts_config_log_keys
+from scgo.utils.validation import validate_int_bounds, validate_positive
 
 logger = get_logger(__name__)
 
+OPTIMIZERS: dict[str, type] = {
+    "FIRE": FIRE,
+    "BFGS": BFGS,
+    "LBFGS": LBFGS,
+}
+
+
+def get_optimizer_class(optimizer_name: str) -> type:
+    """Convert an ASE optimizer name (``FIRE``/``BFGS``/``LBFGS``) to its class."""
+    if optimizer_name is None:
+        raise SCGOValidationError("optimizer_name cannot be None")
+    if not isinstance(optimizer_name, str):
+        raise SCGOValidationError(
+            f"optimizer_name must be a string, got {type(optimizer_name).__name__}"
+        )
+    optimizer_upper = optimizer_name.strip().upper()
+    if optimizer_upper not in OPTIMIZERS:
+        supported = ", ".join(OPTIMIZERS.keys())
+        raise SCGOValidationError(
+            f"Unknown optimizer '{optimizer_name}'. Supported optimizers: {supported}",
+        )
+    return OPTIMIZERS[optimizer_upper]
+
+
 # Allowed per-algorithm parameter keys for :func:`validate_algorithm_params`.
-_VALID_ALGO_PARAMS: dict[str, frozenset[str]] = {
-    "simple": frozenset(
+_SIMPLE_DEDUPE_KEYS: frozenset[str] = frozenset(
+    {
+        "energy_tolerance",
+        "comparator_tol",
+        "comparator_pair_cor_max",
+        "comparator_n_top",
+    }
+)
+_COMMON_ALGO_KEYS: frozenset[str] = (
+    frozenset(
         {
             "optimizer",
             "fmax",
             "niter",
             "niter_local_relaxation",
-            "energy_tolerance",
-            "comparator_tol",
-            "comparator_pair_cor_max",
-            "comparator_n_top",
         }
-    ),
-    "bh": frozenset(
+    )
+    | _SIMPLE_DEDUPE_KEYS
+)
+SIMPLE_GO_ACCEPTED_KWARGS: frozenset[str] = (
+    _COMMON_ALGO_KEYS - _SIMPLE_DEDUPE_KEYS
+) | frozenset(
+    {
+        "system_type",
+        "connectivity_factor",
+        "allow_cluster_fragmentation",
+        "target_point_group",
+        "symmetry_tol",
+        "symmetry_rmsd_max",
+    }
+)
+SIMPLE_GO_RUNNER_KWARGS: frozenset[str] = (
+    SIMPLE_GO_ACCEPTED_KWARGS | _SIMPLE_DEDUPE_KEYS
+)
+_SEARCH_ALGO_SHARED_KEYS: frozenset[str] = frozenset(
+    {
+        "comparator_component_weights",
+        "comparator_cross_weight",
+        "fitness_strategy",
+        "diversity_reference_db",
+        "diversity_max_references",
+        "diversity_update_interval",
+        "write_timing_json",
+        "detailed_timing",
+        "enforce_adsorbate_subgraph_integrity",
+        "freeze_adsorbate_internal_geometry",
+        "freeze_core_geometry",
+        "go_target_mode",
+    }
+)
+_VALID_ALGO_PARAMS: dict[str, frozenset[str]] = {
+    "simple": _COMMON_ALGO_KEYS,
+    "bh": _COMMON_ALGO_KEYS
+    | _SEARCH_ALGO_SHARED_KEYS
+    | frozenset(
         {
-            "optimizer",
-            "fmax",
-            "niter",
-            "niter_local_relaxation",
             "temperature",
             "dr",
             "move_fraction",
             "move_strategy",
             "deduplicate",
-            "energy_tolerance",
-            "comparator_tol",
-            "comparator_pair_cor_max",
-            "comparator_n_top",
-            "comparator_component_weights",
-            "comparator_cross_weight",
-            "fitness_strategy",
-            "diversity_reference_db",
-            "diversity_max_references",
-            "diversity_update_interval",
             "n_slab",
-            "write_timing_json",
-            "detailed_timing",
-            "enforce_adsorbate_subgraph_integrity",
-            "freeze_adsorbate_internal_geometry",
         }
     ),
-    "ga": frozenset(
+    "ga": _COMMON_ALGO_KEYS
+    | _SEARCH_ALGO_SHARED_KEYS
+    | frozenset(
         {
-            "optimizer",
-            "fmax",
-            "niter",
-            "niter_local_relaxation",
             "population_size",
             "offspring_fraction",
             "n_jobs_population_init",
@@ -99,28 +157,17 @@ _VALID_ALGO_PARAMS: dict[str, frozenset[str]] = {
             "max_mutation_probability",
             "vacuum",
             "previous_search_glob",
-            "energy_tolerance",
-            "comparator_tol",
-            "comparator_pair_cor_max",
-            "comparator_n_top",
-            "comparator_component_weights",
-            "comparator_cross_weight",
             "use_adaptive_mutations",
             "stagnation_trigger",
             "stagnation_full_trigger",
             "aggressive_burst_multiplier",
-            "recovery_window",
             "early_stopping_niter",
+            "ga_adaptive_retry_enabled",
+            "ga_retry_floor_multiplier",
+            "ga_retry_ceiling_multiplier",
             "batch_size",
             "relaxer",
-            "fitness_strategy",
-            "diversity_reference_db",
-            "diversity_max_references",
-            "diversity_update_interval",
-            "write_timing_json",
-            "detailed_timing",
-            "enforce_adsorbate_subgraph_integrity",
-            "freeze_adsorbate_internal_geometry",
+            "torchsim_params",
         }
     ),
 }
@@ -129,40 +176,82 @@ _VALID_ALGO_PARAMS: dict[str, frozenset[str]] = {
 _CALCULATORS: dict[str, Any] | None = None
 
 
+RUNNER_TS_STRIP_KEYS: frozenset[str] = frozenset(
+    {
+        "seed",
+        "verbosity",
+        "system_type",
+        "cluster_adsorbate_config",
+    }
+)
+
+
+def strip_ts_runner_overrides(ts_kwargs: dict) -> tuple[dict, bool]:
+    """Drop keys owned by the GO+TS / campaign runner; return write_timing_json."""
+    local = dict(ts_kwargs)
+    for key in RUNNER_TS_STRIP_KEYS:
+        local.pop(key, None)
+    write_timing_json = bool(local.pop("write_timing_json", False))
+    return local, write_timing_json
+
+
+def resolve_run_formula(
+    composition,
+    *,
+    surface_config=None,
+) -> str:
+    """Formula string for logging/paths; surface name when composition is empty."""
+    if composition:
+        return get_cluster_formula(composition)
+    return getattr(surface_config, "name", None) or "surface"
+
+
 def _get_calculators() -> dict[str, Any]:
-    """ASE calculator registry; MLIP entries are None if extras are not installed."""
+    """ASE calculator registry."""
     global _CALCULATORS
     if _CALCULATORS is None:
+        import importlib
+
         calcs: dict[str, Any] = {"EMT": EMT}
-        try:
-            from scgo.calculators.mace_helpers import MACE as _MACE
-
-            calcs["MACE"] = _MACE
-        except ImportError:
-            calcs["MACE"] = None
-        try:
-            from scgo.calculators.uma_helpers import UMA as _UMA
-
-            calcs["UMA"] = _UMA
-        except ImportError:
-            calcs["UMA"] = None
-        try:
-            from scgo.calculators.upet_helpers import UPET as _UPET
-
-            calcs["UPET"] = _UPET
-        except ImportError:
-            calcs["UPET"] = None
+        for name, mod_name in (
+            ("MACE", "scgo.calculators.mace_helpers"),
+            ("UMA", "scgo.calculators.uma_helpers"),
+            ("UPET", "scgo.calculators.upet_helpers"),
+        ):
+            calcs[name] = getattr(importlib.import_module(mod_name), name)
         _CALCULATORS = calcs
     return _CALCULATORS
 
 
-def _normalize_calculator_name(name: str) -> str:
-    return name.strip().upper()
+def _validate_calculator_kwargs_mapping(
+    value: Any, *, label: str = "calculator_kwargs"
+) -> Mapping[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise SCGOValidationError(
+            f"{label} must be a mapping or None, got {type(value).__name__}."
+        )
+    return value
+
+
+def _normalize_mace_dispersion(
+    params_dict: dict[str, Any],
+    *,
+    user_calculator_kwargs: Any,
+) -> None:
+    ck = params_dict.get("calculator_kwargs")
+    if isinstance(ck, dict):
+        normalize_mace_dispersion_kwargs(
+            ck,
+            calculator=str(params_dict.get("calculator", "")),
+            user_calculator_kwargs=user_calculator_kwargs,
+        )
 
 
 def _calculator_kwargs_for_change(
     calculator: str,
-    user_kwargs: dict[str, Any] | None,
+    user_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Defaults for ``calculator``, overlaid with explicit user kwargs."""
     merged = default_calculator_kwargs(calculator)
@@ -171,111 +260,258 @@ def _calculator_kwargs_for_change(
     return merged
 
 
-def initialize_params(params: dict[str, Any] | None) -> dict[str, Any]:
-    """Initialize and merge params with defaults.
+def any_go_freeze_core(go_params: Mapping[str, Any] | None) -> bool:
+    """Return True when ``freeze_core_geometry`` is enabled top-level or in any GA/BH slot."""
+    if not isinstance(go_params, Mapping):
+        return False
+    if bool(go_params.get("freeze_core_geometry")):
+        return True
+    opt_params = go_params.get("optimizer_params")
+    if isinstance(opt_params, Mapping):
+        for slot_name in ("bh", "ga"):
+            slot_cfg = opt_params.get(slot_name)
+            if isinstance(slot_cfg, Mapping) and bool(
+                slot_cfg.get("freeze_core_geometry")
+            ):
+                return True
+    return False
 
-    When ``calculator`` changes vs defaults, ``calculator_kwargs`` are replaced
-    wholesale (new-calculator defaults, then any user kwargs).
+
+def _validate_attached_ga_relaxer(merged: Mapping[str, Any]) -> None:
+    """Reject a pre-attached ``TorchSimBatchRelaxer`` that disagrees with ``calculator``."""
+    opt_params = merged.get("optimizer_params")
+    if not isinstance(opt_params, Mapping):
+        return
+    ga_cfg = opt_params.get("ga")
+    if not isinstance(ga_cfg, Mapping):
+        return
+    relaxer = ga_cfg.get("relaxer")
+    if relaxer is None or type(relaxer).__name__ != "TorchSimBatchRelaxer":
+        return
+    from scgo.calculators.torchsim_params import canonical_model_kind
+
+    expected_kind = canonical_model_kind(str(merged.get("calculator", "")))
+    raw_kind = getattr(relaxer, "model_kind", None)
+    relaxer_kind = canonical_model_kind(str(raw_kind or ""))
+    if expected_kind is None or relaxer_kind != expected_kind:
+        raise SCGOValidationError(
+            f"optimizer_params['ga']['relaxer'] (model_kind={raw_kind!r}) does not "
+            f"match calculator={merged.get('calculator')!r}. Clear ga['relaxer'] or "
+            "pass a matching relaxer."
+        )
+    ck = merged.get("calculator_kwargs")
+    if isinstance(ck, Mapping) and ck.get("model_name"):
+        name_attr = {
+            "mace": "mace_model_name",
+            "fairchem": "fairchem_model_name",
+            "upet": "upet_model_name",
+        }[expected_kind]
+        rel_name = getattr(relaxer, name_attr, None)
+        if rel_name is not None and str(rel_name) != str(ck["model_name"]):
+            raise SCGOValidationError(
+                f"optimizer_params['ga']['relaxer'].{name_attr}={rel_name!r} does not "
+                f"match calculator_kwargs['model_name']={ck['model_name']!r}."
+            )
+
+
+def initialize_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Initialize and merge GO params with defaults.
+
+    Changing ``calculator`` replaces ``calculator_kwargs`` wholesale with the
+    new calculator's defaults overlaid by any user kwargs.
     """
-    default_params = get_default_params()
+    default_params: dict[str, Any] = dict(get_default_params())
     if params is None:
         return default_params
 
-    # copy_base=False mutates default_params; capture calculator first.
-    default_calc = _normalize_calculator_name(str(default_params["calculator"]))
+    user_ck = _validate_calculator_kwargs_mapping(
+        params.get("calculator_kwargs"), label="params['calculator_kwargs']"
+    )
+    default_calc = normalize_calculator_name(str(default_params["calculator"]))
     merged = deep_merge_dicts(default_params, params, copy_base=False)
     if "calculator" in params:
-        user_calc = _normalize_calculator_name(str(params["calculator"]))
+        user_calc = normalize_calculator_name(str(params["calculator"]))
         if user_calc != default_calc:
             merged["calculator_kwargs"] = _calculator_kwargs_for_change(
-                str(params["calculator"]),
-                params.get("calculator_kwargs"),
+                str(params["calculator"]), user_ck
             )
+    if merged.get("calculator_kwargs") is None:
+        merged["calculator_kwargs"] = default_calculator_kwargs(
+            str(merged["calculator"])
+        )
+    _normalize_mace_dispersion(merged, user_calculator_kwargs=user_ck)
+    _validate_attached_ga_relaxer(merged)
     return merged
 
 
 def initialize_ts_params(
-    ts_params: dict[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None = None,
-    go_params: dict[str, Any] | None = None,
+    go_params: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Initialize and merge TS params with :func:`~scgo.get_ts_search_params` defaults.
-
-    When ``go_params`` is provided, calculator settings are aligned with the
-    merged GO dict unless overridden in ``ts_params``. Changing ``calculator``
-    in ``ts_params`` replaces ``calculator_kwargs`` wholesale (new-calculator
-    defaults plus any explicit TS kwargs) so GO backend keys do not leak.
-    """
+    """Initialize and merge TS params with :func:`~scgo.get_ts_search_params` defaults."""
     resolved_surface = surface_config
-    if ts_params is not None:
-        ts_sc = ts_params.get("surface_config")
-        if ts_sc is not None:
-            resolved_surface = resolved_surface or ts_sc
+    if ts_params is not None and ts_params.get("surface_config") is not None:
+        resolved_surface = resolved_surface or ts_params.get("surface_config")
     if go_params is not None and resolved_surface is None:
-        go_sc = go_params.get("surface_config")
-        if go_sc is not None:
-            resolved_surface = go_sc
+        resolved_surface = go_params.get("surface_config")
+
+    go_ck = (
+        _validate_calculator_kwargs_mapping(
+            go_params.get("calculator_kwargs"), label="go_params['calculator_kwargs']"
+        )
+        if go_params is not None
+        else None
+    )
+    ts_ck = (
+        _validate_calculator_kwargs_mapping(
+            ts_params.get("calculator_kwargs"), label="ts_params['calculator_kwargs']"
+        )
+        if ts_params is not None
+        else None
+    )
 
     inherited_calc = "MACE"
     inherited_kwargs: dict[str, Any] | None = None
     if go_params is not None:
         inherited_calc = str(go_params.get("calculator", "MACE"))
-        ck = go_params.get("calculator_kwargs")
-        if ck:
-            inherited_kwargs = dict(ck)
+        if go_ck:
+            inherited_kwargs = dict(go_ck)
     elif ts_params is not None:
         if "calculator" in ts_params:
             inherited_calc = str(ts_params["calculator"])
-        ck = ts_params.get("calculator_kwargs")
-        if ck:
-            inherited_kwargs = dict(ck)
+        if ts_ck:
+            inherited_kwargs = dict(ts_ck)
 
-    if ts_params is not None and "calculator" in ts_params:
-        final_calc = str(ts_params["calculator"])
-    else:
-        final_calc = inherited_calc
-
+    final_calc = (
+        str(ts_params["calculator"])
+        if (ts_params is not None and "calculator" in ts_params)
+        else inherited_calc
+    )
     calc_changed = (
         go_params is not None
         and ts_params is not None
         and "calculator" in ts_params
-        and _normalize_calculator_name(final_calc)
-        != _normalize_calculator_name(inherited_calc)
+        and normalize_calculator_name(final_calc)
+        != normalize_calculator_name(inherited_calc)
     )
-
     if calc_changed:
-        assert ts_params is not None
         calc_kwargs: dict[str, Any] | None = _calculator_kwargs_for_change(
-            final_calc,
-            ts_params.get("calculator_kwargs"),
+            final_calc, ts_ck
         )
+    elif inherited_kwargs is not None or ts_ck is not None:
+        calc_kwargs = dict(inherited_kwargs or {})
+        if ts_ck is not None:
+            calc_kwargs.update(dict(ts_ck))
+            if (
+                normalize_calculator_name(final_calc) == "MACE"
+                and "model_name" in ts_ck
+                and "dispersion_xc" not in ts_ck
+            ):
+                calc_kwargs.pop("dispersion_xc", None)
+                default_disp = default_calculator_kwargs("MACE").get("dispersion_xc")
+                if default_disp is not None:
+                    calc_kwargs["dispersion_xc"] = default_disp
     else:
-        calc_kwargs = inherited_kwargs
+        calc_kwargs = None
+
+    raw_ts_mode = ts_params.get("ts_target_mode") if ts_params is not None else None
+    ts_target_mode = "any" if raw_ts_mode is None else raw_ts_mode
+    if ts_params is not None and ts_params.get("freeze_core_geometry") is not None:
+        raw_freeze = ts_params.get("freeze_core_geometry")
+        if not isinstance(raw_freeze, bool):
+            raise SCGOValidationError(
+                f"ts_params['freeze_core_geometry'] must be a bool, got {raw_freeze!r} "
+                f"({type(raw_freeze).__name__})"
+            )
+        freeze_core = raw_freeze
+    else:
+        freeze_core = any_go_freeze_core(go_params)
 
     base = get_ts_search_params(
         calculator=final_calc,
         calculator_kwargs=calc_kwargs,
         system_type=system_type,
         surface_config=resolved_surface,
+        ts_target_mode=ts_target_mode,
+        freeze_core_geometry=freeze_core,
     )
+    if go_params is not None:
+        # Inherit explicit GO structural-validity overrides when TS did not
+        # explicitly supply them, while keeping TS's intentional surface NEB
+        # default (allow_cluster_fragmentation=True) when GO used its default.
+        _go_structural_defaults = {
+            "allow_cluster_fragmentation": False,
+            "allow_adsorbate_surface_detachment": False,
+            "enforce_adsorbate_subgraph_integrity": True,
+        }
+        for flag_key, go_default in _go_structural_defaults.items():
+            if ts_params is not None and flag_key in ts_params:
+                continue
+            if flag_key not in go_params:
+                continue
+            go_val = bool(go_params[flag_key])
+            if go_val != go_default:
+                base[flag_key] = go_val
+            elif (
+                flag_key == "allow_cluster_fragmentation"
+                and bool(base.get(flag_key, False)) != go_val
+            ):
+                logger.info(
+                    "GO->TS stage default difference for system_type=%r: "
+                    "GO uses allow_cluster_fragmentation=%s while TS uses %s "
+                    "(pass ts_params={'allow_cluster_fragmentation': %s} to enforce GO strictness).",
+                    system_type,
+                    go_val,
+                    bool(base[flag_key]),
+                    go_val,
+                )
     if ts_params is None:
+        _normalize_mace_dispersion(base, user_calculator_kwargs=go_ck)
         return base
 
-    if calc_changed:
-        # Keep kwargs atomic: base already has defaults + explicit TS overlay.
-        override = {k: v for k, v in ts_params.items() if k != "calculator_kwargs"}
-        merged = deep_merge_dicts(base, override, copy_base=False)
+    skip_keys: set[str] = set()
+    if calc_changed or ts_ck is not None:
+        skip_keys.add("calculator_kwargs")
+    for inherit_key in ("freeze_core_geometry", "ts_target_mode"):
+        if inherit_key in ts_params and ts_params[inherit_key] is None:
+            skip_keys.add(inherit_key)
+    override = (
+        {k: v for k, v in ts_params.items() if k not in skip_keys}
+        if skip_keys
+        else ts_params
+    )
+    merged = deep_merge_dicts(base, override, copy_base=False)
+    if calc_changed or ts_ck is not None:
         merged["calculator_kwargs"] = dict(base["calculator_kwargs"])
-        return merged
+    if merged.get("calculator_kwargs") is None:
+        merged["calculator_kwargs"] = default_calculator_kwargs(
+            str(merged["calculator"])
+        )
+    disp_ck = (
+        go_ck
+        if (not calc_changed and ts_ck is None and go_params is not None)
+        else ts_ck
+    )
+    _normalize_mace_dispersion(merged, user_calculator_kwargs=disp_ck)
+    return merged
 
-    return deep_merge_dicts(base, ts_params, copy_base=False)
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """Compare parameter values safely, including NumPy arrays."""
+    if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+        try:
+            return bool(np.array_equal(left, right))
+        except (TypeError, ValueError):
+            return False
+    return bool(left == right)
 
 
 def diff_param_overrides(
-    base: dict[str, Any],
-    merged: dict[str, Any],
+    base: Mapping[str, Any],
+    merged: Mapping[str, Any],
     *,
     prefix: str = "",
 ) -> dict[str, Any]:
@@ -285,9 +521,9 @@ def diff_param_overrides(
         path = key if not prefix else f"{prefix}.{key}"
         base_val = base.get(key)
         merged_val = merged.get(key)
-        if isinstance(base_val, dict) and isinstance(merged_val, dict):
+        if isinstance(base_val, Mapping) and isinstance(merged_val, Mapping):
             overrides.update(diff_param_overrides(base_val, merged_val, prefix=path))
-        elif base_val != merged_val:
+        elif not _values_equal(base_val, merged_val):
             overrides[path] = merged_val
     return overrides
 
@@ -296,9 +532,9 @@ def log_params_resolution(
     context: str,
     *,
     source_label: str,
-    user_params: dict[str, Any] | None,
-    merged: dict[str, Any],
-    base: dict[str, Any],
+    user_params: Mapping[str, Any] | None,
+    merged: Mapping[str, Any],
+    base: Mapping[str, Any],
     verbosity: int,
 ) -> None:
     """Log how user params were merged onto preset defaults."""
@@ -324,25 +560,16 @@ def log_params_resolution(
 
 
 def get_calculator_class(calculator_name: str) -> type:
-    """Get calculator class by name.
-
-    Args:
-        calculator_name: Name of the calculator (e.g., "MACE", "EMT").
-
-    Returns:
-        Calculator class.
-
-    Raises:
-        SCGOValidationError: If calculator name is unknown or not available.
-    """
+    """Resolve ASE calculator class by name (case-insensitive)."""
     calculators = _get_calculators()
-    if calculator_name not in calculators:
+    normalized = normalize_calculator_name(calculator_name)
+    if normalized not in calculators:
         raise SCGOValidationError(
             f"Unknown calculator: {calculator_name}. "
             f"Available calculators: {list(calculators.keys())}",
         )
 
-    calculator_class = calculators[calculator_name]
+    calculator_class = calculators[normalized]
     if calculator_class is None:
         raise SCGOValidationError(
             f"Calculator {calculator_name} is not available. "
@@ -355,104 +582,109 @@ def validate_algorithm_params(
     algo_params: dict[str, Any],
     chosen_go: str,
 ) -> None:
-    """Validate algorithm-specific parameters.
+    """Validate that ``chosen_go`` is known and all keys in ``algo_params`` are allowed."""
+    if chosen_go not in _VALID_ALGO_PARAMS:
+        raise SCGOValidationError(
+            f"Unknown algorithm: {chosen_go!r}. "
+            f"Allowed algorithms: {sorted(_VALID_ALGO_PARAMS)}"
+        )
 
-    Args:
-        algo_params: Dictionary of algorithm-specific parameters.
-        chosen_go: Name of chosen algorithm ('simple', 'bh', or 'ga').
-
-    Raises:
-        SCGOValidationError: If ``algo_params`` contains keys that are not
-            allowed for ``chosen_go``.
-    """
-    valid_algo_params = _VALID_ALGO_PARAMS
-
-    if chosen_go in valid_algo_params:
-        unexpected_algo_keys = set(algo_params.keys()) - valid_algo_params[chosen_go]
-        if unexpected_algo_keys:
-            raise SCGOValidationError(
-                f"Unexpected {chosen_go.upper()} algorithm parameters: "
-                f"{sorted(unexpected_algo_keys)}. "
-                f"Allowed keys: {sorted(valid_algo_params[chosen_go])}"
-            )
+    unexpected_algo_keys = set(algo_params.keys()) - _VALID_ALGO_PARAMS[chosen_go]
+    if unexpected_algo_keys:
+        raise SCGOValidationError(
+            f"Unexpected {chosen_go.upper()} algorithm parameters: "
+            f"{sorted(unexpected_algo_keys)}. "
+            f"Allowed keys: {sorted(_VALID_ALGO_PARAMS[chosen_go])}"
+        )
 
 
 def resolve_auto_params(
     algo_params: dict[str, Any],
     composition: list[str],
     chosen_go: str,
+    *,
+    system_type: SystemType = "gas_cluster",
+    surface_config: SurfaceSystemConfig | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
 ) -> dict[str, Any]:
-    """Resolve 'auto' parameter values.
-
-    Args:
-        algo_params: Dictionary of algorithm-specific parameters.
-        composition: List of atomic symbols.
-        chosen_go: Name of chosen algorithm.
-
-    Returns:
-        Dictionary with resolved values to merge into global_optimizer_kwargs.
-    """
+    """Resolve ``"auto"`` budget and local-relaxation knobs via :mod:`scgo.utils.search_budget`."""
     niter_val = algo_params.get("niter")
-    resolved = {
-        "niter": auto_niter(composition) if niter_val in ("auto", None) else niter_val
-    }
-
-    # Resolve niter_local_relaxation for all algorithms
     niter_local_val = algo_params.get("niter_local_relaxation")
-    resolved["niter_local_relaxation"] = (
-        auto_niter_local_relaxation(composition)
-        if niter_local_val in ("auto", None)
-        else niter_local_val
-    )
+
     if chosen_go == "ga":
         pop_size_val = algo_params.get("population_size")
-        resolved["population_size"] = (
-            auto_population_size(composition)
-            if pop_size_val in ("auto", None)
-            else pop_size_val
-        )
+        auto_pop: int | None = None
+        auto_gen: int | None = None
+        if is_auto_sentinel(niter_val, include_none=True) or is_auto_sentinel(
+            pop_size_val, include_none=True
+        ):
+            auto_pop, auto_gen = ga_auto_budget(
+                composition,
+                system_type=system_type,
+                surface_config=surface_config,
+                adsorbate_definition=adsorbate_definition,
+            )
+        resolved: dict[str, Any] = {
+            "niter": auto_gen
+            if is_auto_sentinel(niter_val, include_none=True)
+            else niter_val,
+            "population_size": auto_pop
+            if is_auto_sentinel(pop_size_val, include_none=True)
+            else pop_size_val,
+        }
+    elif chosen_go == "bh":
+        resolved = {
+            "niter": (
+                bh_auto_budget(
+                    composition,
+                    system_type=system_type,
+                    surface_config=surface_config,
+                    adsorbate_definition=adsorbate_definition,
+                )
+                if is_auto_sentinel(niter_val, include_none=True)
+                else niter_val
+            )
+        }
+    else:
+        resolved = {}
 
+    raw_fmax = algo_params.get("fmax")
+    if raw_fmax is None:
+        fmax_val = DEFAULT_FMAX_THRESHOLD
+    else:
+        validate_positive("fmax", raw_fmax, strict=True)
+        fmax_val = float(raw_fmax)
+    if is_auto_sentinel(niter_local_val, include_none=True):
+        from scgo.algorithms.search_context import resolve_auto_relax_budget
+
+        resolved["niter_local_relaxation"] = resolve_auto_relax_budget(
+            "auto",
+            composition=composition,
+            system_type=system_type,
+            fmax=fmax_val,
+            surface_config=surface_config,
+            adsorbate_definition=adsorbate_definition,
+            min_surface_steps=(
+                SURFACE_GA_MIN_LOCAL_RELAX_STEPS if chosen_go == "ga" else None
+            ),
+        )
+    else:
+        resolved["niter_local_relaxation"] = niter_local_val
     return resolved
 
 
 def _normalize_optimizer_class(optimizer: str | type) -> type:
-    """Normalize optimizer parameter to class.
-
-    Converts optimizer string name to class if needed, otherwise returns as-is.
-
-    Args:
-        optimizer: Optimizer name (string) or class.
-
-    Returns:
-        Optimizer class.
-    """
-    if isinstance(optimizer, str):
-        return get_optimizer_class(optimizer)
-    return optimizer
+    """Convert an optimizer name string to its ASE class; return classes unchanged."""
+    return get_optimizer_class(optimizer) if isinstance(optimizer, str) else optimizer
 
 
 def _resolve_fitness_strategy(
     algo_params: dict[str, Any], params: dict[str, Any]
 ) -> str:
-    """Resolve fitness strategy with validation.
-
-    Algorithm-specific fitness_strategy overrides top-level default.
-    Both are validated.
-
-    Args:
-        algo_params: Algorithm-specific parameter dictionary.
-        params: Top-level parameter dictionary.
-
-    Returns:
-        Resolved fitness strategy string.
-
-    Raises:
-        SCGOValidationError: If fitness strategy is invalid.
-    """
-    top_level_fitness_strategy = params.get("fitness_strategy", "low_energy")
+    """Resolve validated fitness strategy (slot override > top-level default)."""
     return resolve_fitness_strategy(
         algo_params.get("fitness_strategy"),
-        inherit_from=top_level_fitness_strategy,
+        inherit_from=params.get("fitness_strategy", "low_energy"),
     )
 
 
@@ -461,55 +693,35 @@ def resolve_diversity_params(
     params: dict[str, Any],
     chosen_go: str,
 ) -> dict[str, Any]:
-    """Resolve diversity parameters for fitness strategy.
-
-    Extracts diversity parameters from algorithm-specific params or top-level params,
-    with algorithm-specific taking precedence. Raises SCGOValidationError if required
-    diversity_reference_db is missing.
-
-    Args:
-        algo_params: Algorithm-specific parameter dictionary.
-        params: Top-level parameter dictionary.
-        chosen_go: Name of chosen algorithm (for error messages).
-
-    Returns:
-        Dictionary with resolved diversity parameters:
-        - diversity_reference_db (required)
-        - diversity_max_references (default: 100)
-        - diversity_update_interval (default: 5)
-
-    Raises:
-        SCGOValidationError: If diversity_reference_db is not provided.
-    """
-    diversity_params = {}
-
-    # Resolve reference_db (algorithm-specific overrides top-level)
-    algo_reference_db = algo_params.get("diversity_reference_db")
-    if algo_reference_db is None:
-        algo_reference_db = params.get("diversity_reference_db")
-
-    if algo_reference_db is None:
+    """Resolve diversity fitness parameters (slot override > top-level > defaults)."""
+    ref_db = algo_params.get("diversity_reference_db")
+    if ref_db is None:
+        ref_db = params.get("diversity_reference_db")
+    if ref_db is None:
         raise SCGOValidationError(
             f"diversity_reference_db is required for fitness_strategy='diversity'. "
             f"Set params['diversity_reference_db'] or "
             f"params['optimizer_params']['{chosen_go}']['diversity_reference_db']"
         )
-
-    diversity_params["diversity_reference_db"] = algo_reference_db
     max_refs = algo_params.get("diversity_max_references")
-    diversity_params["diversity_max_references"] = (
-        max_refs
-        if max_refs is not None
-        else params.get("diversity_max_references", 100)
-    )
     update_interval = algo_params.get("diversity_update_interval")
-    diversity_params["diversity_update_interval"] = (
-        update_interval
-        if update_interval is not None
-        else params.get("diversity_update_interval", 5)
-    )
-
-    return diversity_params
+    return {
+        "diversity_reference_db": ref_db,
+        "diversity_max_references": (
+            max_refs
+            if max_refs is not None
+            else params.get(
+                "diversity_max_references", DEFAULT_DIVERSITY_MAX_REFERENCES
+            )
+        ),
+        "diversity_update_interval": (
+            update_interval
+            if update_interval is not None
+            else params.get(
+                "diversity_update_interval", DEFAULT_DIVERSITY_UPDATE_INTERVAL
+            )
+        ),
+    }
 
 
 def prepare_algorithm_kwargs(
@@ -520,47 +732,31 @@ def prepare_algorithm_kwargs(
     *,
     system_type: SystemType,
 ) -> dict[str, Any]:
-    """Unified parameter preparation for algorithm execution.
-
-    Resolves "auto" parameter values, converts optimizer string names to
-    classes, resolves fitness strategy, and replaces the raw ``niter`` /
-    ``population_size`` entries with their resolved values. For the GA it also
-    applies the CPU parallelism cascade, so ``n_jobs_population_init`` /
-    ``n_jobs_offspring`` inherit the top-level ``params["n_jobs"]`` when they are
-    not set explicitly (see :mod:`scgo.utils.parallel_workers`).
-
-    Args:
-        algo_params: Dictionary of algorithm-specific parameters from optimizer_params.
-        params: Full top-level parameter dictionary (for fitness strategy and diversity resolution).
-        composition: List of atomic symbols.
-        chosen_go: Name of chosen algorithm ('simple', 'bh', or 'ga').
-        system_type: Resolved system type; validated against ``surface_config``
-            and used to add system-specific keys.
-
-    Returns:
-        Dictionary ready for direct algorithm execution.
-    """
-    resolved = resolve_auto_params(algo_params, composition, chosen_go)
+    """Resolve auto budgets, optimizer class, fitness strategy, and ``n_jobs`` cascade."""
     surface_config = params.get("surface_config")
-    if system_type == "gas_cluster" and surface_config is not None:
-        raise SCGOValidationError(
-            "system_type='gas_cluster' does not allow surface_config. "
-            "Use surface_cluster or surface_cluster_adsorbate."
-        )
+    policy = get_system_policy(system_type)
     validate_system_type_settings(
         system_type=system_type,
         surface_config=surface_config,
     )
-    if chosen_go == "simple":
-        policy = get_system_policy(system_type)
-        if policy.uses_surface or policy.has_adsorbate:
-            raise SCGOValidationError(
-                f"simple optimizer only supports system_type='gas_cluster', got {system_type!r}."
-            )
+    if chosen_go == "simple" and (policy.uses_surface or policy.has_adsorbate):
+        raise SCGOValidationError(
+            f"simple optimizer only supports system_type='gas_cluster', got {system_type!r}."
+        )
 
-    base_kwargs = {
-        k: v for k, v in algo_params.items() if k not in {"niter", "population_size"}
-    }
+    slab_config = (
+        surface_config if isinstance(surface_config, SurfaceSystemConfig) else None
+    )
+    resolved = resolve_auto_params(
+        algo_params,
+        composition,
+        chosen_go,
+        system_type=system_type,
+        surface_config=slab_config,
+        adsorbate_definition=extract_adsorbate_definition_from_params(params),
+    )
+
+    base_kwargs = {k: v for k, v in algo_params.items() if k not in resolved}
     base_kwargs.update(resolved)
     base_kwargs["system_type"] = system_type
     if surface_config is not None:
@@ -576,12 +772,19 @@ def prepare_algorithm_kwargs(
         base_kwargs["n_jobs_offspring"] = inherit_n_jobs(
             algo_params.get("n_jobs_offspring"), top_n_jobs
         )
-    policy = get_system_policy(system_type)
     if chosen_go == "ga" and policy.uses_surface:
-        nlr = int(base_kwargs["niter_local_relaxation"])
-        base_kwargs["niter_local_relaxation"] = max(
-            SURFACE_GA_MIN_LOCAL_RELAX_STEPS, nlr
+        nlr = validate_int_bounds(
+            "niter_local_relaxation", base_kwargs["niter_local_relaxation"], min_val=0
         )
+        if 0 < nlr < SURFACE_GA_MIN_LOCAL_RELAX_STEPS:
+            logger.warning(
+                "Surface GA niter_local_relaxation=%d is below the recommended "
+                "minimum (%d steps); honoring explicit value, though soft surface "
+                "modes may remain unconverged.",
+                nlr,
+                SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+            )
+        base_kwargs["niter_local_relaxation"] = nlr
 
     if "optimizer" in base_kwargs:
         base_kwargs["optimizer"] = _normalize_optimizer_class(base_kwargs["optimizer"])
@@ -592,6 +795,14 @@ def prepare_algorithm_kwargs(
         diversity_params = resolve_diversity_params(algo_params, params, chosen_go)
         base_kwargs.update(diversity_params)
 
+    _per_algo_override_keys = frozenset(
+        {
+            "enforce_adsorbate_subgraph_integrity",
+            "freeze_adsorbate_internal_geometry",
+            "freeze_core_geometry",
+            "go_target_mode",
+        }
+    )
     for key in (
         "adsorbate_definition",
         "adsorbate_fragment_template",
@@ -601,48 +812,52 @@ def prepare_algorithm_kwargs(
         "allow_adsorbate_surface_detachment",
         "enforce_adsorbate_subgraph_integrity",
         "freeze_adsorbate_internal_geometry",
+        "freeze_core_geometry",
+        "go_target_mode",
+        "reference_core",
+        "target_point_group",
+        "symmetry_tol",
+        "symmetry_rmsd_max",
     ):
+        if key in _per_algo_override_keys and algo_params.get(key) is not None:
+            continue
         v = params.get(key)
         if v is not None:
             base_kwargs[key] = v
 
-    if get_system_policy(system_type).has_adsorbate:
+    resolved_go_target = validate_cluster_adsorbate_targeting(
+        system_type=system_type,
+        target_mode=base_kwargs.get("go_target_mode"),
+        freeze_core_geometry=base_kwargs.get("freeze_core_geometry", False),
+        reference_core=base_kwargs.get("reference_core"),
+        param_prefix="go",
+        global_optimizer=chosen_go,
+    )
+    base_kwargs["go_target_mode"] = resolved_go_target
+    base_kwargs["freeze_core_geometry"] = bool(
+        base_kwargs.get("freeze_core_geometry", False)
+    )
+
+    if policy.has_adsorbate:
         base_kwargs["cluster_adsorbate_config"] = resolve_cluster_adsorbate_config(
             base_kwargs.get("cluster_adsorbate_config")
         )
 
     if chosen_go == "simple":
-        # simple_go accepts only its declared params.
-        _simple_keys = {
-            "fmax",
-            "niter_local_relaxation",
-            "optimizer",
-            "verbosity",
-            "system_type",
-            "surface_config",
-            "adsorbate_definition",
-            "n_slab",
-            "connectivity_factor",
-            "cluster_adsorbate_config",
-            "allow_cluster_fragmentation",
-            "allow_adsorbate_surface_detachment",
-            "enforce_adsorbate_subgraph_integrity",
-            "logfile",
-            "trajectory",
-            "clean",
+        base_kwargs = {
+            k: v for k, v in base_kwargs.items() if k in SIMPLE_GO_RUNNER_KWARGS
         }
-        base_kwargs = {k: v for k, v in base_kwargs.items() if k in _simple_keys}
 
     return base_kwargs
 
 
 def log_ts_configuration(
-    ts_params: dict[str, Any],
-    coerced_kwargs: dict[str, Any],
+    ts_params: Mapping[str, Any],
+    coerced_kwargs: Mapping[str, Any],
     *,
     verbosity: int,
-    user_params: dict[str, Any] | None = None,
-    base: dict[str, Any] | None = None,
+    user_params: Mapping[str, Any] | None = None,
+    base: Mapping[str, Any] | None = None,
 ) -> None:
     """Log resolved transition-state search configuration."""
     if verbosity < 1:
@@ -664,41 +879,7 @@ def log_ts_configuration(
         calc_params.get("calculator"),
         calc_params.get("calculator_kwargs", {}),
     )
-    for key in (
-        "max_pairs",
-        "energy_gap_threshold",
-        "similarity_tolerance",
-        "similarity_pair_cor_max",
-        "pair_core_rms_max",
-        "pair_score_gap_center",
-        "pair_score_gap_width",
-        "pair_score_cum_scale",
-        "pair_score_mismatch_scale",
-        "pair_score_core_rms_scale",
-        "pair_score_w_gap",
-        "pair_score_w_distinct",
-        "pair_score_w_mismatch",
-        "pair_score_w_core",
-        "connectivity_factor",
-        "dedupe_minima",
-        "minima_energy_tolerance",
-        "dedupe_ts",
-        "ts_energy_tolerance",
-        "use_torchsim",
-        "use_parallel_neb",
-        "parallel_neb_max_bands",
-        "parallel_neb_max_batch_atoms",
-        "neb_align_endpoints",
-        "neb_interpolation_mic",
-        "neb_n_images",
-        "neb_spring_constant",
-        "neb_fmax",
-        "neb_steps",
-        "neb_climb",
-        "neb_perturb_sigma",
-        "neb_interpolation_method",
-        "neb_tangent_method",
-    ):
+    for key in ts_config_log_keys():
         if key in coerced_kwargs and coerced_kwargs[key] is not None:
             logger.info("TS config: %s=%s", key, coerced_kwargs[key])
 
@@ -714,18 +895,7 @@ def log_configuration(
     user_params: dict[str, Any] | None = None,
     params_base: dict[str, Any] | None = None,
 ) -> None:
-    """Log final configuration.
-
-    Args:
-        params: Full parameter dictionary.
-        chosen_go: Name of chosen algorithm.
-        cluster_formula: Chemical formula string.
-        n_atoms: Number of atoms.
-        global_optimizer_kwargs: Resolved algorithm parameters.
-        verbosity: Logging verbosity level.
-        user_params: Original user dict before merge (for provenance logging).
-        params_base: Base defaults used for merge (defaults to ``get_default_params()``).
-    """
+    """Log final resolved GO configuration when ``verbosity >= 1``."""
     if verbosity < 1:
         return
 
@@ -734,7 +904,9 @@ def log_configuration(
         source_label="get_default_params()",
         user_params=user_params,
         merged=params,
-        base=params_base if params_base is not None else get_default_params(),
+        base=(
+            params_base if params_base is not None else _get_default_params_template()
+        ),
         verbosity=verbosity,
     )
 
@@ -778,37 +950,5 @@ def log_configuration(
             logger.info("SCGO optimizer: %s=%0.6f eV", key, value)
         elif isinstance(value, float) and abs(value) < 0.001:
             logger.info("SCGO optimizer: %s=%0.6f", key, value)
-        elif isinstance(value, int | float):
-            logger.info("SCGO optimizer: %s=%s", key, value)
         else:
             logger.info("SCGO optimizer: %s=%s", key, value)
-
-
-def cleanup_torch_cuda(logger: Any | None = None) -> None:
-    """Release PyTorch CUDA caches when available, then run GC."""
-    try:
-        import torch
-    except ImportError:
-        gc.collect()
-        return
-
-    if torch.cuda.is_available():
-        with contextlib.suppress(RuntimeError):
-            torch.cuda.synchronize()
-        with contextlib.suppress(RuntimeError):
-            torch.cuda.empty_cache()
-        if logger is not None:
-            allocated = torch.cuda.memory_allocated()
-            reserved = torch.cuda.memory_reserved()
-            logger.debug(
-                "Post-cleanup CUDA memory: allocated=%s reserved=%s",
-                allocated,
-                reserved,
-            )
-            if reserved - allocated > 100_000_000:
-                logger.debug(
-                    "CUDA fragmentation detected: reserved-allocated=%s bytes",
-                    reserved - allocated,
-                )
-
-    gc.collect()

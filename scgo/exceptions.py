@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 
 class SCGOError(Exception):
     """Base exception for all SCGO errors."""
@@ -27,9 +29,22 @@ class SCGODatabaseError(SCGOError):
     """Database operation errors."""
 
 
-class SCGONotImplementedError(SCGOError):
-    """Unimplemented or unavailable functionality."""
+class DatabaseSetupError(SCGODatabaseError):
+    """Raised when database setup or initialization fails."""
 
 
 class SCGOFileError(SCGOError):
     """File I/O errors."""
+
+
+# Uniform recoverable per-composition errors isolated by multi-composition campaigns.
+# Note: SCGORuntimeError subclasses RuntimeError (covered below).
+CAMPAIGN_RECOVERABLE_ERRORS: tuple[type[Exception], ...] = (
+    SCGODatabaseError,
+    SCGOFileError,
+    SCGOValidationError,
+    sqlite3.DatabaseError,
+    RuntimeError,
+    ValueError,
+    OSError,
+)

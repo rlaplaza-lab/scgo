@@ -2,31 +2,66 @@
 
 from __future__ import annotations
 
-import functools
+import errno
+import random
 import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from scgo.database.constants import (
+    DEFAULT_RETRY_BACKOFF_FACTOR,
+    DEFAULT_RETRY_HPC_MAX_RETRIES,
+    DEFAULT_RETRY_INITIAL_DELAY_S,
+    DEFAULT_RETRY_MAX_DELAY_S,
+    DEFAULT_RETRY_MAX_RETRIES,
+)
 from scgo.database.transactions import database_transaction
-from scgo.exceptions import SCGODatabaseError
+from scgo.exceptions import SCGOValidationError
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
 HPC_DATABASE_EXCEPTIONS = (sqlite3.OperationalError, OSError)
-F = Callable[..., Any]
+
+_TRANSIENT_OS_ERRNOS = frozenset(
+    code
+    for name in ("EAGAIN", "EBUSY", "EIO", "ESTALE", "EINTR", "ETIMEDOUT")
+    if (code := getattr(errno, name, None)) is not None
+)
+
+_NON_RETRYABLE_OS_ERRORS = (
+    FileNotFoundError,
+    PermissionError,
+    IsADirectoryError,
+    NotADirectoryError,
+    FileExistsError,
+)
+
+_RETRY_RNG = random.SystemRandom()
+# Minimum jitter multiplier (half-jitter in [0.5, 1.0]) to decorrelate retries.
+_RETRY_JITTER_FLOOR: float = 0.5
+
+
+def _is_retryable_os_error(error: OSError) -> bool:
+    """Return True only for OSErrors carrying a known transient errno."""
+    if isinstance(error, _NON_RETRYABLE_OS_ERRORS):
+        return False
+    return error.errno in _TRANSIENT_OS_ERRNOS
 
 
 @dataclass(frozen=True)
 class RetryConfig:
-    """Retry counts and exponential backoff for transient SQLite / I/O errors."""
+    """Retry counts and exponential backoff for transient SQLite / I/O errors.
 
-    max_retries: int = 3
-    initial_delay: float = 0.1
-    max_delay: float = 5.0
-    backoff_factor: float = 2.0
+    ``max_retries`` specifies the total number of attempts (clamped to ``>= 1``).
+    """
+
+    max_retries: int = DEFAULT_RETRY_MAX_RETRIES
+    initial_delay: float = DEFAULT_RETRY_INITIAL_DELAY_S
+    max_delay: float = DEFAULT_RETRY_MAX_DELAY_S
+    backoff_factor: float = DEFAULT_RETRY_BACKOFF_FACTOR
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "max_retries", max(1, self.max_retries))
@@ -35,14 +70,12 @@ class RetryConfig:
         object.__setattr__(self, "backoff_factor", max(1.0, self.backoff_factor))
 
     def get_delay(self, attempt: int) -> float:
-        delay = self.initial_delay * (self.backoff_factor**attempt)
-        return min(delay, self.max_delay)
+        delay = min(self.initial_delay * (self.backoff_factor**attempt), self.max_delay)
+        return delay * _RETRY_RNG.uniform(_RETRY_JITTER_FLOOR, 1.0)
 
 
-PRESET_AGGRESSIVE = RetryConfig(max_retries=5, initial_delay=0.1, backoff_factor=2.0)
-PRESET_DEFAULT = RetryConfig(max_retries=3, initial_delay=0.2, backoff_factor=2.0)
-PRESET_HPC = RetryConfig(max_retries=5, initial_delay=0.2, backoff_factor=2.0)
-PRESET_TS_NETWORK = RetryConfig(max_retries=5, initial_delay=0.05, backoff_factor=2.0)
+PRESET_DEFAULT = RetryConfig()
+PRESET_HPC = RetryConfig(max_retries=DEFAULT_RETRY_HPC_MAX_RETRIES)
 
 _LOG_METHODS = {
     "debug": logger.debug,
@@ -64,33 +97,40 @@ def database_retry(
 
     When ``exception_types`` is ``None`` (default), only
     :exc:`~sqlite3.OperationalError` messages classified by
-    ``is_retryable_error`` and any :exc:`OSError` are retried.
+    ``is_retryable_error`` and transient :exc:`OSError` errors (e.g.
+    ``EAGAIN``, ``EBUSY``, ``EIO``, ``ESTALE``, ``EINTR``, ``ETIMEDOUT``) are
+    retried; permanent errors such as :exc:`FileNotFoundError` and
+    :exc:`PermissionError` fail immediately.
 
-    When ``exception_types`` is set (e.g. ``HPC_DATABASE_EXCEPTIONS``), those
-    exception types are retried without the SQLite message filter — matching the
-    historical behavior when callers pass ``exception_types`` explicitly (e.g.
-    the basin-hopping and simple global-optimization drivers).
+    When ``exception_types`` is set (e.g. ``HPC_DATABASE_EXCEPTIONS``), only
+    exceptions matching ``exception_types`` are eligible for retry, while still
+    applying ``is_retryable_error`` to :exc:`sqlite3.Error` and rejecting
+    permanent filesystem :exc:`OSError` failures immediately.
 
-    Logging (shared by ``retry_on_lock`` and ``retry_transaction``):
+    Logging (shared by ``retry_transaction``):
     failed attempts and successful recovery use ``log_level`` (default DEBUG);
     final failure is always ERROR.
     """
     effective_config = config or PRESET_DEFAULT
     n_retries = effective_config.max_retries
-    log_func = _LOG_METHODS.get(log_level.lower(), logger.debug)
+    if not isinstance(log_level, str) or log_level.lower() not in _LOG_METHODS:
+        raise SCGOValidationError(
+            f"log_level must be one of {sorted(_LOG_METHODS)}, got {log_level!r}"
+        )
+    log_func = _LOG_METHODS[log_level.lower()]
+    effective_types = (
+        exception_types if exception_types is not None else HPC_DATABASE_EXCEPTIONS
+    )
     last_error: BaseException | None = None
+    attempt = 0
 
-    for attempt in range(n_retries):
+    while True:
         try:
             result = operation()
-        except Exception as e:  # broad by design: only re-raises non-retryable errors
-            if exception_types is None:
-                if isinstance(e, sqlite3.OperationalError):
-                    if not is_retryable_error(e):
-                        raise
-                elif not isinstance(e, OSError):
-                    raise
-            elif not isinstance(e, exception_types):
+        except effective_types as e:
+            if isinstance(e, sqlite3.Error) and not is_retryable_error(e):
+                raise
+            if isinstance(e, OSError) and not _is_retryable_os_error(e):
                 raise
 
             last_error = e
@@ -105,6 +145,7 @@ def database_retry(
                     delay,
                 )
                 time.sleep(delay)
+                attempt += 1
                 continue
             logger.error(
                 "%s: failed after %d attempts (%s)",
@@ -123,8 +164,6 @@ def database_retry(
             )
         return result
 
-    raise SCGODatabaseError(f"{operation_name} failed unexpectedly") from last_error
-
 
 def is_retryable_error(error: Exception) -> bool:
     """True for SQLite ``OperationalError`` messages that often clear after a wait."""
@@ -132,7 +171,7 @@ def is_retryable_error(error: Exception) -> bool:
         return False
 
     msg = str(error).lower()
-    if "locked" in msg or "readonly" in msg:
+    if "locked" in msg or "busy" in msg:
         return True
 
     return any(
@@ -145,49 +184,21 @@ def is_retryable_error(error: Exception) -> bool:
     )
 
 
-def retry_on_lock(
-    config: RetryConfig | None = None,
-    operation_name: str = "database operation",
-    log_retries: bool = True,
-) -> Callable[[F], F]:
-    """Decorator to retry callable on transient SQLite / I/O errors.
-
-    Thin wrapper around :func:`database_retry` preserving the decorator API used
-    by connection open. Defaults to :data:`PRESET_AGGRESSIVE`. Connection-open
-    uses WARNING for retries (``log_retries=True``); other callers typically
-    leave the default DEBUG via :func:`database_retry` directly.
-    """
-    effective_config = config or PRESET_AGGRESSIVE
-    log_level = "warning" if log_retries else "debug"
-
-    def decorator(func: F) -> F:
-        @functools.wraps(func)
-        def wrapper(*args, **kwargs):
-            return database_retry(
-                lambda: func(*args, **kwargs),
-                config=effective_config,
-                operation_name=operation_name,
-                log_level=log_level,
-            )
-
-        return wrapper  # type: ignore[return-value]
-
-    return decorator
-
-
 def retry_transaction(
     db_connection,
     operation: Callable[[Any], Any],
     config: RetryConfig | None = None,
     operation_name: str = "transaction",
-    isolation_level: str = "DEFERRED",
+    isolation_level: str = "IMMEDIATE",
 ) -> Any:
     """Retry a full database transaction on transient lock errors.
 
     Runs ``operation(conn)`` inside a fresh
     :func:`~scgo.database.transactions.database_transaction` on each attempt.
     Unlike a yielded context manager, this correctly retries when the body or
-    commit raises a retryable :exc:`~sqlite3.OperationalError`.
+    commit raises a retryable :exc:`~sqlite3.OperationalError`. Note that
+    ``isolation_level`` applies only to top-level transactions and is advisory
+    when ASE already holds an open transaction (nested ``SAVEPOINT``).
 
     Logging matches :func:`database_retry` (DEBUG attempts / recovery; ERROR on
     final failure).
@@ -202,7 +213,7 @@ def retry_transaction(
 
     return database_retry(
         _run_once,
-        config=config or PRESET_AGGRESSIVE,
+        config=config or PRESET_HPC,
         operation_name=operation_name,
         log_level="debug",
     )

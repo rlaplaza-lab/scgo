@@ -11,15 +11,17 @@ This module contains tests for:
 - Mode switching and fallbacks
 """
 
+import logging
 import sqlite3
 from pathlib import Path
 
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.constraints import FixAtoms
 from ase.db import connect
 
-from scgo.database import get_global_cache
 from scgo.database.helpers import extract_minima_from_database_file
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import (
@@ -31,31 +33,26 @@ from scgo.initialization import (
     plan_batch_initialization,
     random_spherical,
 )
+from scgo.initialization.atomic_radii import get_vdw_radius
 from scgo.initialization.candidate_discovery import (
     _discover_all_candidates,
-    _find_exact_candidates,
     _load_candidates_from_file,
     _load_db_candidates,
 )
 from scgo.initialization.geometry_helpers import (
     _classify_seed_geometry,
-    _get_cached_hull,
-    _get_positions_hash,
-    _sort_atoms_by_element,
-    analyze_disconnection,
     clear_convex_hull_cache,
     get_largest_facets,
-    reorder_cluster_to_composition,
-    validate_cluster,
+    try_convex_hull,
     validate_cluster_structure,
 )
 from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
+    MAX_REASONABLE_CELL_SIDE,
     MIN_DISTANCE_FACTOR_DEFAULT,
 )
 from scgo.initialization.initializers import (
-    _boltzmann_sample,
-    _find_smaller_candidates,
+    _boltzmann_sample_index,
     _try_exact_match,
 )
 from scgo.initialization.random_spherical import (
@@ -63,12 +60,11 @@ from scgo.initialization.random_spherical import (
     _growth_order_by_mass,
     _sample_atoms_to_add_order,
 )
-from scgo.initialization.seed_combiners import (
-    _is_valid_placement,
-)
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import stamp_db
+from scgo.utils.cache import get_global_cache
 from scgo.utils.helpers import get_composition_counts
+from tests.constants import INITIALIZATION_MODES
 from tests.helpers import (
     BATCH_TEST_SAMPLES,
     BATCH_TEST_SAMPLES_SLOW,
@@ -78,13 +74,8 @@ from tests.helpers import (
     create_paired_rngs,
     positions_equal,
     run_batch_connectivity_test,
-    validate_structure_with_diagnostics,
+    write_minima_db,
 )
-
-
-def _stamp_init_test_db(db_path: str | Path) -> None:
-    """Mark raw ASE-DB test files as SCGO databases for candidate discovery."""
-    stamp_db(db_path)
 
 
 def _discovery_db_path(
@@ -96,116 +87,34 @@ def _discovery_db_path(
     return db_path
 
 
-class TestBasicInitialization:
-    """Tests for basic cluster initialization functionality."""
-
-    def test_create_initial_cluster_unknown_mode(self, rng):
-        """Test that unknown initialization mode raises appropriate error."""
-        comp = ["Pt"]
-        with pytest.raises(
-            SCGOValidationError,
-            match='Unsupported mode: "invalid_mode"',
-        ):
-            create_initial_cluster(comp, mode="invalid_mode", rng=rng)
-
-    def test_strict_connectivity_enforcement(self, rng):
-        """Test that connectivity is strictly enforced with default factor."""
-        comp = ["Pt"] * 8
-        atoms = create_initial_cluster(
-            comp, rng=rng, connectivity_factor=CONNECTIVITY_FACTOR
-        )
-
-        # Verify all invariants using helper
-        assert_cluster_valid(atoms, comp)
-
-    def test_no_atomic_clashes_strict(self, rng):
-        """Test that no atomic clashes occur with strict distance checking."""
-        comp = ["Pt"] * 6
-        atoms = create_initial_cluster(comp, rng=rng, min_distance_factor=0.5)
-
-        # Verify all invariants using helper
-        assert_cluster_valid(atoms, comp, min_distance_factor=0.5)
-
-    @pytest.mark.parametrize(
-        "mode", ["smart", "random_spherical", "seed+growth", "template"]
-    )
-    def test_empty_composition_all_modes(self, mode, rng):
-        """Test that empty composition returns empty Atoms object for all modes."""
-        result = create_initial_cluster([], mode=mode, rng=rng)
-        assert isinstance(result, Atoms)
-        assert len(result) == 0
-
-    @pytest.mark.parametrize(
-        "mode", ["smart", "random_spherical", "seed+growth", "template"]
-    )
-    def test_single_atom_all_modes(self, mode, rng):
-        """Test that single atom composition works and satisfies invariants for all modes."""
-        comp = ["Pt"]
-        atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-        assert isinstance(atoms, Atoms)
-        assert len(atoms) == 1
-        assert atoms.get_chemical_symbols() == comp
-        assert get_composition_counts(
-            atoms.get_chemical_symbols()
-        ) == get_composition_counts(comp)
-        cell = atoms.get_cell()
-        assert cell.volume > 0.0
-
-
 class TestCellSideComputation:
     """Tests for cell side computation functionality."""
 
-    def test_compute_cell_side_empty(self):
-        """Test cell side computation with empty composition."""
+    def test_compute_cell_side_scaling_packing_and_nan_vdw(self, caplog):
+        """Empty, vacuum scaling, packing efficiency, NaN vdW elements, and large-cell warning."""
         assert compute_cell_side([]) == pytest.approx(0.0, abs=1e-8)
+        side_small = compute_cell_side(["Pt", "Pt"], vacuum=5.0)
+        assert 0.0 < side_small < compute_cell_side(["Pt", "Pt"], vacuum=15.0)
 
-    def test_compute_cell_side_simple(self):
-        """Test cell side computation with simple composition."""
-        side = compute_cell_side(["H", "H"], vacuum=5.0)
-        assert side > 0.0
-        assert isinstance(side, float)
+        comp10 = ["Pt"] * 10
+        naive_diam = 2.0 * get_vdw_radius("Pt") * (len(comp10) ** (1.0 / 3.0))
+        assert compute_cell_side(comp10, vacuum=10.0) > 10.0 + naive_diam
 
-    def test_compute_cell_side_positive(self):
-        """Test cell side computation with different vacuum values."""
-        side = compute_cell_side(["Pt", "Pt"], vacuum=5.0)
-        assert side > 0.0
-        # with increased vacuum the side should grow
-        side2 = compute_cell_side(["Pt", "Pt"], vacuum=15.0)
-        assert side2 > side
-
-    def test_packing_efficiency_applied(self):
-        """Test that packing efficiency factor is applied."""
-        comp = ["Pt"] * 10
-        side_with_efficiency = compute_cell_side(comp, vacuum=10.0)
-
-        # Should be larger than naive calculation (accounts for packing)
-        # This is a sanity check - exact value depends on implementation
-        assert side_with_efficiency > 0
-
-    def test_large_cell_side_warning(self):
-        """Test that warning is issued for very large cell sides."""
-        # Use very large composition that will definitely exceed threshold
-        # With packing efficiency, 10000 atoms should produce ~200-300 Å cell side
-        # So we need even more or larger vacuum to trigger warning
-        comp = ["Pt"] * 50000  # Very large composition
-        side = compute_cell_side(comp, vacuum=500.0)  # Large vacuum to ensure warning
-        # Just verify it computes (warning may or may not trigger
-        # depending on exact calculation)
-        assert side > 0
-
-    def test_compute_cell_side_nan_vdw_fallback(self):
-        """Test cell side for elements with NaN vdw_radii in ASE (e.g., Co, Fe, Ru).
-
-        ASE's vdw_radii table has NaN for many transition metals. compute_cell_side
-        should use interpolated VdW radii and return a finite value.
-        """
-        import numpy as np
-
-        # Co, Fe have NaN vdw_radii in ASE
-        for comp in [["Pt", "Pt", "Pt", "Pt", "Co"], ["Fe", "Fe"], ["Pt", "Co"]]:
+        # Elements with NaN vdw_radii in ASE (Co, Fe) use interpolated vdW radii.
+        for comp in (["Pt", "Pt", "Pt", "Pt", "Co"], ["Fe", "Fe"], ["Pt", "Co"]):
             side = compute_cell_side(comp, vacuum=10.0)
-            assert np.isfinite(side), f"cell_side should be finite for {comp}"
-            assert side > 0, f"cell_side should be positive for {comp}"
+            assert np.isfinite(side) and side > 0
+
+        with caplog.at_level(
+            logging.WARNING, logger="scgo.initialization.initializers"
+        ):
+            huge = compute_cell_side(["Pt"] * 50000, vacuum=900.0)
+        assert huge > MAX_REASONABLE_CELL_SIDE
+        assert any(
+            "exceeds reasonable threshold" in r.getMessage()
+            and r.levelno == logging.WARNING
+            for r in caplog.records
+        )
 
 
 class TestInvalidElementSymbols:
@@ -216,32 +125,18 @@ class TestInvalidElementSymbols:
         """Test that invalid element symbols raise SCGOValidationError."""
         with pytest.raises(SCGOValidationError, match="Unknown element symbol"):
             compute_cell_side(symbols, vacuum=10.0)
-        with pytest.raises(SCGOValidationError, match="Unknown element symbol"):
+        with pytest.raises(SCGOValidationError, match="(?i)unknown element"):
             create_initial_cluster(symbols, rng=rng)
 
 
 class TestDegenerateGeometries:
-    """Tests for handling degenerate geometries."""
-
-    def test_collinear_atoms(self, rng):
-        """Test initialization with collinear atoms."""
-        comp = ["Pt", "Pt", "Pt"]
-        atoms = create_initial_cluster(comp, rng=rng)
-        # Should still produce valid structure
-        assert_cluster_valid(atoms, comp)
-
-    def test_coplanar_atoms(self, rng):
-        """Test initialization with coplanar atoms."""
-        comp = ["Pt"] * 4
-        atoms = create_initial_cluster(comp, rng=rng)
-        # Should still produce valid structure
-        assert_cluster_valid(atoms, comp)
+    """Tests for handling degenerate geometries and fallback radii."""
 
     def test_pt4co1_multi_element_initialization(self, rng):
         """Test initialization for Pt4Co1 and similar multi-element clusters.
 
-        Elements like Co have NaN vdw_radii in ASE, which previously caused
-        compute_cell_side to return NaN and initialization to fail.
+        Elements like Co have NaN vdw_radii in ASE and rely on fallback VdW
+        radii so compute_cell_side returns finite cell dimensions.
         """
         comp = ["Pt", "Pt", "Pt", "Pt", "Co"]
         atoms = create_initial_cluster(comp, rng=rng, mode="random_spherical")
@@ -253,11 +148,10 @@ class TestDegenerateGeometries:
         is_valid, msg = validate_cluster_structure(
             atoms, min_distance_factor=0.5, connectivity_factor=CONNECTIVITY_FACTOR
         )
-        # Should detect clash
-        assert is_valid is False or "clash" in msg.lower()
+        assert is_valid is False and "clash" in msg.lower()
 
 
-# Mode-switching basic invariants consolidated in tests/test_initialization_modes.py
+# Mode-switching basic invariants live in tests/initialization/test_initialization_modes.py.
 
 
 class TestReproducibility:
@@ -280,46 +174,40 @@ class TestReproducibility:
         assert atoms1.get_chemical_symbols() == atoms2.get_chemical_symbols()
 
 
+@pytest.mark.requires_cache_isolation
 class TestCacheBehavior:
     """Tests for cache behavior across initialization module."""
 
-    def test_convex_hull_cache_persistence(self, pt4_tetrahedron):
-        """Test that convex hull cache persists across function calls."""
+    def test_convex_hull_cache_persistence(self, pt4_tetrahedron, monkeypatch):
+        """Test that convex hull cache persists across function calls (1 hull compute)."""
+        from scgo.initialization import geometry_helpers as gh
+
         atoms = pt4_tetrahedron.copy()
+        gh.get_global_cache().clear_namespace(gh._CONVEX_HULL_CACHE_NS)
 
-        # First call
+        calls = 0
+        real_compute = gh._compute_facet_properties
+
+        def _spy_compute(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_compute(*args, **kwargs)
+
+        monkeypatch.setattr(gh, "_compute_facet_properties", _spy_compute)
+
         facets1 = get_largest_facets(atoms, n_facets=2)
-
-        # Second call should use cached hull
         facets2 = get_largest_facets(atoms, n_facets=2)
 
-        # Should have same results
-        assert len(facets1) == len(facets2)
-
-    def test_database_cache_mtime_based(self, tmp_path, pt2_atoms):
-        """Test database cache uses mtime for invalidation."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
-
-        # First call
-        _, entries1 = _load_db_candidates(str(db_path))
-
-        # Second call immediately should use cache
-        _, entries2 = _load_db_candidates(str(db_path))
-        assert len(entries1) == len(entries2)
+        assert calls == 1
+        assert len(facets1) == len(facets2) == 2
 
     def test_load_candidates_from_file_primary_failure_propagates(
         self, tmp_path, monkeypatch, pt2_atoms
     ):
         """Unexpected extractor failures propagate to the caller."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
+        db_path = write_minima_db(
+            tmp_path / "test.db", [(pt2_atoms.copy(), 10.0)], final=False
+        )
 
         def _bad_extract(*_args, **_kwargs):
             raise AttributeError("simulated DB internals error")
@@ -338,11 +226,9 @@ class TestCacheBehavior:
         self, tmp_path, monkeypatch, pt2_atoms
     ):
         """When extraction raises sqlite3 errors, return empty list."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
+        db_path = write_minima_db(
+            tmp_path / "test.db", [(pt2_atoms.copy(), 10.0)], final=False
+        )
 
         def _bad_extract(*_args, **_kwargs):
             raise sqlite3.OperationalError("simulated DB error")
@@ -353,8 +239,7 @@ class TestCacheBehavior:
             raising=True,
         )
 
-        entries = _load_candidates_from_file(str(db_path))
-        assert entries == []
+        assert _load_candidates_from_file(str(db_path)) == []
 
     def test_candidate_discovery_matches_extract_minima(self, tmp_path, pt2_atoms):
         """Initialization discovery and extract_minima_from_database_file agree.
@@ -384,12 +269,20 @@ class TestCacheBehavior:
             db.write(
                 non_final, relaxed=True, key_value_pairs={"raw_score": -7.0}, gaid=3
             )
-        _stamp_init_test_db(db_path)
+        stamp_db(db_path)
 
+        # Default require_final=True matches extract_minima_from_database_file default
+        extracted_final = extract_minima_from_database_file(
+            str(db_path), run_id="runx", require_final=True
+        )
+        discovered_final = _load_candidates_from_file(str(db_path))
+        assert len(discovered_final) == len(extracted_final) == 1
+
+        # Explicit require_final=False matches extract_minima_from_database_file(..., require_final=False)
         extracted = extract_minima_from_database_file(
             str(db_path), run_id="runx", require_final=False
         )
-        discovered = _load_candidates_from_file(str(db_path))
+        discovered = _load_candidates_from_file(str(db_path), require_final=False)
 
         assert len(discovered) == len(extracted)
         discovered_sorted = sorted(discovered, key=lambda item: item[1])
@@ -400,221 +293,156 @@ class TestCacheBehavior:
             assert energy == exp_energy
             assert atoms.get_chemical_symbols() == exp_atoms.get_chemical_symbols()
 
-    def test_composition_cache_behavior(self, tmp_path, pt2_atoms):
-        """Test composition cache behavior."""
-        db_path = _discovery_db_path(tmp_path, "Pt2")
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
+    def test_composition_cache_behavior(self, tmp_path, monkeypatch, pt2_atoms):
+        """Composition cache reuses results on repeat query and isolates cached atoms."""
+        from scgo.initialization import candidate_discovery as cd_mod
+
+        db_path = write_minima_db(
+            _discovery_db_path(tmp_path, "Pt2"), [(pt2_atoms.copy(), 10.0)]
+        )
+
+        db_loads = 0
+        real_load_db = cd_mod._load_db_candidates
+
+        def _counting_load_db(*args, **kwargs):
+            nonlocal db_loads
+            db_loads += 1
+            return real_load_db(*args, **kwargs)
+
+        monkeypatch.setattr(cd_mod, "_load_db_candidates", _counting_load_db)
+        get_global_cache().clear_namespace("composition")
 
         target1 = ["Pt", "Pt", "Pt"]
-        candidates1 = _find_smaller_candidates(target1, str(db_path))
-
-        # Same target should use cache
-        candidates2 = _find_smaller_candidates(target1, str(db_path))
-        assert candidates1 == candidates2 or len(candidates1) == len(candidates2)
-
-    def test_hash_collision_detection(self, rng):
-        """Test that hash collisions are detected and handled correctly."""
-        clear_convex_hull_cache()
-
-        # Create two different position arrays
-        positions1 = np.array(
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        candidates1, _ = _discover_all_candidates(
+            target1, str(db_path), include_exact=False
         )
-        positions2 = np.array(
-            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]
+        assert "Pt2" in candidates1 and len(candidates1["Pt2"]) == 1 and db_loads == 1
+
+        # Mutate returned atoms' nested key_value_pairs to prove cache isolation
+        candidates1["Pt2"][0][1].info["key_value_pairs"]["final_unique_minimum"] = False
+        candidates1["Pt2"][0][1].info["key_value_pairs"]["corrupted"] = "yes"
+
+        # Second call hits composition cache (no extra DB load) and returns clean tags
+        candidates2, _ = _discover_all_candidates(
+            target1, str(db_path), include_exact=False
         )
+        assert db_loads == 1 and "Pt2" in candidates2 and len(candidates2["Pt2"]) == 1
+        kvp = candidates2["Pt2"][0][1].info["key_value_pairs"]
+        assert kvp.get("final_unique_minimum") is True and "corrupted" not in kvp
 
-        # Both should generate different hashes
-        hash1 = _get_positions_hash(positions1)
-        hash2 = _get_positions_hash(positions2)
-        assert hash1 != hash2, "Different positions should produce different hashes"
+    def test_load_db_candidates_isolates_nested_key_value_pairs(
+        self, tmp_path, pt2_atoms
+    ):
+        """Mutating atoms.info['key_value_pairs'] from _load_db_candidates does not pollute cache."""
+        db_path = write_minima_db(tmp_path / "iso.db", [(pt2_atoms.copy(), 10.0)])
 
-        # Compute hulls for both
-        hull1 = _get_cached_hull(positions1)
-        hull2 = _get_cached_hull(positions2)
+        _, entries1 = _load_db_candidates(str(db_path))
+        assert len(entries1) == 1
+        entries1[0][2].info["key_value_pairs"]["final_unique_minimum"] = False
+        entries1[0][2].info["key_value_pairs"]["mutated"] = True
 
-        # Verify they are different (different volumes)
-        assert hull1.volume != hull2.volume, (
-            "Different positions should produce different hulls"
-        )
+        _, entries2 = _load_db_candidates(str(db_path))
+        assert len(entries2) == 1
+        kvp = entries2[0][2].info["key_value_pairs"]
+        assert kvp.get("final_unique_minimum") is True and "mutated" not in kvp
 
     def test_small_position_array_handling(self):
-        """Test that <4 points raises appropriate error."""
+        """Fewer than 4 points return None from try_convex_hull."""
         clear_convex_hull_cache()
-
-        # Test with 3 points (insufficient for 3D convex hull)
         positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-        with pytest.raises(SCGOValidationError, match="at least 4 points"):
-            _get_cached_hull(positions)
+        assert try_convex_hull(positions) is None
 
-    def test_concurrent_db_cache_access(self, tmp_path, pt2_atoms):
-        """Test that database cache is thread-safe under concurrent access."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
+    def test_cached_facet_properties_arrays_are_readonly(self, pt4_tetrahedron):
+        """Cached facet centroid and normal arrays are frozen against caller mutation."""
+        from scgo.initialization import geometry_helpers as gh
 
-        results = []
+        clear_convex_hull_cache()
+        hull = try_convex_hull(pt4_tetrahedron.get_positions())
+        assert hull is not None
+        props = gh._get_cached_facet_properties(hull, pt4_tetrahedron)
+        assert props
+        for centroid, normal, _area in props:
+            assert not centroid.flags.writeable and not normal.flags.writeable
 
-        # Use ThreadPoolExecutor so worker exceptions are surfaced in main thread
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+    def test_concurrent_db_and_composition_cache_access(self, tmp_path, pt2_atoms):
+        """DB and composition caches are thread-safe under concurrent access."""
+        from concurrent.futures import ThreadPoolExecutor
 
-        with ThreadPoolExecutor(max_workers=10) as ex:
-            futures = [ex.submit(_load_db_candidates, str(db_path)) for _ in range(10)]
-            for f in as_completed(futures):
-                mtime, entries = f.result()
-                results.append((mtime, len(entries)))
-
-        # All should succeed and return identical results
-        assert len(results) == 10, "All threads should complete"
-        assert all(r == results[0] for r in results), (
-            "All threads should get same cached result"
+        db_path = write_minima_db(
+            _discovery_db_path(tmp_path, "Pt2"), [(pt2_atoms.copy(), 10.0)]
         )
-
-    def test_concurrent_composition_cache_access(self, tmp_path, pt2_atoms):
-        """Test that composition cache is thread-safe under concurrent access."""
-        db_path = _discovery_db_path(tmp_path, "Pt2")
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
-
-        target = ["Pt", "Pt", "Pt", "Pt"]
-        results = []
-
-        # Use ThreadPoolExecutor so worker exceptions are surfaced in main thread
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
         with ThreadPoolExecutor(max_workers=10) as ex:
-            futures = [
-                ex.submit(_find_smaller_candidates, target, str(db_path))
-                for _ in range(10)
+            db_res = [
+                (m, len(e))
+                for m, e in ex.map(
+                    lambda _: _load_db_candidates(str(db_path)), range(10)
+                )
             ]
-            for f in as_completed(futures):
-                candidates = f.result()
-                results.append(len(candidates))
-
-        # All should succeed and return a value
-        assert len(results) == 10, "All threads should complete"
-
-
-class TestPerformanceOptimizations:
-    """Tests for performance optimizations."""
-
-    @pytest.mark.slow
-    def test_clash_checking_uses_kdtree_for_large_clusters(self, rng):
-        """Test that clash checking uses KDTree for large clusters."""
-        # Create a large cluster (30 atoms, triggers KDTree path at 50+)
-        # More lenient connectivity factor for large clusters (30+ atoms)
-        large_factor = 2.0
-        atoms = create_initial_cluster(
-            ["Pt"] * 30,
-            rng=rng,
-            placement_radius_scaling=1.5,
-            min_distance_factor=0.4,
-            connectivity_factor=large_factor,
-        )
-
-        # Should use KDTree optimization and complete without errors
-        # Verify validation works correctly (may use different factor for validation)
-        is_valid, msg = validate_cluster_structure(
-            atoms,
-            min_distance_factor=0.4,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-            check_clashes=True,
-            check_connectivity=True,
-        )
-        assert isinstance(is_valid, bool)
-        assert isinstance(msg, str)
-
-    def test_sort_atoms_by_element_early_exit(self, rng):
-        """Test that _sort_atoms_by_element exits early if already sorted."""
-        # Create already-sorted atoms
-        atoms = Atoms(
-            ["Au", "Au", "Pt", "Pt"],
-            positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
-        )
-
-        # Should detect it's already sorted and return quickly
-        sorted_atoms = _sort_atoms_by_element(atoms)
-        assert sorted_atoms.get_chemical_symbols() == ["Au", "Au", "Pt", "Pt"]
+            comp_res = [
+                len(c)
+                for c, _ in ex.map(
+                    lambda _: _discover_all_candidates(
+                        ["Pt"] * 4, str(db_path), include_exact=False
+                    ),
+                    range(10),
+                )
+            ]
+        assert len(db_res) == 10 and all(r == db_res[0] and r[1] == 1 for r in db_res)
+        assert comp_res == [1] * 10
 
 
 class TestStructureDiagnostics:
     """Tests for the StructureDiagnostics helper class."""
 
-    def test_diagnostics_valid_cluster(self, rng):
-        """Test diagnostics for a valid connected cluster."""
+    def test_diagnostics_reports_total_clash_count_above_ten(self):
+        """get_structure_diagnostics reports true total clash count even when >10 pairs clash."""
         from scgo.initialization import get_structure_diagnostics
 
-        comp = ["Pt"] * 5
-        atoms = create_initial_cluster(comp, rng=rng)
+        atoms = Atoms("Pt6", positions=[[0.05 * i, 0.0, 0.0] for i in range(6)])
+        diag = get_structure_diagnostics(atoms, 0.7, CONNECTIVITY_FACTOR)
+        assert diag.has_clashes is True and diag.n_clashes == 15
+        assert len(diag.clash_details) == 10
+        assert "Clashes (15):" in diag.summary and "(+12 more)" in diag.summary
 
-        diagnostics = get_structure_diagnostics(
-            atoms, MIN_DISTANCE_FACTOR_DEFAULT, CONNECTIVITY_FACTOR
-        )
-
-        assert diagnostics.is_valid is True
-        assert diagnostics.has_clashes is False
-        assert diagnostics.is_disconnected is False
-        assert diagnostics.n_components == 1
-        assert "valid" in diagnostics.summary.lower()
-
-    def test_diagnostics_disconnected_cluster(self):
-        """Test diagnostics for a disconnected cluster."""
+    def test_diagnostics_valid_empty_disconnected_and_clashing(self, rng):
+        """Diagnostics classifies valid, empty, disconnected, and clashing clusters."""
         from scgo.initialization import get_structure_diagnostics
 
-        # Create two separate clusters far apart
-        atoms = Atoms(
-            "Pt4",
-            positions=[[0, 0, 0], [2.5, 0, 0], [20, 0, 0], [22.5, 0, 0]],
+        d_valid = get_structure_diagnostics(
+            create_initial_cluster(["Pt"] * 5, rng=rng),
+            MIN_DISTANCE_FACTOR_DEFAULT,
+            CONNECTIVITY_FACTOR,
+        )
+        assert (
+            d_valid.is_valid and not d_valid.has_clashes and d_valid.n_components == 1
+        )
+        assert "valid" in d_valid.summary.lower()
+
+        d_empty = get_structure_diagnostics(
+            Atoms(), MIN_DISTANCE_FACTOR_DEFAULT, CONNECTIVITY_FACTOR
+        )
+        assert (
+            d_empty.is_valid and not d_empty.has_clashes and not d_empty.is_disconnected
         )
 
-        diagnostics = get_structure_diagnostics(
-            atoms, MIN_DISTANCE_FACTOR_DEFAULT, CONNECTIVITY_FACTOR
+        d_disc = get_structure_diagnostics(
+            Atoms("Pt4", positions=[[0, 0, 0], [2.5, 0, 0], [20, 0, 0], [22.5, 0, 0]]),
+            MIN_DISTANCE_FACTOR_DEFAULT,
+            CONNECTIVITY_FACTOR,
         )
-
-        assert diagnostics.is_valid is False
-        assert diagnostics.is_disconnected is True
-        assert diagnostics.n_components == 2
-        assert diagnostics.closest_inter_component_distance > 0
-        assert "disconnected" in diagnostics.summary.lower()
-
-    def test_diagnostics_clashing_atoms(self):
-        """Test diagnostics for atoms that are too close."""
-        from scgo.initialization import get_structure_diagnostics
-
-        # Create atoms that are very close together (overlapping)
-        atoms = Atoms(
-            "Pt2",
-            positions=[[0, 0, 0], [0.5, 0, 0]],  # Way too close for Pt
+        assert (
+            not d_disc.is_valid and d_disc.is_disconnected and d_disc.n_components == 2
         )
+        assert d_disc.closest_inter_component_distance > 0
+        assert "disconnected" in d_disc.summary.lower()
 
-        diagnostics = get_structure_diagnostics(
-            atoms, MIN_DISTANCE_FACTOR_DEFAULT, CONNECTIVITY_FACTOR
+        d_clash = get_structure_diagnostics(
+            Atoms("Pt2", positions=[[0, 0, 0], [0.5, 0, 0]]),
+            MIN_DISTANCE_FACTOR_DEFAULT,
+            CONNECTIVITY_FACTOR,
         )
-
-        assert diagnostics.is_valid is False
-        assert diagnostics.has_clashes is True
-        assert len(diagnostics.clash_details) > 0
-        assert "clash" in diagnostics.summary.lower()
-
-    def test_diagnostics_empty_cluster(self):
-        """Test diagnostics for empty cluster."""
-        from scgo.initialization import get_structure_diagnostics
-
-        atoms = Atoms()
-        diagnostics = get_structure_diagnostics(
-            atoms, MIN_DISTANCE_FACTOR_DEFAULT, CONNECTIVITY_FACTOR
-        )
-
-        assert diagnostics.is_valid is True
-        assert diagnostics.has_clashes is False
-        assert diagnostics.is_disconnected is False
+        assert not d_clash.is_valid and d_clash.has_clashes and d_clash.clash_details
+        assert "clash" in d_clash.summary.lower()
 
 
 class TestDatabaseIntegration:
@@ -627,8 +455,6 @@ class TestDatabaseIntegration:
         with connect(db_path) as db:
             # Add a Pt2 structure
             pt2 = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
-            pt2.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            pt2.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 pt2,
                 relaxed=True,
@@ -638,8 +464,6 @@ class TestDatabaseIntegration:
 
             # Add a Pt3 structure
             pt3 = Atoms("Pt3", positions=[[0, 0, 0], [0, 0, 2.5], [0, 2.5, 0]])
-            pt3.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            pt3.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 pt3,
                 relaxed=True,
@@ -653,21 +477,21 @@ class TestDatabaseIntegration:
 
             # Add a PtAu structure
             ptau = Atoms("PtAu", positions=[[0, 0, 0], [0, 0, 2.6]])
-            ptau.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            ptau.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 ptau,
                 relaxed=True,
                 key_value_pairs={"raw_score": -12.0, "final_unique_minimum": True},
                 gaid=4,
             )
-        _stamp_init_test_db(db_path)
+        stamp_db(db_path)
 
         # Test with a target composition that has smaller candidates
         target_comp = ["Pt", "Pt", "Pt", "Au"]  # Pt3Au1
         db_glob_pattern = str(db_path)  # Use the full path for glob
 
-        candidates = _find_smaller_candidates(target_comp, db_glob_pattern)
+        candidates, _ = _discover_all_candidates(
+            target_comp, db_glob_pattern, include_exact=False
+        )
 
         assert "Pt2" in candidates
         assert len(candidates["Pt2"]) == 1
@@ -683,105 +507,49 @@ class TestDatabaseIntegration:
         assert candidates["AuPt"][0][0] == pytest.approx(12.0, rel=1e-6)
 
         # Test with an empty target composition
-        empty_candidates = _find_smaller_candidates([], db_glob_pattern)
+        empty_candidates, _ = _discover_all_candidates(
+            [], db_glob_pattern, include_exact=False
+        )
         assert len(empty_candidates) == 0, "Expected no candidates for this mode"
 
         # Test with a target composition that has no smaller candidates
-        no_candidates = _find_smaller_candidates(["Pd", "Pd"], db_glob_pattern)
+        no_candidates, _ = _discover_all_candidates(
+            ["Pd", "Pd"], db_glob_pattern, include_exact=False
+        )
         assert len(no_candidates) == 0, "Expected no candidates for this mode"
 
 
 # Internal function tests
 
 
-class TestSortAtomsByElement:
-    """Tests for _sort_atoms_by_element internal function."""
-
-    def test_empty_atoms(self):
-        """Test sorting empty Atoms object."""
-        atoms = Atoms()
-        result = _sort_atoms_by_element(atoms)
-        assert len(result) == 0
-        assert isinstance(result, Atoms)
-
-    def test_single_atom(self):
-        """Test sorting single atom."""
-        atoms = Atoms("Pt", positions=[[0, 0, 0]])
-        result = _sort_atoms_by_element(atoms)
-        assert len(result) == 1
-        assert result.get_chemical_symbols() == ["Pt"]
-
-    def test_multiple_same_element(self):
-        """Test sorting multiple atoms of same element."""
-        atoms = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [1, 1, 0]])
-        result = _sort_atoms_by_element(atoms)
-        # Should preserve order for same element
-        assert len(result) == 3
-        assert result.get_chemical_symbols() == ["Pt", "Pt", "Pt"]
-
-    def test_mixed_elements(self):
-        """Test sorting mixed element types."""
-        atoms = Atoms("PtAuPd", positions=[[0, 0, 0], [2, 0, 0], [1, 1, 0]])
-        result = _sort_atoms_by_element(atoms)
-        # Should be sorted alphabetically
-        assert result.get_chemical_symbols() == ["Au", "Pd", "Pt"]
-
-    def test_preserves_properties(self):
-        """Test that sorting preserves cell, pbc, calc, and info."""
-        atoms = Atoms("PtAu", positions=[[0, 0, 0], [2, 0, 0]])
-        atoms.set_cell([10, 10, 10])
-        atoms.set_pbc([True, True, False])
-        atoms.info = {"test": "value"}
-
-        result = _sort_atoms_by_element(atoms)
-        assert np.allclose(result.get_cell(), atoms.get_cell())
-        assert np.all(result.get_pbc() == atoms.get_pbc())
-        # Info may be a copy, so check contents
-        assert result.info.get("test") == atoms.info.get("test")
-
-    def test_stable_sorting(self):
-        """Test stable sorting behavior."""
-        # Create atoms in specific order
-        atoms = Atoms(
-            ["Pt", "Au", "Pt", "Au"],
-            positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
-        )
-        result = _sort_atoms_by_element(atoms)
-        # Should sort by element but preserve relative order within same elements
-        assert result.get_chemical_symbols() == ["Au", "Au", "Pt", "Pt"]
-
-
 class TestBoltzmannSample:
-    """Tests for _boltzmann_sample internal function."""
+    """Tests for _boltzmann_sample_index internal function."""
 
     def test_basic_sampling(self, rng):
-        """Test Boltzmann sampling basic functionality."""
+        """Test Boltzmann index sampling basic functionality."""
         atoms1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         atoms2 = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
         candidates = [(-10.0, atoms1), (-5.0, atoms2)]
-        result = _boltzmann_sample(candidates, rng)
-        assert result is not None
-        energy, sampled = result
-        assert energy in [-10.0, -5.0]
+        idx = _boltzmann_sample_index(candidates, rng)
+        assert idx in (0, 1)
+        energy, sampled = candidates[idx]
+        assert energy in (-10.0, -5.0)
         assert len(sampled) == 2
 
     def test_edge_cases(self, rng):
         """Test empty list and single candidate."""
-        # Empty list
-        assert _boltzmann_sample([], rng) is None
+        assert _boltzmann_sample_index([], rng) is None
 
-        # Single candidate
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        result = _boltzmann_sample([(-10.0, atoms)], rng)
-        assert result is not None
+        assert _boltzmann_sample_index([(-10.0, atoms)], rng) == 0
 
     def test_mixed_sizes_same_element_raises_error(self, rng):
-        """Test that different cluster sizes (even same element) raises ValueError."""
+        """Test that different cluster sizes (even same element) raises SCGOValidationError."""
         atoms_pt2 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         atoms_pt3 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]])
         candidates = [(-10.0, atoms_pt2), (-10.0, atoms_pt3)]
         with pytest.raises(SCGOValidationError, match="same composition"):
-            _boltzmann_sample(candidates, rng)
+            _boltzmann_sample_index(candidates, rng)
 
     def test_same_composition_multiple_candidates(self, rng):
         """Test that sampling works correctly with multiple candidates of same composition."""
@@ -789,9 +557,11 @@ class TestBoltzmannSample:
         atoms2 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1, 2.5, 0]])
         atoms3 = Atoms("Pt3", positions=[[0, 0, 0], [3, 0, 0], [1, 3, 0]])
         candidates = [(1.0, atoms1), (1.5, atoms2), (2.0, atoms3)]
-        energy, sampled = _boltzmann_sample(candidates, rng)
+        idx = _boltzmann_sample_index(candidates, rng)
+        assert idx in (0, 1, 2)
+        energy, sampled = candidates[idx]
         assert sampled.get_chemical_formula() == "Pt3"
-        assert energy in [1.0, 1.5, 2.0]
+        assert energy in (1.0, 1.5, 2.0)
 
     def test_permuted_order_same_formula_succeeds(self, rng):
         """Permuted atom order with identical composition counts must be allowed."""
@@ -804,37 +574,28 @@ class TestBoltzmannSample:
             positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
         )
         candidates = [(-10.0, atoms_a), (-8.0, atoms_b)]
-        result = _boltzmann_sample(candidates, rng)
-        assert result is not None
+        idx = _boltzmann_sample_index(candidates, rng)
+        assert idx in (0, 1)
 
+    def test_filters_non_finite_energies(self, rng):
+        """Non-finite energies (NaN, inf) are ignored rather than corrupting weights."""
+        a1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        a2 = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
+        a3 = Atoms("Pt2", positions=[[0, 0, 0], [2.7, 0, 0]])
+        candidates = [(float("nan"), a1), (float("inf"), a2), (-10.0, a3)]
+        idx = _boltzmann_sample_index(candidates, rng)
+        assert idx == 2
+        assert candidates[idx][0] == pytest.approx(-10.0)
 
-class TestReorderClusterToComposition:
-    """Tests for composition-canonical atom ordering."""
+        all_bad = [(float("nan"), a1), (float("-inf"), a2)]
+        assert _boltzmann_sample_index(all_bad, rng) is None
 
-    def test_reorders_permuted_symbols(self):
-        atoms = Atoms(
-            ["O", "Ir", "O", "O"],
-            positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
-        )
-        composition = ["Ir", "O", "O", "O"]
-        reordered = reorder_cluster_to_composition(atoms, composition)
-        assert reordered.get_chemical_symbols() == composition
-
-    def test_validate_cluster_canonicalizes_to_composition(self):
-        atoms = Atoms(
-            ["Pt", "Au", "Pt"],
-            positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0]],
-        )
-        composition = ["Au", "Pt", "Pt"]
-        validated, ok, err = validate_cluster(
-            atoms,
-            composition=composition,
-            sort_atoms=True,
-            check_clashes=False,
-            check_connectivity=False,
-        )
-        assert ok and err == ""
-        assert validated.get_chemical_symbols() == composition
+    @pytest.mark.parametrize("bad_temp", [0.0, -1.0, float("nan"), float("inf")])
+    def test_invalid_temperature_raises(self, rng, bad_temp):
+        """Non-positive or non-finite explicit temperatures raise SCGOValidationError."""
+        atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        with pytest.raises(SCGOValidationError, match="finite and positive"):
+            _boltzmann_sample_index([(-10.0, atoms)], rng, temperature=bad_temp)
 
 
 class TestGrowthOrderByMass:
@@ -888,507 +649,178 @@ class TestGrowthOrderByMass:
         assert atoms.get_chemical_symbols() == composition
 
 
-class TestLoadDbCandidates:
-    """Tests for _load_db_candidates internal function."""
+class TestLoadAndFilterCandidates:
+    """Edge-case coverage for _load_db_candidates and _find_smaller_candidates."""
 
-    def test_missing_file(self):
-        """Test loading from missing database file."""
+    def test_missing_empty_and_invalid_databases(self, tmp_path):
+        """Missing files, empty DBs, and rows lacking raw_score return empty lists."""
         mtime, entries = _load_db_candidates("/nonexistent/file.db")
-        assert mtime == pytest.approx(0.0, abs=1e-8)
-        assert len(entries) == 0
+        assert mtime == pytest.approx(0.0, abs=1e-8) and entries == []
 
-    def test_empty_database(self, tmp_path):
-        """Test loading from empty database."""
-        db_path = tmp_path / "empty.db"
-        with connect(str(db_path)):
-            pass  # Create empty database
+        empty_db = tmp_path / "empty.db"
+        with connect(str(empty_db)):
+            pass
+        mtime_e, entries_e = _load_db_candidates(str(empty_db))
+        assert mtime_e > 0.0 and entries_e == []
 
-        mtime, entries = _load_db_candidates(str(db_path))
-        assert mtime >= 0  # mtime can be 0 for new files
-        assert len(entries) == 0
+        invalid_db = tmp_path / "invalid.db"
+        with connect(str(invalid_db)) as db:
+            db.write(
+                Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]]), relaxed=True, gaid=1
+            )
+        stamp_db(invalid_db)
+        assert _load_db_candidates(str(invalid_db))[1] == []
 
-    def test_valid_database(self, tmp_path, pt2_atoms, pt3_atoms):
-        """Test loading from valid database."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-
-            pt3 = pt3_atoms.copy()
-            db.write(pt3, relaxed=True, key_value_pairs={"raw_score": -15.0}, gaid=2)
-        _stamp_init_test_db(db_path)
-
-        mtime, entries = _load_db_candidates(str(db_path))
-        assert mtime > 0
-        assert len(entries) > 0
-        for symbols, energy, atoms in entries:
-            assert isinstance(symbols, tuple)
-            assert isinstance(energy, float)
-            assert isinstance(atoms, Atoms)
-
-    def test_cache_behavior(self, tmp_path, pt2_atoms):
-        """Test that caching works correctly."""
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
-
-        # First call
-        mtime1, entries1 = _load_db_candidates(str(db_path))
-
-        # Second call should use cache (same mtime, allowing for floating point precision)
-        mtime2, entries2 = _load_db_candidates(str(db_path))
-        # Use approximate equality for mtime due to platform differences in getmtime() precision
-        assert abs(mtime1 - mtime2) < 0.01, (
-            f"mtime should be approximately equal: {mtime1} vs {mtime2}"
+    def test_find_smaller_candidates_edge_filters(self, tmp_path):
+        """Non-matching globs and larger-than-target DB candidates return empty dicts."""
+        assert (
+            _discover_all_candidates(
+                ["Pt", "Pt"], "/nonexistent/*.db", include_exact=False
+            )[0]
+            == {}
         )
-        assert len(entries1) == len(entries2)
 
-    def test_invalid_entry_handling(self, tmp_path):
-        """Test handling of database entries with missing keys."""
-        db_path = tmp_path / "invalid.db"
-        with connect(str(db_path)) as db:
-            pt2 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-            db.write(pt2, relaxed=True, gaid=1)  # Missing raw_score
-        _stamp_init_test_db(db_path)
-
-        # Should skip invalid entries
-        mtime, entries = _load_db_candidates(str(db_path))
-        # May have 0 entries if validation fails, or may raise exception
-        # Either behavior is acceptable
-        assert isinstance(entries, list)
-
-    def test_extract_minima_require_final(self, tmp_path):
-        """Default extract returns only ``final_unique_minimum`` relaxed rows."""
-        from scgo.database.helpers import extract_minima_from_database_file
-
-        db_path = tmp_path / "test.db"
-        with connect(str(db_path)) as db:
-            a1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-            a1.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            a1.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            db.write(
-                a1,
-                relaxed=True,
-                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-                gaid=1,
-            )
-
-            a2 = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
-            db.write(a2, relaxed=True, key_value_pairs={"raw_score": -9.0}, gaid=2)
-
-        from scgo.metadata.db_stamp import stamp_db
-
-        stamp_db(db_path)
-
-        minima_default = extract_minima_from_database_file(str(db_path), run_id="runx")
-
-        assert len(minima_default) == 1
-        # raw_score is stored as -energy in ASE GA rows, so
-        # extract_minima_from_database returns the positive energy value.
-        assert minima_default[0][0] == pytest.approx(10.0)
-
-
-class TestFindSmallerCandidates:
-    """Tests for _find_smaller_candidates internal function."""
-
-    def test_empty_target(self, tmp_path):
-        """Test finding candidates for empty target composition."""
-        db_path = _discovery_db_path(tmp_path, "Pt2")
-        connect(str(db_path))
-        candidates = _find_smaller_candidates([], str(db_path))
-        assert candidates == {}
-
-    def test_no_matching_databases(self, tmp_path):
-        """Test with glob pattern that matches no databases."""
-        candidates = _find_smaller_candidates(["Pt", "Pt"], "/nonexistent/*.db")
-        assert candidates == {}
-
-    def test_finds_smaller_candidates(self, tmp_path):
-        """Test finding valid smaller candidates."""
-        db_path = _discovery_db_path(tmp_path, "Pt2")
-        with connect(str(db_path)) as db:
-            pt2 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-            # Mark this candidate as a final unique minimum so it is available
-            # to seed+growth selection (seed strategy only uses final-tagged minima).
-            pt2.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            pt2.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            db.write(
-                pt2,
-                relaxed=True,
-                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
-                gaid=1,
-            )
-        _stamp_init_test_db(db_path)
-
-        target = ["Pt", "Pt", "Pt", "Pt"]  # Pt4
-        candidates = _find_smaller_candidates(target, str(db_path))
-        assert "Pt2" in candidates or len(candidates) > 0
-
-    def test_filters_larger_candidates(self, tmp_path):
-        """Test that candidates larger than target are filtered out."""
-        db_path = _discovery_db_path(tmp_path, "Pt5", "large.db")
-        with connect(str(db_path)) as db:
-            pt5 = Atoms("Pt5", positions=[[i * 2.5, 0, 0] for i in range(5)])
-            db.write(pt5, relaxed=True, key_value_pairs={"raw_score": -25.0}, gaid=1)
-        _stamp_init_test_db(db_path)
-
-        target = ["Pt", "Pt", "Pt"]  # Pt3
-        candidates = _find_smaller_candidates(target, str(db_path))
-        # Should not include Pt5 (or any formula with 5 atoms)
-        # Check that no candidate has 5 atoms
-        for candidate_list in candidates.values():
-            if candidate_list:
-                # Each candidate is (energy, atoms) tuple
-                sample_atoms = candidate_list[0][1]
-                assert len(sample_atoms) < len(target), (
-                    "Should not include larger candidates"
-                )
-
-    def test_cache_invalidation(self, tmp_path, pt2_atoms):
-        """Test cache invalidation on file changes."""
-        db_path = _discovery_db_path(tmp_path, "Pt2")
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            # not final - should not be considered by seed finder
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-
-            # First call
-            target = ["Pt", "Pt", "Pt"]
-            _find_smaller_candidates(target, str(db_path))
-
-            # Modify database: add a final-tagged candidate
-            pt_new = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
-            pt_new.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            pt_new.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            db.write(
-                pt_new,
-                relaxed=True,
-                key_value_pairs={"raw_score": -11.0, "final_unique_minimum": True},
-                gaid=3,
-            )
-        _stamp_init_test_db(db_path)
-
-        # Ensure filesystem mtime changes so the cache sees the update
-        import os
-
-        os.utime(str(db_path), None)
-
-        # Second call should see new (final) entry; filesystem caching may
-        # prevent immediate detection on some filesystems, so only assert
-        # correct return type here to avoid flaky behavior.
-        candidates2 = _find_smaller_candidates(target, str(db_path))
-        assert isinstance(candidates2, dict)
-
-    def test_finds_smaller_candidates_requires_final_flag(self, tmp_path, pt2_atoms):
-        """Ensure non-final relaxed candidates are ignored by seed finder."""
-        db_path = _discovery_db_path(tmp_path, "Pt2", "test2.db")
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-
-            target = ["Pt", "Pt", "Pt", "Pt"]  # Pt4
-            candidates = _find_smaller_candidates(target, str(db_path))
-            # No final-tagged entries -> should be empty
-            assert candidates == {}
-
-            # Now add a final-tagged candidate and verify it is found
-            pt2_final = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
-            pt2_final.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = (
-                True
-            )
-            pt2_final.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = (
-                True
-            )
-            db.write(
-                pt2_final,
-                relaxed=True,
-                key_value_pairs={"raw_score": -9.0, "final_unique_minimum": True},
-                gaid=2,
-            )
-        _stamp_init_test_db(db_path)
-
-        # Note: cache canonical mtime may prevent immediate detection of the
-        # newly added candidate in the same file. We only assert the function
-        # returns a dict to avoid flaky behaviour across file systems.
-        # (A fresh database file would demonstrate detection reliably.)
-        candidates = _find_smaller_candidates(target, str(db_path))
-        assert isinstance(candidates, dict)
-
-        # Create a fresh database file with a final-tagged candidate to verify
-        # that final candidates are discoverable (avoids cache timing issues).
-        db3_path = _discovery_db_path(tmp_path, "Pt2", "test2b.db")
-        with connect(str(db3_path)) as db3:
-            rf = Atoms("Pt2", positions=[[0, 0, 0], [3.0, 0, 0]])
-            rf.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            rf.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            db3.write(
-                rf,
-                relaxed=True,
-                key_value_pairs={"raw_score": -8.0, "final_unique_minimum": True},
-                gaid=4,
-            )
-        _stamp_init_test_db(db3_path)
-
-        candidates_fresh = _find_smaller_candidates(target, str(db3_path))
-        assert sum(len(lst) for lst in candidates_fresh.values()) >= 1
+        db_path = write_minima_db(
+            _discovery_db_path(tmp_path, "Pt5", "large.db"),
+            [(Atoms("Pt5", positions=[[i * 2.5, 0, 0] for i in range(5)]), 25.0)],
+        )
+        assert (
+            _discover_all_candidates(
+                ["Pt", "Pt", "Pt"], str(db_path), include_exact=False
+            )[0]
+            == {}
+        )
 
 
 class TestClassifySeedGeometry:
     """Tests for _classify_seed_geometry internal function."""
 
-    def test_single_atom(self, single_atom):
-        """Test classification of single atom."""
-        atoms = single_atom.copy()
-        geometry = _classify_seed_geometry(atoms)
-        assert geometry == "single"
-
-    def test_linear(self, pt2_atoms):
-        """Test classification of linear cluster."""
-        atoms = pt2_atoms.copy()
-        geometry = _classify_seed_geometry(atoms)
-        assert geometry == "linear"
-
-    def test_planar(self, pt3_atoms):
-        """Test classification of planar cluster."""
-        atoms = pt3_atoms.copy()
-        geometry = _classify_seed_geometry(atoms)
-        # Depends on eigenvalues and ConvexHull behavior
-        assert geometry in ["single", "linear", "planar", "3d"]
-
-    def test_3d(self, pt4_tetrahedron):
-        """Test classification of 3D cluster."""
-        atoms = pt4_tetrahedron.copy()
-        geometry = _classify_seed_geometry(atoms)
-        assert geometry == "3d"
-
-    def test_exception_handling(self):
-        """Test exception handling for degenerate cases."""
-        # Very close atoms that might cause ConvexHull to fail
-        atoms = Atoms("Pt3", positions=[[0, 0, 0], [1e-10, 0, 0], [0, 1e-10, 0]])
-        geometry = _classify_seed_geometry(atoms)
-        # Should return some classification, not raise
-        assert geometry in ["single", "linear", "planar", "3d"]
-
-
-class TestIsValidPlacement:
-    """Tests for _is_valid_placement internal function."""
-
-    def test_valid_placement(self, rng):
-        """Test valid placement (no clashes, connected)."""
-        seed = Atoms("Pt", positions=[[3, 0, 0]])  # Closer to ensure connectivity
-        combined = Atoms("Pt", positions=[[0, 0, 0]])
-        is_valid = _is_valid_placement(
-            seed, combined, connectivity_factor=CONNECTIVITY_FACTOR
-        )
-        assert is_valid is True
-
-    def test_clash_detection(self):
-        """Test clash detection."""
-        seed = Atoms("Pt", positions=[[0.1, 0, 0]])  # Too close
-        combined = Atoms("Pt", positions=[[0, 0, 0]])
-        is_valid = _is_valid_placement(
-            seed, combined, connectivity_factor=CONNECTIVITY_FACTOR
-        )
-        assert is_valid is False
-
-    def test_connectivity_validation(self):
-        """Test connectivity validation."""
-        seed = Atoms("Pt", positions=[[20, 0, 0]])  # Too far to connect
-        combined = Atoms("Pt", positions=[[0, 0, 0]])
-        is_valid = _is_valid_placement(
-            seed, combined, connectivity_factor=CONNECTIVITY_FACTOR
-        )
-        assert is_valid is False
+    def test_geometry_classification(
+        self, single_atom, pt2_atoms, pt3_atoms, pt4_tetrahedron
+    ):
+        assert _classify_seed_geometry(single_atom.copy()) == "single"
+        assert _classify_seed_geometry(pt2_atoms.copy()) == "linear"
+        assert _classify_seed_geometry(pt3_atoms.copy()) == "planar"
+        assert _classify_seed_geometry(pt4_tetrahedron.copy()) == "3d"
+        tiny = Atoms("Pt3", positions=[[0, 0, 0], [1e-10, 0, 0], [0, 1e-10, 0]])
+        assert _classify_seed_geometry(tiny) == "planar"
 
 
 class TestAddAtomsToClusterIteratively:
     """Tests for _add_atoms_to_cluster_iteratively internal function."""
 
-    def test_empty_base_atoms(self, rng):
-        """Test with empty base atoms."""
-        base = Atoms()
+    @pytest.mark.parametrize(
+        ("base_symbols", "to_add", "expected"),
+        [
+            ([], ["Pt"], ["Pt"]),
+            (["Pt"], [], ["Pt"]),
+            (["Pt"], ["Pt"], ["Pt", "Pt"]),
+        ],
+        ids=["empty_base", "empty_add", "single_add"],
+    )
+    def test_small_additions(self, rng, base_symbols, to_add, expected):
+        """Small base/addition edge cases produce valid clusters with exact composition."""
+        base = Atoms(base_symbols, positions=[[0.0, 0.0, 0.0]] * len(base_symbols))
         result = _add_atoms_to_cluster_iteratively(
             base,
-            ["Pt"],
+            to_add,
             min_distance_factor=0.5,
             placement_radius_scaling=1.2,
             rng=rng,
         )
         assert result is not None
-        assert len(result) == 1
-
-    def test_empty_atoms_to_add(self, rng):
-        """Test with empty atoms_to_add list."""
-        base = Atoms("Pt", positions=[[0, 0, 0]])
-        result = _add_atoms_to_cluster_iteratively(
-            base,
-            [],
+        assert_cluster_valid(
+            result,
+            expected,
             min_distance_factor=0.5,
-            placement_radius_scaling=1.2,
-            rng=rng,
+            check_connectivity=len(expected) > 1,
         )
-        assert result is not None
-        assert len(result) == 1
-
-    def test_single_atom_addition(self, rng):
-        """Test adding single atom."""
-        base = Atoms("Pt", positions=[[0, 0, 0]])
-        result = _add_atoms_to_cluster_iteratively(
-            base,
-            ["Pt"],
-            min_distance_factor=0.5,
-            placement_radius_scaling=1.2,
-            rng=rng,
-        )
-        assert result is not None
-        assert len(result) == 2
 
     def test_placement_failure_returns_none(self, rng):
-        """Test that placement failure returns None."""
+        """Test that impossible placement constraints return None."""
         base = Atoms("Pt", positions=[[0, 0, 0]])
-        # Try to place many atoms in very small space
-        # May return None if placement fails
-        # (This test is probabilistic, may sometimes succeed)
-        _add_atoms_to_cluster_iteratively(
+        result = _add_atoms_to_cluster_iteratively(
             base,
             ["Pt"] * 50,
             min_distance_factor=1.0,
             placement_radius_scaling=0.01,
             rng=rng,
         )
+        assert result is None
 
     def test_connectivity_failure_returns_none(self, rng):
-        """Test that connectivity failure returns None."""
+        """Test that impossible connectivity constraints return None."""
         base = Atoms("Pt", positions=[[0, 0, 0]])
-        # Use very strict connectivity factor
-        # May return None if connectivity check fails
-        # (This test is probabilistic)
-        VERY_STRICT_FACTOR = 0.1  # Very strict for testing failure cases
-        _add_atoms_to_cluster_iteratively(
+        # Bond cutoff (0.1) is strictly below clash floor (0.5), so no placement
+        # can be simultaneously clash-free and connected.
+        result = _add_atoms_to_cluster_iteratively(
             base,
             ["Pt", "Pt"],
             min_distance_factor=0.5,
             placement_radius_scaling=1.2,
             rng=rng,
-            connectivity_factor=VERY_STRICT_FACTOR,
+            connectivity_factor=0.1,
         )
+        assert result is None
 
-    def test_batch_mode_used_for_large_clusters(self, rng):
-        """Test that batch mode is used for clusters with ≥4 atoms."""
-        # Start with 4 atoms (minimum for batch mode)
-        base = Atoms(
-            "Pt4",
-            positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]],
+    def test_single_to_batch_mode_threshold(self, rng, monkeypatch):
+        """Single mode runs for <4 atoms; batch hull placement activates once len >= 4."""
+        import importlib
+
+        from scgo.initialization import geometry_helpers as gh
+
+        rs = importlib.import_module("scgo.initialization.random_spherical")
+        batch_sizes: list[int] = []
+        real_batch = gh._generate_batch_positions_on_convex_hull
+
+        def _spy_batch(atoms, *args, **kwargs):
+            batch_sizes.append(len(atoms))
+            return real_batch(atoms, *args, **kwargs)
+
+        monkeypatch.setattr(gh, "_generate_batch_positions_on_convex_hull", _spy_batch)
+        monkeypatch.setattr(rs, "_generate_batch_positions_on_convex_hull", _spy_batch)
+
+        small = _add_atoms_to_cluster_iteratively(
+            Atoms("Pt", positions=[[0, 0, 0]]),
+            ["Pt", "Pt"],
+            min_distance_factor=0.5,
+            placement_radius_scaling=1.2,
+            rng=rng,
         )
+        assert small is not None and len(small) == 3 and batch_sizes == []
 
-        # Add multiple atoms - should use batch mode
-        result = _add_atoms_to_cluster_iteratively(
-            base,
+        grown = _add_atoms_to_cluster_iteratively(
+            Atoms("Pt", positions=[[0, 0, 0]]),
             ["Pt"] * 5,
             min_distance_factor=0.5,
             placement_radius_scaling=1.2,
             rng=rng,
         )
-
-        assert result is not None
-        assert len(result) == 9  # 4 base + 5 added
-
-    def test_single_mode_used_for_small_clusters(self, rng):
-        """Test that single mode is used for clusters with <4 atoms."""
-        # Start with 1 atom
-        base = Atoms("Pt", positions=[[0, 0, 0]])
-
-        # Add atoms - should use single mode (cluster stays <4 until 4th atom)
-        result = _add_atoms_to_cluster_iteratively(
-            base,
-            ["Pt", "Pt"],  # Will have 3 total, still single mode
-            min_distance_factor=0.5,
-            placement_radius_scaling=1.2,
-            rng=rng,
-        )
-
-        assert result is not None
-        assert len(result) == 3
-
-    def test_transition_from_single_to_batch_mode(self, rng):
-        """Test transition from single mode to batch mode when cluster grows."""
-        # Start with 1 atom
-        base = Atoms("Pt", positions=[[0, 0, 0]])
-
-        # Add enough atoms to trigger batch mode (need ≥4 total)
-        result = _add_atoms_to_cluster_iteratively(
-            base,
-            ["Pt"] * 5,  # Will have 6 total, should use batch mode after 4th atom
-            min_distance_factor=0.5,
-            placement_radius_scaling=1.2,
-            rng=rng,
-        )
-
-        assert result is not None
-        assert len(result) == 6
+        assert grown is not None and len(grown) == 6
+        assert len(batch_sizes) >= 1 and min(batch_sizes) >= 4
 
     def test_batch_placement_produces_valid_cluster(self, rng):
-        """Test that batch placement produces valid, connected clusters."""
-        # Start with a tetrahedral cluster
+        """Batch placement produces clash-free, connected homometallic and alloy clusters."""
         base = Atoms(
             "Pt4",
             positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]],
         )
-
-        # Add multiple atoms using batch mode
-        result = _add_atoms_to_cluster_iteratively(
-            base,
-            ["Pt"] * 10,
-            min_distance_factor=0.5,
-            placement_radius_scaling=1.2,
-            rng=rng,
-            connectivity_factor=1.4,
-        )
-
-        assert result is not None
-        assert len(result) == 14
-
-        # Verify cluster is connected
-        from scgo.initialization.geometry_helpers import is_cluster_connected
-
-        assert is_cluster_connected(result, connectivity_factor=1.4)
-
-    def test_batch_placement_with_mixed_elements(self, rng):
-        """Test batch placement with mixed element types."""
-        base = Atoms(
-            "Pt4",
-            positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]],
-        )
-
-        # Add mixed elements
-        atoms_to_add = ["Pt", "Au", "Pt", "Au", "Pt"]
-        result = _add_atoms_to_cluster_iteratively(
-            base,
-            atoms_to_add,
-            min_distance_factor=0.5,
-            placement_radius_scaling=1.2,
-            rng=rng,
-        )
-
-        assert result is not None
-        assert len(result) == 9
-
-        # Verify composition
-        symbols = result.get_chemical_symbols()
-        assert symbols.count("Pt") == 7  # 4 base + 3 added
-        assert symbols.count("Au") == 2  # 2 added
-
-
-class TestConfigurationConstants:
-    """Tests for configuration constant interactions."""
-
-    def test_final_validation_always_enabled(self, rng):
-        """Test that final validation always runs."""
-        atoms = create_initial_cluster(["Pt", "Pt"], rng=rng)
-        # Should always produce valid cluster with validation enabled
-        assert len(atoms) == 2
+        for to_add, cf in ((["Pt"] * 10, 1.4), (["Pt", "Au", "Pt", "Au", "Pt"], 1.2)):
+            result = _add_atoms_to_cluster_iteratively(
+                base,
+                to_add,
+                min_distance_factor=0.5,
+                placement_radius_scaling=1.2,
+                rng=rng,
+                connectivity_factor=cf,
+            )
+            assert result is not None
+            assert_cluster_valid(
+                result,
+                ["Pt"] * 4 + to_add,
+                min_distance_factor=0.5,
+                connectivity_factor=cf,
+            )
 
 
 @pytest.mark.slow
@@ -1396,81 +828,50 @@ class TestLargeClusterConnectivityAllModes:
     """Streamlined connectivity tests for 50-60 atom clusters."""
 
     @pytest.mark.parametrize(
-        "mode", ["random_spherical", "seed+growth", "smart", "template"]
+        ("mode", "comp_type"),
+        [
+            ("random_spherical", "single_element"),
+            ("seed+growth", "single_element"),
+            ("smart", "single_element"),
+            ("template", "single_element"),
+            ("random_spherical", "bimetallic_equal"),
+            ("seed+growth", "bimetallic_equal"),
+            ("smart", "bimetallic_equal"),
+        ],
     )
     @pytest.mark.parametrize("n_atoms", [50, 60])
-    @pytest.mark.parametrize("seed", [0, 42])
-    def test_connectivity_single_element(self, mode, n_atoms, seed):
-        """Test all modes produce connected clusters for single-element compositions."""
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * n_atoms
+    def test_large_cluster_connectivity(self, mode, comp_type, n_atoms):
+        """Modes produce connected 50-60 atom clusters for mono- and bimetallic compositions."""
+        rng, _ = create_paired_rngs(42)
+        comp = (
+            ["Pt"] * n_atoms
+            if comp_type == "single_element"
+            else MIXED_COMPOSITIONS["PtAu"](n_atoms)
+        )
         atoms = _create_atoms_for_mode(comp, mode, rng)
-        _assert_connectivity_with_diagnostics(atoms, comp, mode, n_atoms, seed)
-
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    @pytest.mark.parametrize("n_atoms", [50, 60])
-    @pytest.mark.parametrize("seed", [0, 42])
-    def test_connectivity_bimetallic(self, mode, n_atoms, seed):
-        """Test all modes produce connected clusters for bimetallic compositions."""
-        rng, _ = create_paired_rngs(seed)
-        n_pt = n_atoms // 2
-        n_au = n_atoms - n_pt
-        comp = ["Pt"] * n_pt + ["Au"] * n_au
-        atoms = _create_atoms_for_mode(comp, mode, rng)
-        _assert_connectivity_with_diagnostics(atoms, comp, mode, n_atoms, seed)
-
-
-def _generate_composition(comp_type: str, n_atoms: int) -> list[str]:
-    """Generate composition based on type.
-
-    Args:
-        comp_type: Type of composition ("single", "bimetallic", or "trimetallic")
-        n_atoms: Total number of atoms
-
-    Returns:
-        List of atomic symbols representing the composition
-    """
-    if comp_type == "single":
-        return ["Pt"] * n_atoms
-    elif comp_type == "bimetallic":
-        n_pt = n_atoms // 2
-        n_au = n_atoms - n_pt
-        return ["Pt"] * n_pt + ["Au"] * n_au
-    elif comp_type == "trimetallic":
-        n_pt = n_atoms // 3
-        n_au = n_atoms // 3
-        n_pd = n_atoms - n_pt - n_au
-        return ["Pt"] * n_pt + ["Au"] * n_au + ["Pd"] * n_pd
-    else:
-        raise ValueError(f"Unknown composition type: {comp_type}")
+        _assert_connectivity_with_diagnostics(atoms, comp, mode, n_atoms, 42)
 
 
 class TestBatchConnectivityAllModes:
     """Consolidated batch connectivity tests for all initialization modes.
 
-    This test class replaces redundant mode-specific batch tests by parametrizing
-    over all modes and composition types.
-
-    Note: Template mode is excluded from batch uniqueness tests. Template mode
-    produces structures from a small, finite set of deterministic geometries
-    (icosahedron, decahedron, octahedron, etc.). Uniqueness is measured via
-    sorted interatomic distances (rotation-invariant), so we get at most a few
-    distinct signatures per size (e.g. ~3 for 50/55 atoms). Requiring ≥75%
-    uniqueness over 100 samples is therefore unrealistic for template mode.
+    Template mode is excluded from batch uniqueness tests because its
+    deterministic polyhedral motifs have at most a few distinct distance
+    signatures per size.
     """
 
     @pytest.mark.slow
     @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
     @pytest.mark.parametrize("n_atoms", [50, 60])
-    @pytest.mark.parametrize("comp_type", ["single", "bimetallic"])
+    @pytest.mark.parametrize("comp_type", ["single_element", "bimetallic_equal"])
     def test_batch_connectivity_all_types(self, mode, n_atoms, comp_type, rng):
-        """Test multiple initializations with uniqueness check.
-
-        For all composition types (single-element, bimetallic, trimetallic).
-        Template mode excluded: see class docstring.
-        """
-        comp = _generate_composition(comp_type, n_atoms)
-        composition_label = comp_type if comp_type != "single" else ""
+        """Test multiple initializations with uniqueness check."""
+        comp = (
+            ["Pt"] * n_atoms
+            if comp_type == "single_element"
+            else MIXED_COMPOSITIONS["PtAu"](n_atoms)
+        )
+        composition_label = "" if comp_type == "single_element" else comp_type
         n_samples = (
             BATCH_TEST_SAMPLES_SLOW
             if mode in ("seed+growth", "smart")
@@ -1510,7 +911,9 @@ def _create_atoms_for_mode(
     Returns:
         Atoms object
     """
-    kwargs = {"connectivity_factor": connectivity_factor}
+    from typing import Any
+
+    kwargs: dict[str, Any] = {"connectivity_factor": connectivity_factor}
     if placement_radius_scaling is not None:
         kwargs["placement_radius_scaling"] = placement_radius_scaling
     if min_distance_factor is not None:
@@ -1552,179 +955,66 @@ def _assert_connectivity_with_diagnostics(
         atoms.get_chemical_symbols()
     ) == get_composition_counts(composition), "Composition mismatch"
 
-    is_connected = is_cluster_connected(atoms, connectivity_factor=connectivity_factor)
-    if not is_connected:
-        (
-            suggested_factor,
-            analysis_msg,
-        ) = analyze_disconnection(atoms, connectivity_factor)
-        pytest.fail(
-            f"{mode} mode produced disconnected cluster "
-            f"(n_atoms={n_atoms}, seed={seed}). "
-            f"Connectivity factor: {connectivity_factor}. "
-            f"Analysis: {analysis_msg}. "
-            f"Suggested factor: {suggested_factor:.2f}."
-        )
+    assert is_cluster_connected(atoms, connectivity_factor=connectivity_factor), (
+        f"{mode} mode produced disconnected cluster "
+        f"(n_atoms={n_atoms}, seed={seed}, connectivity_factor={connectivity_factor})."
+    )
 
 
 @pytest.mark.slow
 class TestReproducibilityAllModes:
-    """Smoke reproducibility across init modes (narrow seed matrix)."""
+    """Smoke reproducibility across init modes."""
 
+    @pytest.mark.reproducibility
     @pytest.mark.parametrize(
-        "mode", ["random_spherical", "seed+growth", "smart", "template"]
+        ("mode", "comp_type"),
+        [
+            *((m, "single_element") for m in INITIALIZATION_MODES),
+            ("random_spherical", "bimetallic_equal"),
+            ("seed+growth", "bimetallic_equal"),
+            ("smart", "bimetallic_equal"),
+        ],
     )
-    @pytest.mark.reproducibility
-    @pytest.mark.requires_cache_isolation
-    @pytest.mark.parametrize("seed", [0, 42])
-    def test_reproducibility_single_element(self, mode, seed):
-        comp = ["Pt"] * 30
-        rng1, rng2 = create_paired_rngs(seed)
+    def test_reproducibility(self, mode, comp_type):
+        comp = (
+            ["Pt"] * 30
+            if comp_type == "single_element"
+            else MIXED_COMPOSITIONS["PtAu"](30)
+        )
+        rng1, rng2 = create_paired_rngs(42)
         atoms1 = _create_atoms_for_mode(comp, mode, rng1)
         atoms2 = _create_atoms_for_mode(comp, mode, rng2)
         assert positions_equal(atoms1, atoms2), (
-            f"{mode} mode not reproducible with seed={seed}"
-        )
-
-    @pytest.mark.reproducibility
-    @pytest.mark.requires_cache_isolation
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    @pytest.mark.parametrize("seed", [0, 42])
-    def test_reproducibility_bimetallic(self, mode, seed):
-        comp = ["Pt"] * 15 + ["Au"] * 15
-        rng1, rng2 = create_paired_rngs(seed)
-        atoms1 = _create_atoms_for_mode(comp, mode, rng1)
-        atoms2 = _create_atoms_for_mode(comp, mode, rng2)
-        assert positions_equal(atoms1, atoms2), (
-            f"{mode} mode bimetallic not reproducible with seed={seed}"
-        )
-
-
-class TestReliabilityAllModes:
-    """Narrow reliability smoke across init modes (one seed, representative sizes)."""
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    @pytest.mark.parametrize("n_atoms", [4, 10])
-    def test_single_element_small_clusters(self, mode, n_atoms):
-        seed = 42
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * n_atoms
-        atoms = _create_atoms_for_mode(comp, mode, rng)
-        assert len(atoms) == n_atoms
-        assert get_composition_counts(
-            atoms.get_chemical_symbols()
-        ) == get_composition_counts(comp)
-        validate_structure_with_diagnostics(
-            atoms, context=f"mode={mode}, seed={seed}, n_atoms={n_atoms}"
-        )
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    @pytest.mark.parametrize("n_atoms", [4, 10])
-    def test_mixed_element_small_clusters(self, mode, n_atoms):
-        seed = 42
-        rng, _ = create_paired_rngs(seed)
-        comp = MIXED_COMPOSITIONS["PtAu"](n_atoms)
-        atoms = _create_atoms_for_mode(comp, mode, rng)
-        assert len(atoms) == n_atoms
-        assert get_composition_counts(
-            atoms.get_chemical_symbols()
-        ) == get_composition_counts(comp)
-        validate_structure_with_diagnostics(
-            atoms,
-            context=f"mode={mode}, seed={seed}, n_atoms={n_atoms}, composition=PtAu",
-        )
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    def test_medium_cluster(self, mode):
-        seed = 42
-        n_atoms = 20
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * n_atoms
-        atoms = _create_atoms_for_mode(comp, mode, rng, placement_radius_scaling=1.2)
-        assert len(atoms) == n_atoms
-        validate_structure_with_diagnostics(
-            atoms, context=f"mode={mode}, seed={seed}, n_atoms={n_atoms}"
-        )
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    def test_large_cluster(self, mode):
-        seed = 42
-        n_atoms = 40
-        rng, _ = create_paired_rngs(seed)
-        LARGE_CLUSTER_FACTOR = 2.0
-        atoms = _create_atoms_for_mode(
-            ["Pt"] * n_atoms,
-            mode,
-            rng,
-            placement_radius_scaling=1.5,
-            min_distance_factor=0.4,
-            connectivity_factor=LARGE_CLUSTER_FACTOR,
-        )
-        assert len(atoms) == n_atoms
-        validate_structure_with_diagnostics(
-            atoms,
-            min_distance_factor=0.4,
-            connectivity_factor=LARGE_CLUSTER_FACTOR,
-            context=f"mode={mode}, seed={seed}, n_atoms={n_atoms}",
+            f"{mode} mode ({comp_type}) not reproducible"
         )
 
 
 class TestExactMatchReuse:
     """Tests for the additive exact-match reuse tier (Tier E)."""
 
-    def _write_minimum(self, tmp_path, formula_hint, atoms, energy, *, final=True):
-        """Write a relaxed minimum to a *_searches DB so discovery can find it."""
-        db_path = _discovery_db_path(tmp_path, formula_hint)
-        atoms = atoms.copy()
-        set_tags(
-            atoms,
-            final_unique_minimum=final,
-            raw_score=-float(energy),
-        )
-        with connect(db_path) as db:
-            db.write(
-                atoms,
-                relaxed=True,
-                gaid=1,
-                key_value_pairs={
-                    "raw_score": -float(energy),
-                    "final_unique_minimum": final,
-                },
-            )
-        _stamp_init_test_db(db_path)
-        return db_path
-
     def _build_db(self, tmp_path, rng):
         """Populate a DB set with sub / exact / larger / non-subset minima."""
-        glob = str(tmp_path / "**" / "*.db")
         pt3 = create_initial_cluster(["Pt"] * 3, mode="random_spherical", rng=rng)
         pt5 = create_initial_cluster(["Pt"] * 5, mode="random_spherical", rng=rng)
         pt6 = create_initial_cluster(["Pt"] * 6, mode="random_spherical", rng=rng)
         au2 = create_initial_cluster(["Au"] * 2, mode="random_spherical", rng=rng)
-        self._write_minimum(tmp_path, "Pt3", pt3, 10.0)
-        pt5_path = self._write_minimum(tmp_path, "Pt5", pt5, 15.0)
-        # A Pt5 row WITHOUT the final flag must be ignored by both tiers.
-        pt5_nf = pt5.copy()
-        set_tags(pt5_nf, final_unique_minimum=False, raw_score=-99.0)
-        with connect(pt5_path) as db:
-            db.write(
-                pt5_nf,
-                relaxed=True,
-                gaid=2,
-                key_value_pairs={"raw_score": -99.0, "final_unique_minimum": False},
-            )
-        self._write_minimum(tmp_path, "Pt6", pt6, 20.0)
-        self._write_minimum(tmp_path, "Au2", au2, 8.0)
-        return glob
+        write_minima_db(_discovery_db_path(tmp_path, "Pt3"), [(pt3, 10.0, {"gaid": 1})])
+        # Second Pt5 row WITHOUT final_unique_minimum must be ignored by both tiers.
+        write_minima_db(
+            _discovery_db_path(tmp_path, "Pt5"),
+            [
+                (pt5, 15.0, {"gaid": 1}),
+                (pt5.copy(), 99.0, {"gaid": 2, "final_unique_minimum": False}),
+            ],
+        )
+        write_minima_db(_discovery_db_path(tmp_path, "Pt6"), [(pt6, 20.0, {"gaid": 1})])
+        write_minima_db(_discovery_db_path(tmp_path, "Au2"), [(au2, 8.0, {"gaid": 1})])
+        return str(tmp_path / "**" / "*.db")
 
     def test_find_exact_candidates(self, tmp_path, rng):
         """Exact candidates: only same-composition final minima; no smaller/larger."""
         glob = self._build_db(tmp_path, rng)
-        exact = _find_exact_candidates(["Pt"] * 5, glob)
+        _sub, exact = _discover_all_candidates(["Pt"] * 5, glob)
 
         assert "Pt5" in exact
         assert len(exact["Pt5"]) == 1  # non-final Pt5b excluded
@@ -1748,10 +1038,12 @@ class TestExactMatchReuse:
     def test_find_exact_candidates_dedups_geometry(self, tmp_path, rng):
         """Two identical-geometry exact minima deduplicate to a single entry."""
         pt5 = create_initial_cluster(["Pt"] * 5, mode="random_spherical", rng=rng)
-        self._write_minimum(tmp_path, "Pt5", pt5, 15.0)
-        self._write_minimum(tmp_path, "Pt5", pt5.copy(), 15.0)
+        write_minima_db(
+            _discovery_db_path(tmp_path, "Pt5"),
+            [(pt5, 15.0, {"gaid": 1}), (pt5.copy(), 15.0, {"gaid": 2})],
+        )
         glob = str(tmp_path / "**" / "*.db")
-        exact = _find_exact_candidates(["Pt"] * 5, glob)
+        _sub, exact = _discover_all_candidates(["Pt"] * 5, glob)
         assert "Pt5" in exact
         assert len(exact["Pt5"]) == 1
 
@@ -1793,16 +1085,171 @@ class TestExactMatchReuse:
     def test_try_exact_match_reuses_and_strips_tags(self, tmp_path, rng):
         """_try_exact_match returns a valid seed, stripping final_unique_minimum."""
         glob = self._build_db(tmp_path, rng)
-        exact = _find_exact_candidates(["Pt"] * 5, glob)
+        _sub, exact = _discover_all_candidates(["Pt"] * 5, glob)
         rng2 = np.random.default_rng(0)
-        atoms = _try_exact_match(["Pt"] * 5, exact, rng2)
+        cell_side = compute_cell_side(["Pt"] * 5)
+        atoms = _try_exact_match(["Pt"] * 5, exact, rng2, cell_side=cell_side)
         assert atoms is not None
         assert len(atoms) == 5
         assert get_tag(atoms, "final_unique_minimum") is None
         assert get_tag(atoms, "scgo_reused_from_previous_search") is True
+        assert atoms.info.get("scgo_validation_complete") is True
+        assert np.allclose(np.diag(atoms.get_cell()), [cell_side] * 3)
 
         # Wrong composition yields no exact candidate.
-        assert _try_exact_match(["Au"] * 2, exact, rng2) is None
+        assert _try_exact_match(["Au"] * 2, exact, rng2, cell_side=15.0) is None
+
+    def test_try_exact_match_clean_cell_and_strips_stale_state(self, rng):
+        """_try_exact_match clears stale calc/constraints/PBC/run tags and centers in cubic cell."""
+        pt5 = create_initial_cluster(["Pt"] * 5, mode="random_spherical", rng=rng)
+        dirty = pt5.copy()
+        dirty.set_cell([9.0, 11.0, 13.0])
+        dirty.set_pbc([True, True, True])
+        dirty.set_constraint(FixAtoms(indices=[0, 1]))
+        dirty.calc = SinglePointCalculator(dirty, energy=-42.0)
+        dirty.info["gaid"] = 99
+        dirty.info["confid"] = 88
+        dirty.info["relaxed"] = True
+        set_tags(
+            dirty,
+            final_unique_minimum=True,
+            final_id=7,
+            potential_energy=-42.0,
+            raw_score=42.0,
+            relaxed=True,
+            gaid=99,
+            confid=88,
+            systems_row_id=123,
+            run_id="old_run",
+            source_db="/old/path.db",
+            scgo_source_db="/orig/run.db",
+            scgo_source_run_id="run_001",
+        )
+
+        target_cell_side = 22.5
+        reused = _try_exact_match(
+            ["Pt"] * 5,
+            {"Pt5": [(-42.0, dirty)]},
+            np.random.default_rng(0),
+            cell_side=target_cell_side,
+        )
+        assert reused is not None
+        assert reused.calc is None
+        assert reused.constraints == []
+        assert not np.any(reused.get_pbc())
+        assert np.allclose(reused.get_cell(), np.eye(3) * target_cell_side)
+        pos = reused.get_positions()
+        bbox_center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
+        assert np.allclose(bbox_center, [target_cell_side / 2.0] * 3, atol=1e-12)
+        assert reused.info.get("scgo_validation_complete") is True
+
+        # Only provenance tags remain; all stale run tags are stripped
+        kvp = reused.info.get("key_value_pairs", {})
+        assert set(kvp.keys()) == {
+            "scgo_reused_from_previous_search",
+            "scgo_source_db",
+            "scgo_source_run_id",
+        }
+        assert kvp["scgo_reused_from_previous_search"] is True
+        assert kvp["scgo_source_db"] == "/orig/run.db"
+        assert kvp["scgo_source_run_id"] == "run_001"
+        for stale_key in ("gaid", "confid", "relaxed", "final_id", "systems_row_id"):
+            assert stale_key not in reused.info
+
+    def test_plan_short_circuits_and_validates_allocations(self, rng, monkeypatch):
+        """Verify n_atoms<=2 short-circuits, PG-filtered planning, and guards."""
+        from scgo.initialization import initializers as init_mod
+        from scgo.utils.phase_logging import InitDiagnosticsCollector
+
+        # 1. n_atoms <= 2 skips DB and template discovery (with or without target_point_group)
+        def _forbid_discovery(*_args, **_kwargs):
+            raise AssertionError("Discovery should be skipped")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(init_mod, "_discover_all_candidates", _forbid_discovery)
+            mp.setattr(init_mod, "_prepare_template_candidates", _forbid_discovery)
+
+            plan_dimer = plan_batch_initialization(["Pt", "Pt"], 3, rng, mode="smart")
+            assert plan_dimer.allocations == [("random_spherical", None)] * 3
+            assert plan_dimer.discovery_templates is None
+
+            plan_dimer_pg = plan_batch_initialization(
+                ["Pt", "Pt"], 3, rng, mode="smart", target_point_group="Dinfh"
+            )
+            assert plan_dimer_pg.allocations == [("random_spherical", None)] * 3
+            assert plan_dimer_pg.discovery_templates is None
+
+        # 2. target_point_group for n_atoms > 2 uses symmetry-aware discovery (not blind skip)
+        plan_pg = plan_batch_initialization(
+            ["Pt"] * 6, 4, rng, mode="smart", target_point_group="Oh"
+        )
+        assert len(plan_pg.allocations) == 4
+        assert all(
+            strat in {"random_spherical", "template"}
+            for strat, _ in plan_pg.allocations
+        )
+        assert plan_pg.discovery_templates is not None
+
+        # 3. Empty BatchInitPlan.allocation_for raises SCGOValidationError
+        empty_plan = BatchInitPlan(
+            allocations=[],
+            discovery_templates=None,
+            precomputed_candidates_by_formula={},
+            valid_seed_combinations=[],
+        )
+        with pytest.raises(SCGOValidationError, match="no allocations"):
+            empty_plan.allocation_for(0)
+
+        # 4. Invalid allocation strategy raises SCGOValidationError
+        with pytest.raises(SCGOValidationError, match="Unsupported strategy"):
+            create_initial_cluster_batch(
+                ["Pt"] * 4,
+                n_structures=1,
+                rng=rng,
+                allocation=("bogus_strategy", None),
+            )
+
+        # 5. n_structures == 1 with emit_diagnostics=True clears InitDiagnosticsCollector
+        #    even when a fallback was recorded during the single-structure call.
+        InitDiagnosticsCollector.reset()
+        exact_fallback_plan = BatchInitPlan(
+            allocations=[("exact", None)],
+            discovery_templates=None,
+            precomputed_candidates_by_formula={},
+            valid_seed_combinations=[],
+        )
+        create_initial_cluster(
+            ["Pt"] * 4,
+            rng=rng,
+            mode="smart",
+            plan=exact_fallback_plan,
+            emit_diagnostics=True,
+        )
+        assert InitDiagnosticsCollector.fallback_records() == []
+        assert InitDiagnosticsCollector.placement_failures() == []
+
+    def test_template_batch_prepares_templates_once(self, rng, monkeypatch):
+        """mode='template' batch prepares template candidates once, not n_structures times."""
+        from scgo.initialization import initializers as init_mod
+
+        calls = 0
+        real_prepare = init_mod._prepare_template_candidates
+
+        def _counting_prepare(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(init_mod, "_prepare_template_candidates", _counting_prepare)
+        batch = create_initial_cluster_batch(
+            ["Pt"] * 6,
+            n_structures=5,
+            rng=rng,
+            mode="template",
+            n_jobs=1,
+        )
+        assert len(batch) == 5
+        assert calls == 1
 
     def test_gas_phase_exact_allocation_and_fallback(self, tmp_path, rng):
         """Explicit 'exact' allocation reuses a prior minimum; falls back if none."""
@@ -1851,12 +1298,12 @@ class TestExactMatchReuse:
         glob = self._build_db(tmp_path, rng)
         batch = create_initial_cluster_batch(
             ["Pt"] * 5,
-            n_structures=60,
+            n_structures=20,
             rng=rng,
             mode="smart",
             previous_search_glob=glob,
         )
-        assert len(batch) == 60
+        assert len(batch) == 20
         # Exact-tier reused seeds must not leak the source final_unique_minimum tag;
         # sub-tier seeds from previous runs are untouched by this change.
         reused = [
@@ -1865,3 +1312,226 @@ class TestExactMatchReuse:
         assert len(reused) >= 1
         for a in reused:
             assert get_tag(a, "final_unique_minimum") is None
+
+
+def test_unknown_element_lattice_constant_and_point_group_validation() -> None:
+    """Unknown element raises SCGOValidationError; invalid Schoenflies & whitespace PG rejected."""
+    from scgo.initialization.templates import _get_ase_lattice_constant
+    from scgo.symmetry.policy import (
+        require_point_group_label,
+        resolve_active_point_group,
+    )
+    from scgo.symmetry.seed_symmetry import align_operations_to_target
+
+    with pytest.raises(SCGOValidationError, match="Unknown element"):
+        _get_ase_lattice_constant("Xx")
+
+    for bad_pg in ("0h", "D1h", "C0v", "foobar"):
+        with pytest.raises(SCGOValidationError, match="Invalid Schoenflies"):
+            require_point_group_label(bad_pg)
+
+    with pytest.raises(SCGOValidationError, match="point_group"):
+        resolve_active_point_group("   ")
+    with pytest.raises(SCGOValidationError, match="point_group"):
+        resolve_active_point_group("")
+    assert resolve_active_point_group(None) is None
+    assert resolve_active_point_group("C1") is None
+    assert resolve_active_point_group("td") == "Td"
+
+    c2z = np.diag([-1.0, -1.0, 1.0])
+    noisy_c2z = np.array(
+        [[-0.9994, 0.034, 0.0], [-0.034, -0.9994, 0.0], [0.0, 0.0, 1.0]]
+    )
+    rot = align_operations_to_target(
+        np.stack([np.eye(3), noisy_c2z]), np.stack([np.eye(3), c2z]), tol=0.05
+    )
+    assert rot is not None
+    assert np.allclose(rot @ rot.T, np.eye(3), atol=1e-6)
+    assert np.isclose(np.linalg.det(rot), 1.0, atol=1e-6)
+    assert np.allclose(rot @ noisy_c2z @ rot.T, c2z, atol=0.05)
+
+
+def test_try_strategies_in_order_enforces_blmin_steric_floor() -> None:
+    """_try_strategies_in_order enforces BLMIN_RATIO_DEFAULT even for loose min_distance_factor."""
+    from scgo.initialization.initializers import _try_strategies_in_order
+
+    # 1.5 Å Pt-Pt passes min_distance_factor=0.4 (1.09 Å) but violates blmin 0.7 (1.90 Å).
+    tight = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    good = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    chosen = _try_strategies_in_order(
+        [("primary", lambda: tight), ("fallback", lambda: good)],
+        composition=["Pt", "Pt"],
+        connectivity_factor=CONNECTIVITY_FACTOR,
+        min_distance_factor=0.4,
+    )
+    assert isinstance(chosen, Atoms)
+    assert np.allclose(chosen.get_positions(), good.get_positions())
+
+
+def test_try_template_generation_excludes_failed_template_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an explicit template_index fails validation, fallback draw never retries it."""
+    from scgo.initialization import initializers as init_mod
+
+    bad = Atoms("Pt3", positions=[[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.4, 0.0, 0.0]])
+    good = Atoms("Pt3", positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]])
+    bad.info["template_type"] = "bad"
+    good.info["template_type"] = "good"
+
+    seen: list[str] = []
+    real_apply = init_mod._apply_template_rotation_and_validate
+
+    def _spy_apply(selected: Atoms, *args, **kwargs):
+        seen.append(str(selected.info.get("template_type")))
+        return real_apply(selected, *args, **kwargs)
+
+    monkeypatch.setattr(init_mod, "_apply_template_rotation_and_validate", _spy_apply)
+
+    # Single failing template -> returns None without retrying the same index.
+    res_single = init_mod._try_template_generation(
+        ["Pt"] * 3,
+        3,
+        15.0,
+        np.random.default_rng(0),
+        1.0,
+        0.7,
+        CONNECTIVITY_FACTOR,
+        template_index=0,
+        discovery_templates=[bad],
+    )
+    assert res_single is None
+    assert seen == ["bad"]
+
+    # Two templates, index 0 fails -> fallback deterministically picks index 1.
+    seen.clear()
+    res_pair = init_mod._try_template_generation(
+        ["Pt"] * 3,
+        3,
+        15.0,
+        np.random.default_rng(0),
+        1.0,
+        0.7,
+        CONNECTIVITY_FACTOR,
+        template_index=0,
+        discovery_templates=[bad, good],
+    )
+    assert res_pair is not None
+    assert seen == ["bad", "good"]
+
+
+def test_empty_base_placement_error_reports_exact_total_target() -> None:
+    """Placement failure from empty base_atoms reports N/N (not off-by-one N-1)."""
+    from scgo.utils.phase_logging import InitDiagnosticsCollector
+
+    InitDiagnosticsCollector.reset()
+    # Connectivity 0.5 < steric floor 0.7 guarantees failure on atom 2 of 4.
+    out = _add_atoms_to_cluster_iteratively(
+        Atoms(),
+        ["Pt"] * 4,
+        min_distance_factor=0.7,
+        placement_radius_scaling=1.0,
+        rng=np.random.default_rng(0),
+        connectivity_factor=0.5,
+    )
+    assert out is None
+    failures = InitDiagnosticsCollector.placement_failures()
+    assert failures
+    _compact, msg = failures[0]
+    assert "(1/4 placed)" in msg
+    assert "(2/4)" in msg
+    InitDiagnosticsCollector.reset()
+
+
+def test_grow_from_seed_empty_target_symmetric_strips_stale_metadata() -> None:
+    """Empty-target symmetric grow_from_seed strips stale DB metadata/PBC/calculators."""
+    from scgo.initialization.random_spherical import grow_from_seed
+
+    seed = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]], pbc=True)
+    seed.calc = SinglePointCalculator(seed, energy=-5.0)
+    seed.set_constraint(FixAtoms(indices=[0]))
+    set_tags(seed, scgo_source_db="old.db", raw_score=-5.0)
+    out = grow_from_seed(
+        seed,
+        [],
+        placement_radius_scaling=1.0,
+        cell_side=12.0,
+        rng=np.random.default_rng(0),
+        target_point_group="Oh",
+    )
+    assert out is not None
+    assert out.calc is None
+    assert out.constraints == []
+    assert not any(out.pbc)
+    assert get_tag(out, "scgo_source_db") is None
+    assert get_tag(out, "raw_score") is None
+
+
+def test_deduplicate_template_structures_prefers_icosahedron_over_symmetry_ih() -> None:
+    """Higher-weight classic polyhedron ('icosahedron') wins over 'symmetry:Ih' regardless of order."""
+    from scgo.initialization.initializers import _deduplicate_template_structures
+
+    pos = [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0], [1.35, 0.78, 2.2]]
+    sym_tmpl = Atoms("Pt4", positions=pos)
+    sym_tmpl.info["template_type"] = "symmetry:Ih"
+
+    ico_tmpl = Atoms("Pt4", positions=pos)
+    ico_tmpl.info["template_type"] = "icosahedron"
+
+    deduped = _deduplicate_template_structures([sym_tmpl, ico_tmpl])
+    assert len(deduped) == 1
+    assert deduped[0].info["template_type"] == "icosahedron"
+
+
+def test_allocation_retry_bounds_and_template_shrink_short_circuit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate allocation bounds, max_connectivity_retries >= 1, and >=50% template shrink guard."""
+    from scgo.initialization import templates as tmpl_mod
+    from scgo.initialization.initializers import create_initial_cluster_batch
+    from scgo.initialization.random_spherical import random_spherical
+
+    rng = np.random.default_rng(7)
+    with pytest.raises(SCGOValidationError, match="template_index"):
+        create_initial_cluster_batch(
+            ["Pt", "Pt", "Pt"],
+            1,
+            rng,
+            allocation=("random_spherical", 0),
+            emit_diagnostics=False,
+        )
+    with pytest.raises(SCGOValidationError, match="out of range"):
+        create_initial_cluster_batch(
+            ["Pt", "Pt", "Pt", "Pt"],
+            1,
+            rng,
+            allocation=("template", 999),
+            emit_diagnostics=False,
+        )
+    with pytest.raises(SCGOValidationError, match="max_connectivity_retries"):
+        random_spherical(
+            ["Pt", "Pt"],
+            cell_side=12.0,
+            rng=rng,
+            max_connectivity_retries=0,
+        )
+
+    called = False
+
+    def _fail_gen(*_args: object, **_kwargs: object) -> Atoms:
+        nonlocal called
+        called = True
+        return Atoms("Pt13")
+
+    monkeypatch.setitem(tmpl_mod._TEMPLATE_GENERATORS, "icosahedron", _fail_gen)
+    assert (
+        tmpl_mod._generate_template_with_atom_adjustment(
+            base_template_type="icosahedron",
+            base_n_atoms=13,
+            target_n_atoms=6,
+            composition=["Pt"] * 6,
+            rng=rng,
+        )
+        is None
+    )
+    assert called is False

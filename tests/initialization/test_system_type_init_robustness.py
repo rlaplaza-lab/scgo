@@ -5,19 +5,19 @@ from __future__ import annotations
 import pytest
 from ase import Atoms
 
-from scgo.algorithms.ga_common import maybe_apply_mobile_core_ads_tags
+from scgo.algorithms.partition_metadata import maybe_apply_mobile_core_ads_tags
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster
 from scgo.minima_search.core import (
     _create_gas_cluster_adsorbate_initial_atoms,
     _create_surface_initialized_atoms,
 )
-from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
     AdsorbateDefinition,
     resolve_mobile_composition,
     validate_minimum_structure,
 )
+from tests.helpers import make_pt111_surface_config
 
 N_CANDIDATES = 4
 MAX_GENERATION_ATTEMPTS = 60
@@ -36,10 +36,9 @@ OH_TEMPLATE = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
 
 
 @pytest.fixture
-def slab_search_cfg(pt_slab_small):
+def slab_search_cfg():
     """Slab-as-target config that relaxes the top layer (not fully fixed)."""
-    return SurfaceSystemConfig(
-        slab=pt_slab_small,
+    return make_pt111_surface_config(
         adsorption_height_min=1.6,
         adsorption_height_max=2.2,
         fix_all_slab_atoms=False,
@@ -56,7 +55,6 @@ def _build(system_type, *, rng, cluster_cfg, slab_cfg, db_glob):
         )
     if system_type == "gas_cluster_adsorbate":
         return _create_gas_cluster_adsorbate_initial_atoms(
-            composition=["Pt", "Pt", "Pt"],
             rng=rng,
             adsorbate_definition=ADS_DEF,
             adsorbate_fragment_template=OH_TEMPLATE,
@@ -171,6 +169,9 @@ def _collect_valid(system_type, *, rng, cluster_cfg, slab_cfg, db_glob, n):
     assert len(valid) == n, (
         f"{system_type} init flow failed to produce {n} gate-valid candidates "
         f"within {MAX_GENERATION_ATTEMPTS} attempts (init flow may be broken)."
+    )
+    assert attempts <= max(n * 3, 12), (
+        f"{system_type} init yield regressed: needed {attempts} attempts for {n} valid candidates"
     )
     return valid
 

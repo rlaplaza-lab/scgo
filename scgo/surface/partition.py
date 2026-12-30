@@ -14,16 +14,18 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import numpy as np
-from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import _layer_indices_by_clustering
+from scgo.surface.layers import (
+    effective_layer_cluster_threshold,
+    resolve_slab_mobile_or_fixed_indices,
+)
+from scgo.utils.combine_atoms import copy_atoms
 
 __all__ = [
     "SlabSearchPartition",
     "resolve_slab_search_partition",
-    "reorder_slab_fixed_then_mobile",
     "prepare_slab_search_surface_config",
     "validate_slab_search_config",
 ]
@@ -60,6 +62,8 @@ class SlabSearchPartition:
 
 def resolve_slab_search_partition(
     config: SurfaceSystemConfig,
+    *,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> SlabSearchPartition:
     """Resolve fixed bottom vs mobile top-layer indices for ``config.slab``."""
     validate_slab_search_config(config)
@@ -69,25 +73,16 @@ def resolve_slab_search_partition(
     positions = np.asarray(slab.get_positions())
     symbols = list(slab.get_chemical_symbols())
 
-    if config.n_relax_top_slab_layers is not None:
-        mobile = _layer_indices_by_clustering(
-            positions,
-            axis,
-            n_layers=int(config.n_relax_top_slab_layers),
-            from_top=True,
-        )
-    else:
-        if config.n_fix_bottom_slab_layers is None:
-            raise SCGOValidationError(
-                "One of n_relax_top_slab_layers or n_fix_bottom_slab_layers must be set"
-            )
-        fixed = _layer_indices_by_clustering(
-            positions,
-            axis,
-            n_layers=int(config.n_fix_bottom_slab_layers),
-            from_top=False,
-        )
-        mobile = set(range(n_slab)) - fixed
+    eff_threshold = effective_layer_cluster_threshold(
+        layer_cluster_threshold_ang, config.layer_cluster_threshold_ang
+    )
+    _fixed, mobile = resolve_slab_mobile_or_fixed_indices(
+        positions,
+        axis,
+        n_relax_top_slab_layers=config.n_relax_top_slab_layers,
+        n_fix_bottom_slab_layers=config.n_fix_bottom_slab_layers,
+        threshold=eff_threshold,
+    )
 
     if not mobile:
         raise SCGOValidationError(
@@ -113,47 +108,35 @@ def resolve_slab_search_partition(
     )
 
 
-def reorder_slab_fixed_then_mobile(
-    slab: Atoms,
-    partition: SlabSearchPartition,
-) -> Atoms:
-    """Return a copy of ``slab`` ordered ``[fixed...][mobile top...]``."""
-    if len(slab) != partition.n_slab:
-        raise SCGOValidationError(
-            f"reorder_slab_fixed_then_mobile: len(slab)={len(slab)} != "
-            f"partition.n_slab={partition.n_slab}"
-        )
-    order = list(partition.fixed_indices) + list(partition.mobile_slab_indices)
-    out = slab[order]
-    out.set_cell(slab.get_cell())
-    out.set_pbc(slab.get_pbc())
-    return out
-
-
 def prepare_slab_search_surface_config(
     config: SurfaceSystemConfig,
+    *,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> tuple[SurfaceSystemConfig, SlabSearchPartition]:
     """Return a config whose slab is ordered ``[fixed...][mobile...]`` plus partition.
 
     Call once at GO/TS setup for ``slab_is_search_target`` system types so GA/BH
     trailing-``n_top`` operators and FixAtoms share the same layout.
     """
-    partition = resolve_slab_search_partition(config)
-    reordered = reorder_slab_fixed_then_mobile(config.slab, partition)
-    # Rebuild partition on the reordered slab (fixed are a contiguous prefix).
-    new_config = replace(config, slab=reordered, fix_all_slab_atoms=False)
-    new_partition = resolve_slab_search_partition(new_config)
-    # After reorder, fixed indices must be 0..n_fixed-1.
-    if list(new_partition.fixed_indices) != list(range(new_partition.n_fixed)):
-        raise SCGOValidationError(
-            "prepare_slab_search_surface_config failed to produce a contiguous "
-            "fixed prefix after slab reorder."
-        )
-    if list(new_partition.mobile_slab_indices) != list(
-        range(new_partition.n_fixed, new_partition.n_slab)
-    ):
-        raise SCGOValidationError(
-            "prepare_slab_search_surface_config failed to produce a contiguous "
-            "mobile suffix after slab reorder."
-        )
+    eff_threshold = effective_layer_cluster_threshold(
+        layer_cluster_threshold_ang, config.layer_cluster_threshold_ang
+    )
+    partition = resolve_slab_search_partition(
+        config, layer_cluster_threshold_ang=eff_threshold
+    )
+    order = list(partition.fixed_indices) + list(partition.mobile_slab_indices)
+    reordered = copy_atoms(config.slab[order])
+    # Propagate resolved threshold so downstream SurfaceSystemConfig validation
+    # and attach_slab_constraints_from_surface_config agree with the partition.
+    new_config = replace(
+        config, slab=reordered, layer_cluster_threshold_ang=eff_threshold
+    )
+    new_partition = SlabSearchPartition(
+        n_slab=partition.n_slab,
+        n_fixed=partition.n_fixed,
+        n_mobile_slab=partition.n_mobile_slab,
+        fixed_indices=tuple(range(partition.n_fixed)),
+        mobile_slab_indices=tuple(range(partition.n_fixed, partition.n_slab)),
+        mobile_slab_symbols=partition.mobile_slab_symbols,
+    )
     return new_config, new_partition

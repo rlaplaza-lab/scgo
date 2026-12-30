@@ -7,18 +7,15 @@ filesystem, they only stat the registered paths.
 from __future__ import annotations
 
 import threading
-from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from scgo.utils.helpers import get_composition_counts
+from scgo.database.constants import DEFAULT_REGISTRY_MAX_SIZE
+from scgo.utils.cache import BoundedLRUCache
+from scgo.utils.helpers import get_cluster_formula
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
-
-# Maximum number of registry instances retained; oldest is evicted on insertion
-# beyond this cap to bound memory in long-running, multi-directory sessions.
-_REGISTRY_MAX_SIZE = 16
 
 
 class DatabaseRegistry:
@@ -31,7 +28,8 @@ class DatabaseRegistry:
             base_dir: Base directory (e.g., "output")
         """
         self.base_dir = Path(base_dir).resolve()
-        self._data: dict[str, Any] = {"version": "1.0", "databases": {}}
+        self._lock = threading.Lock()
+        self._databases: dict[str, dict[str, Any]] = {}
 
     def register_database(
         self,
@@ -51,29 +49,31 @@ class DatabaseRegistry:
         """
         # Build database entry
         db_path_resolved = db_path.resolve()
-        base_dir_resolved = self.base_dir.resolve()
 
         try:
-            db_key = str(db_path_resolved.relative_to(base_dir_resolved))
+            db_key = str(db_path_resolved.relative_to(self.base_dir))
         except ValueError as e:
             logger.warning(
                 "Cannot register database: path mismatch between db_path=%s and "
                 "base_dir=%s: %s",
                 db_path_resolved,
-                base_dir_resolved,
+                self.base_dir,
                 e,
             )
             return
 
         entry = {
             "path": db_key,
-            "absolute_path": str(db_path_resolved),
-            "composition": composition or [],
-            "composition_str": self._make_composition_key(composition or []),
+            "composition_str": (
+                self._make_composition_key(composition)
+                if composition is not None
+                else None
+            ),
             "run_id": run_id,
         }
 
-        self._data["databases"][db_key] = entry
+        with self._lock:
+            self._databases[db_key] = entry
         logger.debug("Registered database: %s", db_key)
 
     def find_databases(
@@ -91,64 +91,66 @@ class DatabaseRegistry:
             List of matching database paths, skipping entries whose file no
             longer exists on disk
         """
-        matches = []
-        comp_key = self._make_composition_key(composition) if composition else None
+        matches: list[Path] = []
+        comp_key = (
+            self._make_composition_key(composition) if composition is not None else None
+        )
 
-        for entry in self._data["databases"].values():
-            if comp_key and entry["composition_str"] != comp_key:
+        with self._lock:
+            entries = list(self._databases.values())
+
+        for entry in entries:
+            if comp_key is not None and entry["composition_str"] != comp_key:
                 continue
 
             if run_id and entry["run_id"] != run_id:
                 continue
 
             db_path = self.base_dir / entry["path"]
-            if db_path.exists():
+            if db_path.is_file():
                 matches.append(db_path)
 
         return matches
 
-    def get_all_databases(self) -> list[Path]:
-        """Get all registered databases.
-
-        Returns:
-            List of registered database paths that still exist on disk
-        """
-        paths = []
-        for entry in self._data["databases"].values():
-            db_path = self.base_dir / entry["path"]
-            if db_path.exists():
-                paths.append(db_path)
-        return paths
-
     def clear(self) -> None:
         """Clear all registry entries."""
-        self._data["databases"] = {}
+        with self._lock:
+            self._databases.clear()
         logger.info("Cleared registry")
 
     @staticmethod
     def _make_composition_key(composition: list[str]) -> str:
-        """Make canonical composition key for indexing.
-
-        Args:
-            composition: List of element symbols
-
-        Returns:
-            Canonical composition string with explicit counts
-            (e.g., "Pt2" or "Pd1Pt1")
-        """
+        """Make canonical composition key for indexing."""
         if not composition:
             return ""
-
-        counts = get_composition_counts(composition)
-        # Sort by element symbol for canonical form
-        sorted_elements = sorted(counts.keys())
-        parts = [f"{elem}{counts[elem]}" for elem in sorted_elements]
-        return "".join(parts)
+        return get_cluster_formula(composition)
 
 
 # Global registry instance cache
-_global_registries: OrderedDict[Path, DatabaseRegistry] = OrderedDict()
+_global_registries: BoundedLRUCache[Path, DatabaseRegistry] = BoundedLRUCache(
+    DEFAULT_REGISTRY_MAX_SIZE
+)
 _global_registries_lock = threading.Lock()
+
+
+def resolve_registry_root(base_dir: str | Path) -> Path:
+    """Resolve the canonical registry root for *base_dir*.
+
+    Uses the nearest enclosing ``*_searches`` directory (including ``base_dir``
+    itself) when present; otherwise maps a ``run_*`` trial directory to its
+    parent output directory so registration and discovery share one registry.
+    """
+    base_path = Path(base_dir).resolve()
+    if base_path.name.endswith("_searches"):
+        return base_path
+    search_root = next(
+        (p for p in base_path.parents if p.name.endswith("_searches")), None
+    )
+    if search_root is not None:
+        return search_root
+    if base_path.name.startswith("run_") and base_path.parent != base_path:
+        return base_path.parent
+    return base_path
 
 
 def get_registry(base_dir: str | Path) -> DatabaseRegistry:
@@ -167,17 +169,10 @@ def get_registry(base_dir: str | Path) -> DatabaseRegistry:
     base_path = Path(base_dir).resolve()
 
     with _global_registries_lock:
-        if base_path in _global_registries:
-            # Mark as most-recently-used.
-            _global_registries.move_to_end(base_path)
-            return _global_registries[base_path]
-
-        registry = DatabaseRegistry(base_path)
-        _global_registries[base_path] = registry
-        _global_registries.move_to_end(base_path)
-        if len(_global_registries) > _REGISTRY_MAX_SIZE:
-            _global_registries.popitem(last=False)
-        return registry
+        existing = _global_registries.get(base_path)
+        if existing is not None:
+            return existing
+        return _global_registries.put(base_path, DatabaseRegistry(base_path))
 
 
 def clear_registry() -> None:

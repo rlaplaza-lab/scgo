@@ -1,330 +1,455 @@
 """Rattle-style mutations that perturb atomic positions locally."""
 
-# fmt: off
-
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any, Unpack
 
 import numpy as np
 from ase import Atoms
-from ase_ga.offspring_creator import OffspringCreator
-from ase_ga.utilities import atoms_too_close, atoms_too_close_two_sets
 
-from scgo.ase_ga_patches.mutations._common import (
-    _ensure_rng,
-    _filter_unique_tags,
-    _preserves_mobile_connectivity,
-    _resolve_op_connectivity_factor,
-    _reanchor_mobile_to_slab,
+from scgo.ase_ga_patches._slab_clash import unwrap_ga_mobile_pbc
+from scgo.ase_ga_patches.mutations._context import (
+    _MutationContext,
+    _rescue_best_candidate,
 )
-from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
-from scgo.system_types import SystemType, get_system_policy
+from scgo.ase_ga_patches.mutations._geometry import (
+    _NORM_EPS,
+    _max_clash_free_ray_scale,
+    _select_target_group_tags,
+    moved_past_identity,
+    split_slab_and_mobile,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _MutationOperatorKwargs,
+)
+from scgo.ase_ga_patches.mutations._projection import (
+    DEFAULT_PROJECTION_MARGIN,
+    DEFAULT_RESCUE_MAX_STEPS,
+)
+from scgo.constants import DEFAULT_REFERENCE_BOND_DIAMETER_A, is_auto_sentinel
+from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
+from scgo.system_types import SystemType
+from scgo.utils.geometry_math import (
+    perpendicular_unit,
+    random_unit_vector as _random_unit_vector,
+)
+
+# Interleaved 16-attempt schedule (full-strength multi-group + half-strength single-group).
+_STRENGTH_SCALES = (1.0,) * 4 + (0.5,) * 4 + (1.0,) * 4 + (0.5,) * 4
+_KICK_TRIES = 8
+_KICK_STRENGTH_REF = 1.6
+_KICK_MIN_DISPLACEMENT = 0.8
+_HALF_STEP_FLOOR_FRACTION = 0.5
 
 __all__ = ["AnisotropicRattleMutation", "RattleMutation"]
 
 
-class RattleMutation(OffspringCreator):
-    """An implementation of the rattle mutation as described in:
+def _ensure_step_length(
+    step: np.ndarray, floor: float, *, rng: Any = None
+) -> np.ndarray:
+    """Stretch a near-zero draw so a half-strength try is a real move."""
+    length, minimum = float(np.linalg.norm(step)), float(floor)
+    if length >= minimum:
+        return step
+    if length < _NORM_EPS:
+        step = (
+            _random_unit_vector(rng) if rng is not None else np.array([1.0, 0.0, 0.0])
+        )
+        length = 1.0
+    return step * (minimum / length)
 
-    R.L. Johnston Dalton Transactions, Vol. 22,
-    No. 22. (2003), pp. 4193-4207
 
-    Parameters
-    ----------
-    blmin: Dictionary defining the minimum distance between atoms
-        after the rattle.
+def _apply_group_step(
+    rng: Any,
+    positions: np.ndarray,
+    indices: np.ndarray,
+    step: np.ndarray,
+    *,
+    break_rigid: bool,
+) -> None:
+    """Translate ``indices`` by ``step`` (splitting whole-cluster gas moves)."""
+    selected = np.asarray(indices, dtype=int)
+    if break_rigid and len(selected) == len(positions):
+        n_atoms = len(positions)
+        if n_atoms < 2:
+            return
+        selected = rng.choice(
+            n_atoms, size=int(rng.integers(1, n_atoms)), replace=False
+        )
+    positions[selected] += step
 
-    n_top: Number of atoms optimized by the GA.
 
-    rattle_strength: Strength with which the atoms are moved; each
-        Cartesian component is displaced uniformly in
-        [-rattle_strength, rattle_strength).
+def _resolve_rattle_amplitude(
+    raw_strength: float | str | None,
+    numbers: np.ndarray,
+    default_frac: float,
+    move_scale: float = 1.0,
+) -> float:
+    if is_auto_sentinel(raw_strength, include_none=True) or raw_strength is None:
+        return default_frac * mean_covalent_bond_length_from_zs(numbers) * move_scale
+    return float(raw_strength)
 
-    rattle_prop: The probability with which each atom (or each tag group,
-        when use_tags is True) is rattled. One group is always rattled
-        per attempt, regardless of this probability.
 
-    test_dist_to_slab: whether to also make sure that the distances
-        between the atoms and the slab satisfy the blmin.
+class _RattleBase(MutationOperator):
+    """Shared trial, analytical ray-backtracking, and lazy-rescue loop for rattle operators."""
 
-    use_tags: if True, the atomic tags will be used to preserve
-        molecular identity. Same-tag atoms will then be
-        displaced collectively, so that the internal
-        geometry is preserved.
+    rattle_prop: float
+    move_scale: float
 
-    system_type: System type (e.g., "gas_cluster", "surface_cluster",
-        "gas_cluster_adsorbate", "surface_cluster_adsorbate").
-        Used to ensure physical validity of mutations.
-
-    rng: Random number generator
-        Must be an instance of ``np.random.Generator`` or ``None``.
-
-    verbose: bool
-        If True, print verbose output.
-
-    """
-
-    def __init__(self, blmin, n_top, system_type: SystemType, rattle_strength=0.8,
-                 rattle_prop=0.4, test_dist_to_slab=True, use_tags=False,
-                 target_tags=None, verbose=False, rng=None,
-                 surface_normal_axis=2, patience=60):
-        rng = _ensure_rng(rng)
-        OffspringCreator.__init__(self, verbose, rng=rng)
-        self.blmin = blmin
-        self.n_top = n_top
-        self.rattle_strength = rattle_strength
+    def _init_rattle(
+        self,
+        blmin: Any,
+        n_top: int | None,
+        system_type: SystemType,
+        *,
+        rattle_prop: float,
+        move_scale: float,
+        **kwargs: Unpack[_MutationOperatorKwargs],
+    ) -> None:
+        self._init_common(system_type, n_top=n_top, blmin=blmin, **kwargs)
         self.rattle_prop = rattle_prop
-        self.test_dist_to_slab = test_dist_to_slab
-        self.use_tags = use_tags
-        self.target_tags = target_tags
-        self.system_type = system_type
-        self.surface_normal_axis = surface_normal_axis
-        # Consecutive tolerated failures once the strength schedule has annealed
-        # to its lowest tier; hopeless (very dense) parents bail out early.
-        self.patience = max(0, int(patience))
-        self._policy = get_system_policy(system_type)
+        self.move_scale = float(move_scale)
 
-        self.descriptor = "RattleMutation"
-        self.min_inputs = 1
+    def _run_trials(
+        self,
+        atoms: Atoms,
+        propose_trial: Callable[
+            [np.ndarray, np.ndarray, np.ndarray, dict[int, np.ndarray], bool],
+            np.ndarray | None,
+        ],
+        n_trials: int,
+    ) -> Atoms | None:
+        slab, parent_mobile, n_mobile = split_slab_and_mobile(atoms, self.n_top)
         self.last_attempt_count = 0
-
-    def get_new_individual(self, parents):
-        """Generates a new individual by applying the rattle mutation to a parent.
-
-        Args:
-            parents: A list containing the parent Atoms object.
-
-        Returns:
-            A tuple containing the new Atoms object and a description of the mutation.
-
-        """
-        f = parents[0]
-
-        indi = self.mutate(f)
-
-        return _finalize_mutant(self, f, indi, "mutation: rattle")
-
-    def mutate(self, atoms):
-        """Applies the rattle mutation to the given Atoms object.
-
-        Args:
-            atoms: The Atoms object to be mutated.
-
-        Returns:
-            A new Atoms object after applying the rattle mutation, or None if mutation fails.
-
-        """
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[:len(atoms) - N]
-        atoms = atoms[len(atoms) - N:]
-        tags = atoms.get_tags() if self.use_tags else np.arange(N)
-        pos_ref = atoms.get_positions()
-        num = atoms.get_atomic_numbers()
-        cell = atoms.get_cell()
-        pbc = atoms.get_pbc()
-
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
+        orig_tags = parent_mobile.get_tags()
+        group_tags, unique_tags = _select_target_group_tags(
+            orig_tags,
+            use_tags=self.use_tags,
+            target_tags=self.target_tags,
+            split_core_tag=self.split_core_tag,
+        )
         if unique_tags is None:
             return None
+        if not self._policy.uses_surface:
+            if n_mobile < 2:
+                return None
+            if self.use_tags and len(unique_tags) == 1:
+                only = np.flatnonzero(group_tags == unique_tags[0])
+                if len(only) == n_mobile and (
+                    int(orig_tags[only[0]]) > 0 or not self.split_core_tag
+                ):
+                    return None
 
-        maxcount = 1000
-        strengths = (
-            self.rattle_strength,
-            0.5 * self.rattle_strength,
-            0.25 * self.rattle_strength,
+        already_gathered = False
+        if self.use_tags and bool(np.any(parent_mobile.pbc)):
+            parent_mobile = parent_mobile.copy()
+            parent_mobile.set_constraint()
+            unwrap_ga_mobile_pbc(
+                parent_mobile, self.system_type, gather_tags=True, unwrap_cluster=False
+            )
+            already_gathered = True
+
+        pos_ref = parent_mobile.get_positions()
+        num = parent_mobile.get_atomic_numbers()
+        cell, pbc = parent_mobile.get_cell(), parent_mobile.get_pbc()
+        movable_mask = (
+            None
+            if self.target_tags is None
+            else np.isin(orig_tags, list(self.target_tags))
         )
-        use_mic = bool(self._policy.uses_surface)
-        parent_mobile = atoms
-        self.last_attempt_count = 0
-        failures_at_lowest_tier = 0
-        for count in range(maxcount):
-            tier = min(count * len(strengths) // maxcount, len(strengths) - 1)
-            strength = strengths[tier]
-            st = 2. * strength
-            pos = pos_ref.copy()
+        ctx = _MutationContext.from_operator(self, slab, parent_mobile)
+        group_index_map = {
+            int(tag): np.flatnonzero(group_tags == tag) for tag in unique_tags
+        }
+        break_rigid = not self._policy.uses_surface
+        is_subset = movable_mask is not None and not bool(np.all(movable_mask))
+        can_ray_scale = bool(ctx.blmin) and ctx.is_projectable(check_connectivity=False)
+        failed_trials: list[tuple[bool, np.ndarray]] = []
 
-            # Guarantee at least one tag is rattled, then sample the rest.
-            guaranteed = self.rng.integers(len(unique_tags))
-            for idx, tag in enumerate(unique_tags):
-                if idx == guaranteed or self.rng.random() < self.rattle_prop:
-                    select = np.where(tags == tag)
-                    r = self.rng.random(3)
-                    pos[select] += st * (r - 0.5)
+        def _place(cand: np.ndarray) -> np.ndarray:
+            if is_subset:
+                if (
+                    ctx.operator._policy.uses_surface
+                    and ctx.test_dist_to_slab
+                    and len(slab) > 0
+                ):
+                    return ctx.lift_clear_of_slab(cand, movable_mask=movable_mask)
+                return cand
+            return ctx.apply_surface_placement(
+                cand, parent_pos=pos_ref, movable_mask=movable_mask, mode="seat"
+            )
 
+        def _finish(cand: np.ndarray) -> Atoms:
+            return ctx.assemble_offspring(
+                Atoms(num, positions=cand, cell=cell, pbc=pbc, tags=orig_tags),
+                center_gas=True,
+            )
+
+        for _ in range(n_trials):
+            pos = propose_trial(pos_ref, num, unique_tags, group_index_map, break_rigid)
+            if pos is None:
+                continue
             self.last_attempt_count += 1
-            top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=tags)
-            if self._policy.uses_surface:
-                top = _reanchor_mobile_to_slab(
-                    atoms, top, slab, self.surface_normal_axis)
-            too_close = atoms_too_close(
-                top, self.blmin, use_tags=self.use_tags)
-            if not too_close and self.test_dist_to_slab:
-                too_close = atoms_too_close_two_sets(top, slab, self.blmin)
-            if too_close:
-                if tier == len(strengths) - 1 and self.patience > 0:
-                    failures_at_lowest_tier += 1
-                    if failures_at_lowest_tier >= self.patience:
-                        return None
+            pos = _place(pos)
+            if not moved_past_identity(pos_ref, pos, cell=cell, pbc=pbc):
                 continue
-            if not _preserves_mobile_connectivity(
-                parent_mobile,
-                top,
-                use_mic=use_mic,
-                connectivity_factor=_resolve_op_connectivity_factor(self),
-            ):
-                if tier == len(strengths) - 1 and self.patience > 0:
-                    failures_at_lowest_tier += 1
-                    if failures_at_lowest_tier >= self.patience:
-                        return None
-                continue
-            mutant = slab + top
-            if not self._policy.uses_surface:
-                mutant.center()
-            return mutant
+            has_clash = ctx.mobile_clashes_pos(pos, already_gathered=already_gathered)
+            if not has_clash and ctx.preserves_connectivity_pos(pos):
+                return _finish(pos)
+            if has_clash and can_ray_scale:
+                t_star = _max_clash_free_ray_scale(
+                    pos_ref,
+                    pos - pos_ref,
+                    ctx.req_matrix(),
+                    skip_mask=ctx.same_moiety_mask() if ctx.use_tags else None,
+                    cell=cell,
+                    pbc=pbc,
+                    use_mic=ctx.use_mic,
+                )
+                if t_star is not None:
+                    scaled = _place(pos_ref + t_star * (pos - pos_ref))
+                    if (
+                        moved_past_identity(pos_ref, scaled, cell=cell, pbc=pbc)
+                        and not ctx.mobile_clashes_pos(
+                            scaled, already_gathered=already_gathered
+                        )
+                        and ctx.preserves_connectivity_pos(scaled)
+                    ):
+                        return _finish(scaled)
+            failed_trials.append((has_clash, pos))
 
-        return None
+        rescued = _rescue_best_candidate(
+            ctx,
+            failed_trials,
+            movable_mask=movable_mask,
+            max_steps=DEFAULT_RESCUE_MAX_STEPS,
+            margin=DEFAULT_PROJECTION_MARGIN,
+            surface_mode="seat",
+            try_fast_reconnect=True,
+            already_gathered=already_gathered,
+        )
+        return (
+            None
+            if rescued is None
+            else ctx.assemble_offspring(rescued, center_gas=True)
+        )
+
+    def _run_scaled(
+        self,
+        atoms: Atoms,
+        sample_for_scale: Callable[[np.ndarray, float, bool], Callable[[], np.ndarray]],
+    ) -> Atoms | None:
+        scale_iter = iter(_STRENGTH_SCALES)
+
+        def _propose(
+            pos_ref: np.ndarray,
+            num: np.ndarray,
+            unique_tags: np.ndarray,
+            group_index_map: dict[int, np.ndarray],
+            break_rigid: bool,
+        ) -> np.ndarray:
+            scale = next(scale_iter)
+            single = scale < 1.0
+            sample_step = sample_for_scale(num, scale, single)
+            pos = pos_ref.copy()
+            guaranteed = int(self.rng.integers(len(unique_tags)))
+            for idx, tag in enumerate(unique_tags):
+                if idx != guaranteed and (
+                    single or self.rng.random() >= self.rattle_prop
+                ):
+                    continue
+                tag_int = int(tag)
+                _apply_group_step(
+                    self.rng,
+                    pos,
+                    group_index_map[tag_int],
+                    sample_step(),
+                    break_rigid=break_rigid
+                    and (not self.use_tags or (self.split_core_tag and tag_int <= 0)),
+                )
+            return pos
+
+        return self._run_trials(atoms, _propose, len(_STRENGTH_SCALES))
 
 
-class AnisotropicRattleMutation(OffspringCreator):
-    """Rattle mutation with stronger in-plane and weaker normal displacement.
+class RattleMutation(_RattleBase):
+    """Johnston-style rattle mutation with analytical ray backtracking and rigid-tag support."""
 
-    A random plane is sampled every attempt. Selected atoms (or tag groups) are
-    displaced primarily in-plane to encourage exploration of flat/pseudolinear
-    regions while still allowing smaller out-of-plane motion.
-    """
+    descriptor = "RattleMutation"
 
     def __init__(
         self,
-        blmin,
-        n_top,
+        blmin: Any,
+        n_top: int | None,
         system_type: SystemType,
-        in_plane_strength=1.0,
-        normal_strength=0.2,
-        rattle_prop=0.5,
-        test_dist_to_slab=True,
-        use_tags=False,
-        target_tags=None,
-        rng=None,
-        verbose=False,
-        surface_normal_axis=2,
-        patience=60,
-    ):
-        rng = _ensure_rng(rng)
-        OffspringCreator.__init__(self, verbose, rng=rng)
-        self.blmin = blmin
-        self.n_top = n_top
+        rattle_strength: float | str = "auto",
+        rattle_prop: float = 0.4,
+        *,
+        move_scale: float = 1.0,
+        **kwargs: Unpack[_MutationOperatorKwargs],
+    ) -> None:
+        self._init_rattle(
+            blmin,
+            n_top,
+            system_type,
+            rattle_prop=rattle_prop,
+            move_scale=move_scale,
+            **kwargs,
+        )
+        self.rattle_strength = rattle_strength
+
+    def mutate(self, atoms: Atoms) -> Atoms | None:
+        base_strength: float | None = None
+
+        def _make_sampler(
+            num: np.ndarray, scale: float, single: bool
+        ) -> Callable[[], np.ndarray]:
+            nonlocal base_strength
+            if base_strength is None:
+                base_strength = _resolve_rattle_amplitude(
+                    self.rattle_strength, num, 0.30, self.move_scale
+                )
+            s = base_strength * scale
+            st, floor = 2.0 * s, _HALF_STEP_FLOOR_FRACTION * s
+            return lambda: (
+                _ensure_step_length(
+                    st * (self.rng.random(3) - 0.5), floor, rng=self.rng
+                )
+                if single
+                else st * (self.rng.random(3) - 0.5)
+            )
+
+        return self._run_scaled(atoms, _make_sampler)
+
+    def mutate_few_atom_kick(
+        self,
+        atoms: Atoms,
+        *,
+        n_atoms: int = 3,
+        kick_strength: float | str = "auto",
+        max_tries: int = _KICK_TRIES,
+        min_displacement: float | str | None = None,
+    ) -> Atoms | None:
+        """Kick one to a few atoms or tag groups by a large Gaussian step."""
+        params: tuple[float, float] | None = None
+
+        def _propose(
+            pos_ref: np.ndarray,
+            num: np.ndarray,
+            unique_tags: np.ndarray,
+            group_index_map: dict[int, np.ndarray],
+            break_rigid: bool,
+        ) -> np.ndarray:
+            nonlocal params
+            if params is None:
+                bscale = (
+                    mean_covalent_bond_length_from_zs(num)
+                    / DEFAULT_REFERENCE_BOND_DIAMETER_A
+                    * self.move_scale
+                )
+                params = (
+                    _KICK_STRENGTH_REF * bscale
+                    if is_auto_sentinel(kick_strength, include_none=True)
+                    else float(kick_strength),
+                    _KICK_MIN_DISPLACEMENT * bscale
+                    if is_auto_sentinel(min_displacement, include_none=True)
+                    else float(min_displacement),  # type: ignore[arg-type]
+                )
+            eff_s, floor = params
+            chosen = self.rng.choice(
+                len(unique_tags),
+                size=max(1, min(int(n_atoms), len(unique_tags))),
+                replace=False,
+            )
+            pos = pos_ref.copy()
+            for idx in np.atleast_1d(chosen):
+                step = _ensure_step_length(
+                    self.rng.normal(0.0, eff_s, size=3), floor, rng=self.rng
+                )
+                tag_int = int(unique_tags[int(idx)])
+                _apply_group_step(
+                    self.rng,
+                    pos,
+                    group_index_map[tag_int],
+                    step,
+                    break_rigid=break_rigid
+                    and (not self.use_tags or (self.split_core_tag and tag_int <= 0)),
+                )
+            return pos
+
+        return self._run_trials(atoms, _propose, max(1, int(max_tries)))
+
+
+class AnisotropicRattleMutation(_RattleBase):
+    """Rattle mutation with stronger in-plane and weaker normal displacement."""
+
+    descriptor = "AnisotropicRattleMutation"
+
+    def __init__(
+        self,
+        blmin: Any,
+        n_top: int | None,
+        system_type: SystemType,
+        in_plane_strength: float | str = "auto",
+        normal_strength: float | str = "auto",
+        rattle_prop: float = 0.5,
+        *,
+        move_scale: float = 1.0,
+        **kwargs: Unpack[_MutationOperatorKwargs],
+    ) -> None:
+        self._init_rattle(
+            blmin,
+            n_top,
+            system_type,
+            rattle_prop=rattle_prop,
+            move_scale=move_scale,
+            **kwargs,
+        )
         self.in_plane_strength = in_plane_strength
         self.normal_strength = normal_strength
-        self.rattle_prop = rattle_prop
-        self.test_dist_to_slab = test_dist_to_slab
-        self.use_tags = use_tags
-        self.target_tags = target_tags
-        self.system_type = system_type
-        self.surface_normal_axis = surface_normal_axis
-        # Consecutive tolerated failures once the scale schedule has annealed
-        # to its lowest tier; hopeless (very dense) parents bail out early.
-        self.patience = max(0, int(patience))
-        self._policy = get_system_policy(system_type)
 
-        self.descriptor = "AnisotropicRattleMutation"
-        self.min_inputs = 1
-        self.last_attempt_count = 0
+    def mutate(self, atoms: Atoms) -> Atoms | None:
+        surface_normal: np.ndarray | None = None
+        if self._policy.uses_surface:
+            surface_normal = np.zeros(3)
+            surface_normal[int(self.surface_normal_axis)] = 1.0
+        bases: tuple[float, float] | None = None
 
-    def get_new_individual(self, parents):
-        f = parents[0]
-
-        indi = self.mutate(f)
-
-        return _finalize_mutant(self, f, indi, "mutation: anisotropic_rattle")
-
-    def mutate(self, atoms):
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[: len(atoms) - N]
-        atoms = atoms[len(atoms) - N:]
-        tags = atoms.get_tags() if self.use_tags else np.arange(N)
-        pos_ref = atoms.get_positions()
-        num = atoms.get_atomic_numbers()
-        cell = atoms.get_cell()
-        pbc = atoms.get_pbc()
-
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
-        if unique_tags is None:
-            return None
-
-        maxcount = 1000
-        scales = (1.0, 0.5, 0.25)
-        use_mic = bool(self._policy.uses_surface)
-        parent_mobile = atoms
-        count = 0
-        self.last_attempt_count = 0
-        failures_at_lowest_tier = 0
-        while count < maxcount:
-            tier = min(count * len(scales) // maxcount, len(scales) - 1)
-            scale = scales[tier]
-            in_plane = self.in_plane_strength * scale
-            normal_s = self.normal_strength * scale
-            pos = pos_ref.copy()
-
-            # Random unit normal defining the dominant exploration plane.
-            normal = self.rng.normal(0.0, 1.0, 3)
-            normal_norm = np.linalg.norm(normal)
-            if normal_norm <= 1e-12:
-                continue
-            normal = normal / normal_norm
-
-            # Pick a helper vector not parallel to normal.
-            helper = np.array([1.0, 0.0, 0.0])
-            if abs(np.dot(helper, normal)) > 0.9:
-                helper = np.array([0.0, 1.0, 0.0])
-
-            # Build orthonormal in-plane basis.
-            u = np.cross(normal, helper)
-            u_norm = np.linalg.norm(u)
-            if u_norm <= 1e-12:
-                continue
-            u = u / u_norm
+        def _make_sampler(
+            num: np.ndarray, scale: float, single: bool
+        ) -> Callable[[], np.ndarray]:
+            nonlocal bases
+            if bases is None:
+                bases = (
+                    _resolve_rattle_amplitude(
+                        self.in_plane_strength, num, 0.38, self.move_scale
+                    ),
+                    _resolve_rattle_amplitude(
+                        self.normal_strength, num, 0.08, self.move_scale
+                    ),
+                )
+            ip, ns = bases[0] * scale, bases[1] * scale
+            normal = (
+                surface_normal
+                if surface_normal is not None
+                else _random_unit_vector(self.rng)
+            )
+            u = perpendicular_unit(normal)
             v = np.cross(normal, u)
-            v = v / np.linalg.norm(v)
+            floor = _HALF_STEP_FLOOR_FRACTION * ip
 
-            # Guarantee at least one tag is moved, then sample the rest.
-            unique_tags_local = unique_tags
-            guaranteed = self.rng.integers(len(unique_tags_local))
-            for idx, tag in enumerate(unique_tags_local):
-                if idx == guaranteed or self.rng.random() < self.rattle_prop:
-                    select = np.where(tags == tag)
-                    a = self.rng.uniform(-in_plane, in_plane)
-                    b = self.rng.uniform(-in_plane, in_plane)
-                    c = self.rng.uniform(-normal_s, normal_s)
-                    pos[select] += a * u + b * v + c * normal
+            def _sample() -> np.ndarray:
+                delta = (
+                    self.rng.uniform(-ip, ip) * u
+                    + self.rng.uniform(-ip, ip) * v
+                    + self.rng.uniform(-ns, ns) * normal
+                )
+                return (
+                    _ensure_step_length(delta, floor, rng=self.rng) if single else delta
+                )
 
-            top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=tags)
-            if self._policy.uses_surface:
-                top = _reanchor_mobile_to_slab(
-                    atoms, top, slab, self.surface_normal_axis)
-            count += 1
-            self.last_attempt_count += 1
-            too_close = atoms_too_close(top, self.blmin, use_tags=self.use_tags)
-            if not too_close and self.test_dist_to_slab:
-                too_close = atoms_too_close_two_sets(top, slab, self.blmin)
-            failed = too_close
-            if not failed and not _preserves_mobile_connectivity(
-                parent_mobile,
-                top,
-                use_mic=use_mic,
-                connectivity_factor=_resolve_op_connectivity_factor(self),
-            ):
-                failed = True
-            if failed:
-                if tier == len(scales) - 1 and self.patience > 0:
-                    failures_at_lowest_tier += 1
-                    if failures_at_lowest_tier >= self.patience:
-                        return None
-                continue
-            result = slab + top
-            if not self._policy.uses_surface:
-                result.center()
-            return result
+            return _sample
 
-        return None
-
-# fmt: on
+        return self._run_scaled(atoms, _make_sampler)

@@ -1,10 +1,11 @@
-"""Consolidated initialization edge-case tests (T2-13 fold).
+"""Mode-specific initialization edge cases.
 
-Merged verbatim from the former per-mode fold files so every mode-specific test and marker is preserved.
+Cross-mode smoke, composition, connectivity, and parameter sweeps live in
+``test_initialization_modes.py``. This module keeps seed-growth, template,
+GA blmin, retry, and logging behavior those parametrized tests do not cover.
 """
 
 import logging
-from collections import defaultdict
 
 import numpy as np
 import pytest
@@ -15,8 +16,6 @@ from ase_ga.utilities import (
     get_all_atom_types,
 )
 
-from scgo.database import close_data_connection
-from scgo.database.helpers import setup_database
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization import (
     combine_and_grow,
@@ -28,10 +27,9 @@ from scgo.initialization import (
     random_spherical,
     validate_cluster_structure,
 )
-from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+from scgo.initialization.candidate_discovery import _discover_all_candidates
 from scgo.initialization.geometry_helpers import (
     _get_positions_hash,
-    analyze_disconnection,
     format_composition_counts_short,
     format_placement_error_message,
 )
@@ -42,32 +40,24 @@ from scgo.initialization.initialization_config import (
     PLACEMENT_RADIUS_SCALING_DEFAULT,
 )
 from scgo.initialization.initializers import (
-    _find_smaller_candidates,
     _sample_suitable_seed,
     _SeedSamplingLogCollector,
     _try_strategies_in_order,
     compute_cell_side,
 )
-from scgo.initialization.templates import (
-    generate_template_matches,
-    generate_template_structure,
-)
-from scgo.utils.helpers import get_cluster_formula, get_composition_counts
+from scgo.utils.helpers import get_composition_counts
 from tests.helpers import (
     DIVERSITY_TEST_SAMPLES_LARGE,
     DIVERSITY_TEST_SAMPLES_MEDIUM,
-    DIVERSITY_TEST_SAMPLES_SMALL,
     DIVERSITY_THRESHOLD_DEFAULT,
     DIVERSITY_THRESHOLD_MIN,
-    LARGE_SIZES,
-    MEDIUM_SIZES,
     REPRODUCIBILITY_SEEDS,
-    SMALL_SIZES,
     assert_cluster_valid,
+    cluster_passes_ga_blmin,
     create_paired_rngs,
     get_structure_signature,
-    validate_structure_with_diagnostics,
 )
+from tests.symmetry_fixtures import write_formula_seed_dbs
 
 
 def _assert_init_mode_diversity(
@@ -91,34 +81,6 @@ def _assert_init_mode_diversity(
     )
 
 
-def _write_final_seed_db(tmp_path, clusters: list[Atoms]) -> str:
-    """Write final-tagged minima under ``{Formula}_searches/``; return abs glob."""
-    by_formula: dict[str, list[Atoms]] = defaultdict(list)
-    for atoms in clusters:
-        by_formula[get_cluster_formula(list(atoms.get_chemical_symbols()))].append(
-            atoms
-        )
-
-    for formula, group in by_formula.items():
-        run_dir = tmp_path / f"{formula}_searches" / "run_000"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        da = setup_database(run_dir, f"{formula}.db", group[0], initial_candidate=None)
-        try:
-            for i, atoms in enumerate(group):
-                a = atoms.copy()
-                a.info.setdefault("key_value_pairs", {})
-                a.info["key_value_pairs"]["raw_score"] = -float(i + 1)
-                a.info["key_value_pairs"]["final_unique_minimum"] = True
-                a.info.setdefault("data", {})
-                a.info["confid"] = i + 1
-                da.add_unrelaxed_candidate(a, description=f"test:seed{i}")
-                da.add_relaxed_step(a)
-        finally:
-            close_data_connection(da)
-
-    return str(tmp_path / "**" / "*.db")
-
-
 def _seed_clusters(composition: list[str], n: int, rng) -> list[Atoms]:
     out: list[Atoms] = []
     for _ in range(n):
@@ -133,129 +95,50 @@ def _seed_clusters(composition: list[str], n: int, rng) -> list[Atoms]:
     return out
 
 
-# ---------------------------------------------------------------------
-# from test_init_smart.py
-# ---------------------------------------------------------------------
+class TestDefaultAndSmartInitialization:
+    """Default/smart initialization diversity, composition, connectivity, and steric floors."""
 
-"""Tests for smart initialization mode.
-
-This module consolidates all tests for smart mode initialization including:
-- Basic smart mode functionality
-- Default initialization strictness
-- Single connectivity factor consistency
-- Exact composition counts
-- Connectivity validation
-- Reproducibility
-- Edge cases
-- Disconnection prevention
-- No clashes
-- Large cluster connectivity (50-60 atoms)
-- Multi-seed reliability tests
-"""
-
-
-class TestSmartModeInitialization:
-    """Tests for smart mode initialization."""
-
-    def test_smart_mode_magic_number(self, rng):
-        """Test smart mode with magic number (may use template)."""
-        comp = ["Pt"] * 13  # Magic number
+    @pytest.mark.parametrize(
+        "comp",
+        [
+            ["Pt", "Au"],
+            ["Pt"] * 3,
+            ["Pt"] * 7,
+            ["Pt"] * 13,
+            ["Pt"] * 14,
+            ["Pt", "Au", "Pt", "Au", "Pt"],
+            ["Pt", "Au", "Pd", "Pt", "Au"],
+            ["Cu"] * 5,
+            ["Pt", "Au"] * 6 + ["Pt"],
+            ["Pt", "Au", "Pd"] * 10,
+        ],
+    )
+    def test_smart_mode_invariants_and_composition(self, comp, rng):
+        """Smart/default mode satisfies exact composition, connectivity, and GA blmin."""
         atoms = create_initial_cluster(comp, mode="smart", rng=rng)
-        assert isinstance(atoms, Atoms)
-        assert len(atoms) == 13
-
-    def test_smart_mode_near_magic_number(self, rng):
-        """Test smart mode near magic number."""
-        comp = ["Pt"] * 14  # Near 13
-        atoms = create_initial_cluster(comp, mode="smart", rng=rng)
-        assert isinstance(atoms, Atoms)
-        assert len(atoms) == 14
-
-    def test_smart_mode_non_magic(self, rng):
-        """Test smart mode with non-magic number (uses templates from nearest magic number, seed+growth, or random)."""
-        comp = ["Pt"] * 7  # Not a magic number
-        atoms = create_initial_cluster(comp, mode="smart", rng=rng)
-        assert isinstance(atoms, Atoms)
-        assert len(atoms) == 7
+        assert_cluster_valid(atoms, comp, check_connectivity=len(comp) > 2)
+        assert cluster_passes_ga_blmin(atoms, BLMIN_RATIO_DEFAULT)
 
     @pytest.mark.slow
     def test_smart_mode_diversity(self, rng):
-        """Test that smart mode generates diverse structures for various cluster sizes.
-
-        This test verifies actual diversity (not just structure counts) by checking
-        that multiple initializations produce different geometric structures.
-        """
-        test_cases = [
-            (["Pt"] * 13, 10),  # Magic number with multiple exact matches
-            (["Pt"] * 12, 8),  # Near magic number 13
-            (
-                ["Pt"] * 7,
-                8,
-            ),  # Non-magic number (uses templates from nearest magic number, seed+growth, or random)
-        ]
-
-        for comp, n_samples in test_cases:
+        """Smart mode produces diverse structures across magic, near-magic, and non-magic sizes."""
+        for comp, n_samples, threshold in (
+            (["Pt"] * 13, 10, DIVERSITY_THRESHOLD_MIN),
+            (["Pt"] * 12, 8, DIVERSITY_THRESHOLD_MIN),
+            (["Pt"] * 7, 8, DIVERSITY_THRESHOLD_MIN),
+            (["Pt"] * 6, DIVERSITY_TEST_SAMPLES_LARGE, DIVERSITY_THRESHOLD_DEFAULT),
+        ):
             _assert_init_mode_diversity(
                 comp,
                 rng=rng,
                 n_samples=n_samples,
-                threshold=DIVERSITY_THRESHOLD_MIN,
+                threshold=threshold,
                 mode="smart",
                 connectivity_factor=CONNECTIVITY_FACTOR,
             )
 
-    def test_smart_mode_fallback_when_templates_fail(self, rng):
-        """Test that smart mode falls back when template generation fails."""
-        # Use a size that may not have templates
-        comp = ["Pt"] * 3
-        atoms = create_initial_cluster(comp, mode="smart", rng=rng)
-        assert isinstance(atoms, Atoms)
-        assert len(atoms) == 3
-
-    def test_smart_mode_composition_matching(self, rng):
-        """Test that smart mode maintains exact composition."""
-        comp = ["Pt", "Au"] * 6 + ["Pt"]  # 13 atoms
-        atoms = create_initial_cluster(comp, mode="smart", rng=rng)
-        assert len(atoms) == 13
-        symbols = atoms.get_chemical_symbols()
-        # Should have both Pt and Au
-        assert "Pt" in symbols
-        assert "Au" in symbols
-        # Count should match
-        pt_count = symbols.count("Pt")
-        au_count = symbols.count("Au")
-        assert pt_count + au_count == 13
-
-    def test_smart_mode_connectivity_handling(self, rng):
-        """Test that smart mode handles connectivity issues gracefully."""
-        comp = ["Pt"] * 12  # Near magic number
-        atoms = create_initial_cluster(
-            comp, mode="smart", rng=rng, connectivity_factor=CONNECTIVITY_FACTOR
-        )
-        # Should still produce valid structure (may fall back to seed+growth)
-        assert isinstance(atoms, Atoms)
-        assert len(atoms) == 12
-
-
-class TestDefaultInitializationStrictness:
-    """Strict tests for default initialization settings.
-
-    These tests ensure that default initialization settings consistently produce
-    diverse, valid clusters with exact compositions, connectivity, and no clashes.
-    """
-
-    @pytest.mark.slow
-    def test_default_settings_diverse_clusters_single_element(self, rng):
-        """Test that default settings generate diverse clusters for single-element compositions."""
-        _assert_init_mode_diversity(
-            ["Pt"] * 6,
-            rng=rng,
-            n_samples=DIVERSITY_TEST_SAMPLES_LARGE,
-            threshold=DIVERSITY_THRESHOLD_DEFAULT,
-        )
-
     def test_default_settings_diverse_clusters_bimetallic(self, rng):
-        """Test that default settings generate diverse clusters for bimetallic compositions."""
+        """Default settings generate diverse bimetallic clusters."""
         _assert_init_mode_diversity(
             ["Pt", "Au", "Pt", "Au", "Pt", "Au"],
             rng=rng,
@@ -263,302 +146,12 @@ class TestDefaultInitializationStrictness:
             threshold=DIVERSITY_THRESHOLD_DEFAULT,
         )
 
-    def test_default_settings_all_invariants_batch(self, rng):
-        """Test that default settings produce valid clusters for various compositions."""
-        test_compositions = [
-            ["Pt"] * 3,
-            ["Pt"] * 5,
-            ["Pt"] * 8,
-            ["Pt", "Au", "Pt"],
-            ["Pt", "Au", "Pt", "Au"],
-            ["Pt", "Au", "Pd", "Pt", "Au"],
-            ["Cu", "Cu", "Cu", "Cu", "Cu"],
-        ]
-
-        for comp in test_compositions:
-            atoms = create_initial_cluster(comp, rng=rng)
-            # Verify all invariants using helper
-            assert_cluster_valid(atoms, comp, check_connectivity=len(atoms) > 1)
-
-    @pytest.mark.slow
-    def test_default_settings_large_cluster_robustness(self, rng):
-        """Test that default settings handle larger clusters robustly."""
-        comp = ["Pt"] * 12
-        n_samples = DIVERSITY_TEST_SAMPLES_SMALL
-
-        for i in range(n_samples):
-            atoms = create_initial_cluster(comp, rng=rng)
-            # Verify all invariants using helper
-            try:
-                assert_cluster_valid(atoms, comp)
-            except AssertionError as e:
-                raise AssertionError(f"Sample {i}: {e}") from e
-
-    def test_default_settings_exact_composition_strict(self, rng):
-        """Test that default settings maintain exact composition for complex cases."""
-        test_cases = [
-            (["Pt", "Au"], {"Pt": 1, "Au": 1}),
-            (["Pt", "Pt", "Au"], {"Pt": 2, "Au": 1}),
-            (["Pt", "Au", "Pt", "Au", "Pt"], {"Pt": 3, "Au": 2}),
-            (["Cu", "Pt", "Au", "Cu", "Pt"], {"Cu": 2, "Pt": 2, "Au": 1}),
-        ]
-
-        for comp, _expected_counts_dict in test_cases:
-            atoms = create_initial_cluster(comp, rng=rng)
-            actual_counts = get_composition_counts(atoms.get_chemical_symbols())
-            expected_counts = get_composition_counts(comp)
-            assert actual_counts == expected_counts, (
-                f"Composition mismatch for {comp}: "
-                f"expected {expected_counts}, got {actual_counts}"
-            )
-            # Also verify total count
-            assert len(atoms) == len(comp), (
-                f"Total atom count mismatch for {comp}: "
-                f"expected {len(comp)}, got {len(atoms)}"
-            )
-
-    def test_default_settings_no_clashes(self, rng):
-        """Test that default settings produce no atomic clashes at the default factor."""
-        comp = ["Pt"] * 7
-        n_samples = DIVERSITY_TEST_SAMPLES_MEDIUM
-
-        for i in range(n_samples):
-            atoms = create_initial_cluster(comp, rng=rng)
-            positions = atoms.get_positions()
-            # Check all pairwise distances
-            for j in range(len(positions)):
-                for k in range(j + 1, len(positions)):
-                    distance = np.linalg.norm(positions[j] - positions[k])
-                    # Minimum distance should be reasonable (at least 0.1 Å)
-                    assert distance > 0.1, (
-                        f"Sample {i}: Atoms {j} and {k} too close: {distance:.6f} Å"
-                    )
-            # Also verify with validation function
-            is_valid, msg = validate_cluster_structure(
-                atoms,
-                min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-                connectivity_factor=CONNECTIVITY_FACTOR,
-                check_clashes=True,
-                check_connectivity=True,
-            )
-            assert is_valid is True, f"Sample {i}: Validation failed: {msg}"
-
-    def test_default_settings_connectivity_strict(self, rng):
-        """Test that default settings ensure connectivity with strict factor."""
-        comp = ["Pt"] * 9
-        n_samples = 15
-
-        for i in range(n_samples):
-            atoms = create_initial_cluster(comp, rng=rng)
-            # Verify connectivity with default factor
-            assert is_cluster_connected(
-                atoms, connectivity_factor=CONNECTIVITY_FACTOR
-            ), (
-                f"Sample {i}: Cluster not connected with connectivity_factor={CONNECTIVITY_FACTOR}"
-            )
-            # Verify with validation function
-            is_valid, msg = validate_cluster_structure(
-                atoms,
-                min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-                connectivity_factor=CONNECTIVITY_FACTOR,
-                check_clashes=True,
-                check_connectivity=True,
-            )
-            assert is_valid is True, (
-                f"Sample {i}: Connectivity validation failed: {msg}"
-            )
-
-
-class TestSingleConnectivityFactor:
-    """Tests to verify only connectivity factor 1.4 is used (no CONNECTIVITY_FACTOR_GROWTH)."""
-
-    def test_connectivity_factor_growth_removed(self):
-        """Test that CONNECTIVITY_FACTOR_GROWTH has been removed from config."""
-        # Try to import - should fail since it's been removed
-        import scgo.initialization.initialization_config as config
-
-        # Verify it's not in the module
-        assert not hasattr(config, "CONNECTIVITY_FACTOR_GROWTH"), (
-            "CONNECTIVITY_FACTOR_GROWTH should have been removed"
-        )
-        # Verify CONNECTIVITY_FACTOR exists
-        assert hasattr(config, "CONNECTIVITY_FACTOR")
-        assert pytest.approx(1.4) == config.CONNECTIVITY_FACTOR
-
-    @pytest.mark.parametrize("mode", ["random_spherical", "template", "seed+growth"])
-    def test_connectivity_factor_consistency_all_modes(self, mode, rng):
-        """Test that all modes use connectivity_factor consistently."""
-        # Use appropriate composition size for each mode
-        composition = ["Pt"] * 13 if mode == "template" else ["Pt"] * 10
-
-        atoms = create_initial_cluster(
-            composition,
-            mode=mode,
-            rng=rng,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-
-        if atoms is not None:
-            # Should be connected with the same factor
-            assert (
-                is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR)
-                is True
-            )
-            # Validation should pass with the same factor
-            is_valid, _ = validate_cluster_structure(
-                atoms,
-                min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-                connectivity_factor=CONNECTIVITY_FACTOR,
-            )
-            assert is_valid is True
-
-
-class TestExactCompositionCounts:
-    """Tests to verify exact composition counts (not ratios) are preserved."""
-
-    @pytest.mark.parametrize(
-        "mode", ["smart", "random_spherical", "seed+growth", "template"]
-    )
-    def test_all_modes_exact_counts(self, mode, rng):
-        """Test that all initialization modes preserve exact composition counts."""
-        pattern = ["Pt", "Au", "Pt", "Au", "Pt"]  # 5 atoms: 3 Pt, 2 Au
-        target_composition = pattern * 2  # 10 atoms: 6 Pt, 4 Au
-
-        atoms = create_initial_cluster(target_composition, mode=mode, rng=rng)
-        if atoms is not None:
-            expected_counts = get_composition_counts(target_composition)
-            actual_counts = get_composition_counts(atoms.get_chemical_symbols())
-            assert actual_counts == expected_counts, (
-                f"Mode {mode} failed: expected {expected_counts}, got {actual_counts}"
-            )
-
-
-class TestConnectivityValidation:
-    """Tests to verify connectivity is validated with factor 1.4."""
-
-    @pytest.mark.parametrize(
-        "composition",
-        [
-            ["Pt"] * 5,
-            ["Pt", "Au"] * 4,
-            ["Pt"] * 13,  # Magic number
-            ["Pt", "Au", "Pd"] * 3,
-        ],
-    )
-    @pytest.mark.parametrize("mode", ["smart", "random_spherical"])
-    def test_all_generated_clusters_connected(self, composition, mode, rng):
-        """Test that all generated clusters are connected with factor 1.4."""
-        atoms = create_initial_cluster(composition, mode=mode, rng=rng)
-        assert (
-            is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR) is True
-        ), (
-            f"Cluster from {mode} mode should be connected with factor {CONNECTIVITY_FACTOR}"
-        )
-
-    def test_template_atom_removal_maintains_connectivity(self, rng):
-        """Test that template atom removal maintains connectivity."""
-        # Test removing atoms from template
-        target_composition = ["Pt"] * 12  # Remove 1 from 13-atom template
-        atoms = create_initial_cluster(target_composition, mode="template", rng=rng)
-        if atoms is not None:
-            assert (
-                is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR)
-                is True
-            )
-
-
-class TestEdgeCases:
-    """Tests for edge cases in smart initialization."""
-
-    def test_two_atoms(self, rng):
-        """Test two atom cluster."""
-        composition = ["Pt", "Au"]
-        atoms = create_initial_cluster(composition, mode="smart", rng=rng)
-        assert len(atoms) == 2
-        assert get_composition_counts(
-            atoms.get_chemical_symbols()
-        ) == get_composition_counts(composition)
-
-    def test_multi_element_exact_counts_large(self, rng):
-        """Test exact composition counts for large multi-element cluster."""
-        pattern = ["Pt", "Au", "Pd"] * 10  # 30 atoms: 10 each
-        atoms = create_initial_cluster(pattern, mode="smart", rng=rng)
-
-        expected_counts = get_composition_counts(pattern)
-        actual_counts = get_composition_counts(atoms.get_chemical_symbols())
-        assert actual_counts == expected_counts
-
-
-class TestDisconnectionPrevention:
-    """Tests to verify disconnection prevention during atom removal."""
-
-    def test_template_removal_preserves_connectivity(self, rng):
-        """Test that template atom removal doesn't disconnect cluster."""
-        # Remove atoms from 13-atom template to get smaller size
-        target_composition = ["Pt"] * 10
-        atoms = create_initial_cluster(target_composition, mode="template", rng=rng)
-        if atoms is not None:
-            assert (
-                is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR)
-                is True
-            )
-
-            # Verify no clashes
-            is_valid, _ = validate_cluster_structure(
-                atoms,
-                min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-                connectivity_factor=CONNECTIVITY_FACTOR,
-            )
-            assert is_valid is True
-
-    def test_seed_combination_maintains_connectivity(self, rng):
-        """Test that seed combination maintains connectivity."""
-        composition = ["Pt"] * 20
-        atoms = create_initial_cluster(composition, mode="seed+growth", rng=rng)
-        if atoms is not None:
-            assert (
-                is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR)
-                is True
-            )
-
-
-class TestNoClashes:
-    """Tests to verify no atomic clashes in generated structures."""
-
-    @pytest.mark.parametrize(
-        "mode", ["smart", "random_spherical", "seed+growth", "template"]
-    )
-    def test_all_modes_no_clashes(self, mode, rng):
-        """Test that all modes produce structures without clashes."""
-        composition = ["Pt", "Au"] * 5
-
-        atoms = create_initial_cluster(composition, mode=mode, rng=rng)
-        if atoms is not None:
-            is_valid, error_msg = validate_cluster_structure(
-                atoms,
-                min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-                connectivity_factor=CONNECTIVITY_FACTOR,
-                check_clashes=True,
-                check_connectivity=True,
-            )
-            assert is_valid is True, (
-                f"Mode {mode} produced invalid structure: {error_msg}"
-            )
-
-
-# ---------------------------------------------------------------------
-# from test_init_random_spherical.py
-# ---------------------------------------------------------------------
-
-"""Tests for random_spherical initialization mode.
-
-This module consolidates all tests for random_spherical initialization including:
-- Basic functionality and edge cases
-- Boundary value testing
-- Retry logic and diversity
-- Large cluster connectivity (50-60 atoms)
-- Multi-seed reliability tests
-"""
+    def test_template_removal_and_seed_combination_preserve_connectivity(self, rng):
+        """Template shrink and seed+growth modes maintain connectivity."""
+        for mode, n_atoms in (("template", 10), ("seed+growth", 20)):
+            comp = ["Pt"] * n_atoms
+            atoms = create_initial_cluster(comp, mode=mode, rng=rng)
+            assert_cluster_valid(atoms, comp, min_distance_factor=BLMIN_RATIO_DEFAULT)
 
 
 class TestRandomSphericalInitialization:
@@ -588,82 +181,60 @@ class TestRandomSphericalInitialization:
         assert np.allclose(c[0, 0], side)
         assert np.allclose(c[1, 1], side)
         assert np.allclose(c[2, 2], side)
-        # Cluster COM should lie near the cell center for cubic placement.
-        com = atoms.get_center_of_mass()
+        # Cluster bounding box is centered at cell midpoint via _set_cubic_cell_and_center.
+        pos = atoms.get_positions()
+        bbox_center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
         half = side / 2.0
-        assert np.allclose(com, [half, half, half], atol=0.5)
+        assert np.allclose(bbox_center, [half, half, half], atol=1e-8)
 
     def test_random_spherical_placement_failure(self, rng):
-        """Test that placement failure raises appropriate error."""
-        # Try to place many atoms in a very small space, should result in a ValueError.
-        comp = ["H"] * 20  # Many small atoms
-        side = 5.0  # Very small cell
-        with pytest.raises(SCGOValidationError, match="place all"):
+        """Placement failure raises actionable SCGOValidationError with tuning hints."""
+        with pytest.raises(SCGOValidationError, match="place all") as exc_info:
             random_spherical(
-                comp, placement_radius_scaling=0.1, cell_side=side, rng=rng
+                ["H"] * 20, placement_radius_scaling=0.1, cell_side=5.0, rng=rng
             )
+        msg = str(exc_info.value)
+        assert "placement_radius_scaling" in msg or "cell_side" in msg
 
 
 class TestBoundaryValues:
     """Tests for boundary value parameters."""
 
-    def test_very_small_placement_radius(self, rng):
-        """Very small placement_radius_scaling is accepted and yields a valid 2-atom cluster."""
-        atoms = random_spherical(
-            ["Pt", "Pt"], cell_side=20.0, placement_radius_scaling=0.01, rng=rng
-        )
-        assert isinstance(atoms, Atoms)
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"placement_radius_scaling": 0.01},
+            {"placement_radius_scaling": 100.0},
+            {"min_distance_factor": 0.0, "blmin_ratio": None},
+            {"connectivity_factor": 100.0},
+        ],
+    )
+    def test_valid_boundary_parameters(self, rng, kwargs):
+        """Extreme valid parameters still produce finite 2-atom clusters."""
+        atoms = random_spherical(["Pt", "Pt"], cell_side=20.0, rng=rng, **kwargs)
         assert len(atoms) == 2
         assert np.all(np.isfinite(atoms.get_positions()))
-        assert is_cluster_connected(atoms)
-
-    def test_very_large_placement_radius(self, rng):
-        """Very large placement_radius_scaling is accepted and yields a valid 2-atom cluster."""
-        atoms = random_spherical(
-            ["Pt", "Pt"], cell_side=20.0, placement_radius_scaling=100.0, rng=rng
+        assert is_cluster_connected(
+            atoms,
+            connectivity_factor=kwargs.get("connectivity_factor", CONNECTIVITY_FACTOR),
         )
-        assert isinstance(atoms, Atoms)
-        assert len(atoms) == 2
-        assert np.all(np.isfinite(atoms.get_positions()))
 
-    def test_min_distance_factor_zero(self, rng):
-        """Test with min_distance_factor = 0."""
-        atoms = random_spherical(
-            ["Pt", "Pt"],
-            cell_side=20.0,
-            min_distance_factor=0.0,
-            blmin_ratio=None,
-            rng=rng,
-        )
-        # Should work (allows overlap)
-        assert len(atoms) == 2
-
-    def test_min_distance_factor_very_large(self, rng):
-        """A very large min_distance_factor violates the GA steric floor and must be rejected."""
-        with pytest.raises((ValueError, SCGOValidationError)):
-            random_spherical(
-                ["Pt", "Pt"], cell_side=10.0, min_distance_factor=10.0, rng=rng
-            )
-
-    def test_connectivity_factor_very_small(self, rng):
-        """A connectivity_factor below the GA steric floor must be rejected."""
-        VERY_STRICT_FACTOR = 0.1  # Very strict for testing boundary conditions
-        with pytest.raises((ValueError, SCGOValidationError)):
-            random_spherical(
-                ["Pt", "Pt"],
-                cell_side=20.0,
-                connectivity_factor=VERY_STRICT_FACTOR,
-                rng=rng,
-            )
-
-    def test_connectivity_factor_very_large(self, rng):
-        """Test with very large connectivity_factor."""
-        VERY_LARGE_FACTOR = 100.0  # Very large for testing boundary conditions
-        atoms = random_spherical(
-            ["Pt", "Pt"], cell_side=20.0, connectivity_factor=VERY_LARGE_FACTOR, rng=rng
-        )
-        # Should always work
-        assert len(atoms) == 2
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"cell_side": 10.0, "min_distance_factor": 10.0},
+            {"cell_side": 20.0, "connectivity_factor": 0.1},
+            {
+                "cell_side": 10.0,
+                "placement_radius_scaling": 0.5,
+                "connectivity_factor": 0.5,
+            },
+        ],
+    )
+    def test_steric_floor_violations_rejected(self, rng, kwargs):
+        """Parameter combinations incompatible with the GA steric floor raise."""
+        with pytest.raises(SCGOValidationError, match="steric floor"):
+            random_spherical(["Pt", "Pt"], rng=rng, **kwargs)
 
 
 class TestGaBlminCompatibility:
@@ -671,11 +242,7 @@ class TestGaBlminCompatibility:
 
     def test_pt55_prototypical_seed_satisfies_ga_blmin(self, rng) -> None:
         composition = ["Pt"] * 55
-        atoms = random_spherical(
-            composition,
-            cell_side=30.0,
-            rng=rng,
-        )
+        atoms = random_spherical(composition, cell_side=30.0, rng=rng)
         assert cluster_passes_ga_blmin(atoms, BLMIN_RATIO_DEFAULT)
         blmin = closest_distances_generator(
             get_all_atom_types(atoms, range(len(atoms))),
@@ -684,327 +251,156 @@ class TestGaBlminCompatibility:
         assert not atoms_too_close(atoms, blmin, use_tags=False)
 
 
-class TestRetryDiversity:
-    """Tests for retry logic diversity."""
+def test_add_atoms_batch_mode_preserves_contiguous_lead_run(
+    monkeypatch: pytest.MonkeyPatch, rng: np.random.Generator
+) -> None:
+    """_add_atoms_batch_mode only requests the contiguous leading run of lead_symbol."""
+    import importlib
 
-    def test_retry_logic_maintains_diversity(self, rng):
-        """Verify that retry attempts produce diverse structures."""
-        # Test random_spherical which uses retry logic
+    rs_mod = importlib.import_module("scgo.initialization.random_spherical")
+    from scgo.initialization.atomic_radii import get_covalent_radius
+    from scgo.system_types.connectivity_factor import normalize_connectivity_factor
+
+    base = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.7, 0.0, 0.0],
+            [1.35, 2.34, 0.0],
+            [1.35, 0.78, 2.2],
+        ],
+    )
+    cf = normalize_connectivity_factor(CONNECTIVITY_FACTOR)
+    radii = {"Pt": get_covalent_radius("Pt"), "Au": get_covalent_radius("Au")}
+    real_round = rs_mod._place_hull_batch_round
+    calls: list[tuple[str, int]] = []
+
+    def _spy_round(atoms, lead_symbol, lead_radius, max_to_place, **kwargs):
+        calls.append((lead_symbol, max_to_place))
+        return real_round(atoms, lead_symbol, lead_radius, max_to_place, **kwargs)
+
+    monkeypatch.setattr(rs_mod, "_place_hull_batch_round", _spy_round)
+
+    # Alternating order: leading run of "Pt" is 1 (not 3).
+    out = rs_mod._add_atoms_batch_mode(
+        base.copy(),
+        ["Pt", "Au", "Pt", "Au", "Pt", "Au"],
+        radii,
+        min_distance_factor=BLMIN_RATIO_DEFAULT,
+        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+        rng=rng,
+        connectivity_factor=cf,
+        max_attempts_per_atom=32,
+        total_target=10,
+    )
+    assert out is not None and len(out) == 10
+    assert calls[0] == ("Pt", 1)
+    assert calls[1] == ("Au", 1)
+
+    # Grouped order: leading run of "Pt" is 3.
+    calls.clear()
+    out_grouped = rs_mod._add_atoms_batch_mode(
+        base.copy(),
+        ["Pt", "Pt", "Pt", "Au", "Au"],
+        radii,
+        min_distance_factor=BLMIN_RATIO_DEFAULT,
+        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+        rng=rng,
+        connectivity_factor=cf,
+        max_attempts_per_atom=32,
+        total_target=9,
+    )
+    assert out_grouped is not None and len(out_grouped) == 9
+    assert calls[0] == ("Pt", 3)
+
+
+class TestRetryDiversityAndErrors:
+    """Tests for random_spherical diversity and error formatting."""
+
+    def test_random_spherical_maintains_diversity(self, rng):
+        """Repeated random_spherical calls produce geometrically diverse clusters."""
         comp = ["Pt"] * 8
-        structures = []
-
-        # Stress test: generate multiple clusters to verify diversity
-        for _ in range(10):
-            atoms = random_spherical(
-                comp,
-                placement_radius_scaling=1.2,
-                cell_side=20.0,
-                rng=rng,
+        signatures = {
+            get_structure_signature(
+                random_spherical(
+                    comp, placement_radius_scaling=1.2, cell_side=20.0, rng=rng
+                ),
+                precision=4,
             )
-            structures.append(atoms)
-
-        # Check diversity
-        def get_signature(atoms):
-            pos = atoms.get_positions()
-            dists = [
-                np.linalg.norm(pos[i] - pos[j])
-                for i in range(len(pos))
-                for j in range(i + 1, len(pos))
-            ]
-            return tuple(np.round(np.sort(dists), 4))
-
-        signatures = [get_signature(s) for s in structures]
-        unique = set(signatures)
-        # Should have diversity
-        assert len(unique) >= 3, "Retry logic should maintain diversity"
-
-    def test_connectivity_retries_diverse(self, rng):
-        """Verify connectivity retries don't always produce identical structures."""
-        comp = ["Pt"] * 6
-        structures = []
-
-        # Stress test: generate multiple clusters to verify diversity
-        for _ in range(8):
-            atoms = random_spherical(
-                comp,
-                placement_radius_scaling=1.2,
-                cell_side=20.0,
-                rng=rng,
-            )
-            structures.append(atoms)
-
-        # Check diversity
-        def get_signature(atoms):
-            pos = atoms.get_positions()
-            dists = [
-                np.linalg.norm(pos[i] - pos[j])
-                for i in range(len(pos))
-                for j in range(i + 1, len(pos))
-            ]
-            return tuple(np.round(np.sort(dists), 4))
-
-        signatures = [get_signature(s) for s in structures]
-        unique = set(signatures)
-        # Should have diversity
-        assert len(unique) >= 2, "Connectivity retries should maintain diversity"
-
-
-# Reliability tests have been consolidated into TestReliabilityAllModes in test_init_common.py
-# Large cluster connectivity tests have been consolidated into TestLargeClusterConnectivityAllModes in test_init_common.py
-
-
-class TestRandomSphericalStressAndPerformance:
-    """Stress and performance tests for random_spherical mode."""
-
-    def test_retry_exhaustion_error_message(self, rng):
-        """Test that retry exhaustion provides helpful error message."""
-        # Try to place many atoms in very small space
-        comp = ["H"] * 50  # Many small atoms
-        with pytest.raises(SCGOValidationError) as exc_info:
-            random_spherical(
-                comp, cell_side=5.0, placement_radius_scaling=0.01, rng=rng
-            )
-        # Error message should include suggestions
-        error_msg = str(exc_info.value)
-        assert "placement_radius_scaling" in error_msg or "cell_side" in error_msg
-
-    def test_connectivity_retry_exhaustion(self, rng):
-        """Test connectivity retry exhaustion."""
-        # Use very strict connectivity that might cause failures
-        STRICT_FACTOR = 0.5  # Very strict for testing retry exhaustion
-        comp = ["Pt"] * 10
-        try:
-            atoms = random_spherical(
-                comp,
-                cell_side=10.0,
-                placement_radius_scaling=0.5,
-                connectivity_factor=STRICT_FACTOR,
-                rng=rng,
-            )
-            # If it succeeds, should be valid
-            if atoms is not None:
-                assert is_cluster_connected(atoms, connectivity_factor=STRICT_FACTOR)
-        except (ValueError, SCGOValidationError) as e:
-            # Error should mention connectivity, clashes, or validation failure
-            # (strict parameters can cause either type of failure)
-            error_msg = str(e).lower()
-            assert (
-                "connectivity" in error_msg
-                or "connected" in error_msg
-                or "clash" in error_msg
-                or "validation failed" in error_msg
-            )
-
-
-# ---------------------------------------------------------------------
-# from test_init_seed_growth.py
-# ---------------------------------------------------------------------
-
-"""Tests for seed+growth initialization mode.
-
-This module consolidates all tests for seed+growth initialization including:
-- Basic seed+growth functionality
-- Threshold relaxation legitimacy
-- Convex hull placement reliability
-- Large cluster connectivity (50-60 atoms)
-- Multi-seed reliability tests
-- Refactored seed growth tests
-"""
+            for _ in range(10)
+        }
+        assert len(signatures) >= 3
 
 
 class TestSeedGrowthInitialization:
     """Tests for seed+growth initialization mode."""
 
-    def test_grow_from_seed_preserves_composition(self, rng):
-        """Test that grow_from_seed preserves target composition."""
-        # seed: one Pt and one Au at reasonable separation
-        seed = Atoms(["Pt", "Au"], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 3.0]])
-
-        # target composition: add one Pt (total: 2 Pt, 3 Au, 1 Pd)
-        target_comp = ["Pt", "Pt", "Au", "Au", "Au", "Pd"]
-
-        placement_radius_scaling = 0.9
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
+    @pytest.mark.parametrize(
+        ("seed", "target_comp", "scale"),
+        [
+            (
+                Atoms(["Pt", "Au"], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 3.0]]),
+                ["Pt", "Pt", "Au", "Au", "Au", "Pd"],
+                0.9,
+            ),
+            (
+                Atoms(["Pt", "Au"], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]]),
+                ["Pt", "Au"],
+                0.9,
+            ),
+            (Atoms(), ["Pt", "Pt"], 1.0),
+            (Atoms("Pt", positions=[[0, 0, 0]]), [], 1.0),
+        ],
+    )
+    def test_grow_from_seed_edge_cases(self, seed, target_comp, scale, rng):
+        """grow_from_seed handles growth, exact match, empty seed, and empty target."""
+        expected = target_comp or list(seed.get_chemical_symbols())
         out = grow_from_seed(
             seed_atoms=seed,
             target_composition=target_comp,
-            placement_radius_scaling=placement_radius_scaling,
-            cell_side=cell_side,
-            rng=rng,
-        )
-
-        assert out is not None, "grow_from_seed returned None"
-        assert_cluster_valid(out, target_comp)
-
-    def test_grow_from_seed_no_additional_needed(self, rng):
-        """Test grow_from_seed when no additional atoms are needed."""
-        seed = Atoms(["Pt", "Au"], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]])
-        target = ["Pt", "Au"]
-        side = compute_cell_side(target, vacuum=8.0)
-        out = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target,
-            placement_radius_scaling=0.9,
-            cell_side=side,
+            placement_radius_scaling=scale,
+            cell_side=compute_cell_side(expected, vacuum=8.0),
             rng=rng,
         )
         assert out is not None
-        assert_cluster_valid(out, target)
-
-    def test_grow_from_seed_empty_seed(self, rng):
-        """Test grow_from_seed with empty seed behaves like random_spherical."""
-        # Should behave like random_spherical if seed is empty
-        seed = Atoms()
-        target_comp = ["Pt", "Pt"]
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-        out = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=1.0,
-            cell_side=cell_side,
-            rng=rng,
-        )
-        assert out is not None
-        assert_cluster_valid(out, target_comp)
-
-    def test_grow_from_seed_empty_target_composition(self, rng):
-        """Test grow_from_seed with empty target returns seed."""
-        # Should return the seed if target is empty
-        seed = Atoms("Pt", positions=[[0, 0, 0]])
-        target_comp = []
-        cell_side = compute_cell_side(seed.get_chemical_symbols(), vacuum=8.0)
-
-        out = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=1.0,
-            cell_side=cell_side,
-            rng=rng,
-        )
-        assert out is not None
-        assert len(out) == len(seed)
-        assert get_composition_counts(
-            out.get_chemical_symbols()
-        ) == get_composition_counts(seed.get_chemical_symbols())
+        if target_comp:
+            assert_cluster_valid(out, target_comp)
+        else:
+            assert len(out) == len(seed)
+            assert get_composition_counts(
+                out.get_chemical_symbols()
+            ) == get_composition_counts(seed.get_chemical_symbols())
 
     def test_grow_from_seed_failure_to_grow(self, rng):
-        """Test grow_from_seed failure when constraints are too tight."""
-        # Try to grow in a very constrained space, should fail to add all atoms
-        seed = Atoms("Pt", positions=[[0, 0, 0]])
-        target_comp = ["Pt"] * 5  # Try to add 4 more Pt atoms
-        cell_side = compute_cell_side(target_comp, vacuum=1.0)  # Very small vacuum
-
-        out = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=0.1,  # Very small scaling
-            cell_side=cell_side,
-            rng=rng,
-        )
-        assert out is None or len(out) < len(
-            target_comp,
-        )  # Should fail to add all or return None
-
-    def test_grow_from_seed_connectivity(self, rng):
-        """Test that grow_from_seed produces connected clusters."""
-        # Create a connected seed
-        seed = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        target_comp = ["Pt", "Pt", "Au", "Au"]
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-        result = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=1.2,
-            cell_side=cell_side,
-            connectivity_factor=CONNECTIVITY_FACTOR,  # Use default value
-            rng=rng,
-        )
-
-        assert result is not None
-        assert_cluster_valid(result, target_comp)
-
-    def test_grow_from_seed_connected_under_growth_threshold(self, rng):
-        """Regression: grown clusters should be connected under growth connectivity factor.
-
-        This test ensures that the incremental growth algorithm places each new atom
-        close enough to at least one existing atom so that the final cluster is
-        connected when evaluated with the connectivity factor.
-        """
-        from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
-
-        # Start from a small but connected metallic seed
-        seed = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.2, 0]])
-        target_comp = ["Pt"] * 10  # Grow to a modestly larger Pt cluster
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-        result = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=1.2,
-            cell_side=cell_side,
-            rng=rng,
-        )
-
-        assert result is not None
-        assert len(result) == len(target_comp)
-        assert get_composition_counts(
-            result.get_chemical_symbols()
-        ) == get_composition_counts(target_comp)
-        assert is_cluster_connected(result, connectivity_factor=CONNECTIVITY_FACTOR)
-
-        assert_cluster_valid(
-            result,
-            target_comp,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-            connectivity_factor=CONNECTIVITY_FACTOR,
+        """grow_from_seed returns None (never a partial cluster) when constraints are impossible."""
+        target_comp = ["Pt"] * 5
+        assert (
+            grow_from_seed(
+                seed_atoms=Atoms("Pt", positions=[[0, 0, 0]]),
+                target_composition=target_comp,
+                placement_radius_scaling=0.1,
+                cell_side=compute_cell_side(target_comp, vacuum=1.0),
+                rng=rng,
+            )
+            is None
         )
 
 
-class TestThresholdRelaxationLegitimacy:
-    """Tests verifying threshold relaxation only occurs when needed."""
+class TestStericFloorEnforcement:
+    """Verify initializers enforce the requested steric floor without silent relaxation."""
 
-    def test_relaxation_produces_valid_clusters(self, rng):
-        """Verify that when relaxation occurs, it produces valid clusters."""
-        # Test with parameters that may trigger relaxation
-        comp = ["Pt"] * 15
-        # Use parameters that might need relaxation but should still produce valid clusters
-        atoms = create_initial_cluster(
-            comp,
-            rng=rng,
-            placement_radius_scaling=1.0,
-            min_distance_factor=0.4,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-
-        assert len(atoms) == len(comp)
-        assert is_cluster_connected(atoms)
-        # Verify no clashes
-        is_valid, msg = validate_cluster_structure(
-            atoms,
-            min_distance_factor=0.4,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-            check_clashes=True,
-            check_connectivity=True,
-        )
-        assert is_valid is True, f"Relaxation should produce valid clusters: {msg}"
-
-    def test_relaxation_bounds_safe(self, rng):
-        """Verify relaxation doesn't go below safe thresholds."""
-        # Test with various min_distance_factor values
+    def test_initial_cluster_respects_requested_steric_floor(self, rng):
+        """Clusters satisfy both connectivity and the requested min_distance_factor."""
         comp = ["Pt"] * 10
-        for min_dist in [0.3, 0.4, 0.5]:
+        for min_dist in (0.4, 0.55, 0.7):
             atoms = create_initial_cluster(
                 comp,
                 rng=rng,
                 min_distance_factor=min_dist,
                 connectivity_factor=CONNECTIVITY_FACTOR,
             )
-
             assert len(atoms) == len(comp)
-            # Verify no clashes even with relaxed parameters
+            assert is_cluster_connected(atoms)
             is_valid, msg = validate_cluster_structure(
                 atoms,
                 min_distance_factor=min_dist,
@@ -1012,7 +408,7 @@ class TestThresholdRelaxationLegitimacy:
                 check_clashes=True,
                 check_connectivity=True,
             )
-            assert is_valid is True, f"Relaxation bounds should be safe: {msg}"
+            assert is_valid is True, f"Steric floor {min_dist} violated: {msg}"
 
 
 class TestLargeClusterConnectivitySeedGrowth:
@@ -1067,103 +463,79 @@ class TestLargeClusterConnectivitySeedGrowth:
         # Verify composition & geometry using centralized helper (connectivity checked separately below)
         assert_cluster_valid(atoms, comp, check_connectivity=False)
 
-        # Stringent connectivity check
-        is_connected = is_cluster_connected(
-            atoms, connectivity_factor=CONNECTIVITY_FACTOR
+        assert is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR), (
+            f"Combine and grow produced disconnected cluster "
+            f"(n_atoms={n_atoms}, seed={seed}, seed_sizes={seed_sizes}, "
+            f"connectivity_factor={CONNECTIVITY_FACTOR})."
         )
-        if not is_connected:
-            (
-                suggested_factor,
-                analysis_msg,
-            ) = analyze_disconnection(atoms, CONNECTIVITY_FACTOR)
-            pytest.fail(
-                f"Combine and grow produced disconnected cluster "
-                f"(n_atoms={n_atoms}, seed={seed}, seed_sizes={seed_sizes}). "
-                f"Connectivity factor: {CONNECTIVITY_FACTOR}. "
-                f"Analysis: {analysis_msg}. "
-                f"Suggested factor: {suggested_factor:.2f}."
-            )
 
 
 class TestSeedGrowthReliability:
-    """Tests for grow_from_seed reliability."""
+    """Consolidated reliability tests for grow_from_seed and combine_seeds."""
 
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS)
-    @pytest.mark.parametrize("growth_amount", [2, 4, 6])
-    def test_grow_from_small_seed(self, seed, growth_amount):
-        """Test growth from a small connected seed."""
-        # Manual RNG creation needed for parametrized test with specific seeds
-        rng, _ = create_paired_rngs(seed)
-
-        # Create a small connected seed
-        seed_atoms = Atoms(
-            "Pt3",
-            positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]],
-        )
-        seed_atoms.set_cell([20, 20, 20])
-        seed_atoms.center()
-
-        target_n = len(seed_atoms) + growth_amount
-        target_comp = ["Pt"] * target_n
-        cell_side = compute_cell_side(target_comp)
-
+    @pytest.mark.parametrize(
+        ("seed_atoms", "target_comp"),
+        [
+            (Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]]), ["Pt"] * 5),
+            (Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]]), ["Pt"] * 12),
+            (
+                Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]]),
+                ["Pt"] * 9,
+            ),
+            (
+                Atoms("PtAu", positions=[[0, 0, 0], [2.6, 0, 0]]),
+                ["Pt", "Au", "Pt", "Au", "Pt"],
+            ),
+            (
+                Atoms(
+                    "Pt4",
+                    positions=[
+                        [0, 0, 0],
+                        [2.5, 0, 0],
+                        [1.25, 2.2, 0],
+                        [1.25, 0.73, 1.8],
+                    ],
+                ),
+                ["Pt"] * 20,
+            ),
+        ],
+    )
+    def test_grow_from_seed_reliable_defaults(self, seed_atoms, target_comp, rng):
+        """Convex-hull seed growth reliably builds connected clusters under defaults."""
         result = grow_from_seed(
             seed_atoms=seed_atoms,
             target_composition=target_comp,
-            placement_radius_scaling=1.0,
-            cell_side=cell_side,
+            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+            cell_side=compute_cell_side(target_comp),
             rng=rng,
         )
-
-        assert result is not None, f"grow_from_seed returned None for seed={seed}"
-        assert_cluster_valid(result, target_comp)
-
-        validate_structure_with_diagnostics(
-            result, context=f"seed={seed}, growth_amount={growth_amount}"
-        )
-
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS[:5])
-    def test_grow_mixed_composition(self, seed):
-        """Test growth with mixed composition."""
-        # Manual RNG creation needed for parametrized test with specific seeds
-        rng, _ = create_paired_rngs(seed)
-
-        # Create a small PtAu seed
-        seed_atoms = Atoms(
-            "PtAu",
-            positions=[[0, 0, 0], [2.6, 0, 0]],  # Pt-Au typical distance
-        )
-        seed_atoms.set_cell([20, 20, 20])
-        seed_atoms.center()
-
-        target_comp = ["Pt", "Au", "Pt", "Au", "Pt"]  # 5 atoms
-        cell_side = compute_cell_side(target_comp)
-
-        result = grow_from_seed(
-            seed_atoms=seed_atoms,
-            target_composition=target_comp,
-            placement_radius_scaling=1.0,
-            cell_side=cell_side,
-            rng=rng,
-        )
-
         assert result is not None
-        assert_cluster_valid(result, target_comp)
+        assert_cluster_valid(
+            result, target_comp, min_distance_factor=BLMIN_RATIO_DEFAULT
+        )
 
-        validate_structure_with_diagnostics(
-            result, context=f"seed={seed}, mixed composition PtAu"
+    def test_seed_combination_reliable_defaults(self, rng):
+        """combine_seeds reliably combines single-atom seeds."""
+        combined = combine_seeds(
+            seeds=[
+                Atoms("Pt", positions=[[0, 0, 0]]),
+                Atoms("Au", positions=[[0, 0, 0]]),
+            ],
+            cell_side=10.0,
+            separation_scaling=1.0,
+            rng=rng,
+            connectivity_factor=CONNECTIVITY_FACTOR,
+        )
+        assert combined is not None
+        assert_cluster_valid(
+            combined, ["Pt", "Au"], connectivity_factor=CONNECTIVITY_FACTOR
         )
 
     @pytest.mark.slow
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS[:3])
     @pytest.mark.parametrize("target_size", [20, 30, 40])
-    def test_grow_to_larger_sizes(self, seed, target_size):
-        """Test growth to larger target sizes (slow)."""
-        LARGE_CLUSTER_FACTOR = 2.0  # More lenient for large clusters (20+ atoms)
-        # Manual RNG creation needed for parametrized test with specific seeds
-        rng, _ = create_paired_rngs(seed)
-
-        # Create a tetrahedron seed
+    def test_grow_to_larger_sizes(self, target_size):
+        """Growth from a Pt4 tetrahedron scales to 20-40 atoms under production defaults."""
+        rng, _ = create_paired_rngs(REPRODUCIBILITY_SEEDS[0])
         seed_atoms = Atoms(
             "Pt4",
             positions=[
@@ -1173,30 +545,17 @@ class TestSeedGrowthReliability:
                 [1.25, 0.721, 2.357],
             ],
         )
-        seed_atoms.set_cell([30, 30, 30])
-        seed_atoms.center()
-
         target_comp = ["Pt"] * target_size
-        cell_side = compute_cell_side(target_comp)
-
         result = grow_from_seed(
             seed_atoms=seed_atoms,
             target_composition=target_comp,
             placement_radius_scaling=1.2,
-            cell_side=cell_side,
+            cell_side=compute_cell_side(target_comp),
             rng=rng,
-            min_distance_factor=0.4,
-            connectivity_factor=LARGE_CLUSTER_FACTOR,
         )
-
         assert result is not None
-        assert len(result) == target_size
-
-        validate_structure_with_diagnostics(
-            result,
-            min_distance_factor=0.4,
-            connectivity_factor=LARGE_CLUSTER_FACTOR,
-            context=f"seed={seed}, target_size={target_size}",
+        assert_cluster_valid(
+            result, target_comp, min_distance_factor=BLMIN_RATIO_DEFAULT
         )
 
 
@@ -1204,87 +563,73 @@ class TestRefactoredSeedGrowth:
     """Tests for refactored seed growth functions."""
 
     def test_filter_candidates_by_geometry(self):
-        """Test geometry filtering helper function."""
+        """Test geometry filtering keeps planar/3D seeds and drops single/linear."""
         from scgo.initialization.initializers import _filter_candidates_by_geometry
 
-        # Create test candidates - use 3D structures that should pass filter
-        # Planar structure (may or may not pass depending on classification)
-        planar = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0.5, 0.866, 0]])
-        # 3D structure (should definitely pass)
+        single = Atoms("Pt", positions=[[0, 0, 0]])
+        linear = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        planar = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]])
         three_d = Atoms(
             "Pt4",
-            positions=[[0, 0, 0], [1, 0, 0], [0.5, 0.866, 0], [0.5, 0.289, 0.816]],
+            positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0], [1.25, 0.722, 2.041]],
         )
 
         candidates = {
+            "Pt": [(-2.0, single)],
+            "Pt2": [(-5.0, linear)],
             "Pt3": [(-10.0, planar)],
             "Pt4": [(-15.0, three_d)],
         }
 
         filtered = _filter_candidates_by_geometry(candidates)
-        # At least the 3D structure should be in filtered results
-        assert "Pt4" in filtered
-        # Pt3 may or may not be included depending on geometry classification
-        assert len(filtered) > 0
+        assert set(filtered.keys()) == {"Pt3", "Pt4"}
 
     def test_seed_sampling_strategies(self, rng):
-        """Test seed sampling strategy selection."""
-        from scgo.initialization.initializers import _sample_seed_with_strategy
+        """Test seed sampling index strategy selection."""
+        from scgo.initialization.initializers import _sample_seed_index_with_strategy
 
-        # Create test candidates with same composition (required for Boltzmann sampling)
-        # Sorted by energy (lowest first)
+        assert _sample_seed_index_with_strategy([], 0, rng) is None
+
         candidates = [
             (-15.0, Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]])),
             (-10.0, Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.0, 0]])),
             (-5.0, Atoms("Pt3", positions=[[0, 0, 0], [3.0, 0, 0], [1.5, 2.5, 0]])),
         ]
 
-        # Test each strategy
-        for strategy in range(5):
-            result = _sample_seed_with_strategy(candidates, strategy, rng)
-            assert result is not None
-            energy, atoms = result
-            assert isinstance(energy, float)
-            assert isinstance(atoms, Atoms)
-            assert len(atoms) == 3  # All candidates are Pt3
-            # Verify result is from candidates
-            assert any(
-                abs(e - energy) < 1e-6 and len(a) == len(atoms) for e, a in candidates
-            )
+        assert _sample_seed_index_with_strategy(candidates, 0, rng) in (0, 1, 2)
+        assert _sample_seed_index_with_strategy(candidates, 1, rng) == 0
+        assert _sample_seed_index_with_strategy(candidates, 2, rng) == 2
+        assert _sample_seed_index_with_strategy(candidates, 3, rng) == 1
+        assert _sample_seed_index_with_strategy(candidates, 4, rng) in (0, 1, 2)
 
         with pytest.raises(SCGOValidationError, match="Invalid seed sampling strategy"):
-            _sample_seed_with_strategy(candidates, 99, rng)
+            _sample_seed_index_with_strategy(candidates, 99, rng)
 
 
 class TestSeedGrowthDiversity:
     """Seed+growth diversity from constructed final-tagged seeds (not CWD leftovers)."""
 
     @pytest.mark.slow
-    def test_seed_growth_diversity_with_available_seeds(self, rng, tmp_path):
-        db_glob = _write_final_seed_db(
-            tmp_path,
-            _seed_clusters(["Pt"] * 3, 4, rng) + _seed_clusters(["Pt"] * 5, 4, rng),
-        )
-        comp = ["Pt"] * 8
-        assert _find_smaller_candidates(comp, db_glob)
+    @pytest.mark.parametrize(
+        ("seed_groups", "target_comp"),
+        [
+            ([(["Pt"] * 3, 4), (["Pt"] * 5, 4)], ["Pt"] * 8),
+            ([(["Pt", "Au", "Pt", "Au"], 6)], ["Pt", "Au"] * 4),
+        ],
+        ids=["mono_pt8", "bimetallic_pt4au4"],
+    )
+    def test_seed_growth_diversity_with_available_seeds(
+        self, seed_groups, target_comp, rng, tmp_path
+    ):
+        clusters = [
+            a
+            for comp_s, count in seed_groups
+            for a in _seed_clusters(comp_s, count, rng)
+        ]
+        db_glob = write_formula_seed_dbs(tmp_path, clusters)
+        assert _discover_all_candidates(target_comp, db_glob, include_exact=False)[0]
         _assert_init_mode_diversity(
-            comp,
-            rng=rng,
-            n_samples=DIVERSITY_TEST_SAMPLES_MEDIUM,
-            threshold=DIVERSITY_THRESHOLD_DEFAULT,
-            mode="seed+growth",
-            previous_search_glob=db_glob,
-        )
-
-    @pytest.mark.slow
-    def test_seed_growth_diversity_bimetallic_with_seeds(self, rng, tmp_path):
-        db_glob = _write_final_seed_db(
-            tmp_path, _seed_clusters(["Pt", "Au", "Pt", "Au"], 6, rng)
-        )
-        comp = ["Pt", "Au"] * 4
-        assert _find_smaller_candidates(comp, db_glob)
-        _assert_init_mode_diversity(
-            comp,
+            target_comp,
             rng=rng,
             n_samples=DIVERSITY_TEST_SAMPLES_MEDIUM,
             threshold=DIVERSITY_THRESHOLD_DEFAULT,
@@ -1294,9 +639,11 @@ class TestSeedGrowthDiversity:
 
 
 class TestSeedGrowthFallbackChain:
-    """Regression tests for coherent seed+growth fallback behaviour."""
+    """Tests for coherent seed+growth fallback behaviour."""
 
-    def test_partial_combo_does_not_call_combine_and_grow(self, monkeypatch, rng):
+    def test_partial_combo_does_not_call_combine_and_grow(
+        self, monkeypatch: pytest.MonkeyPatch, rng: np.random.Generator
+    ) -> None:
         """If any formula in a combo fails sampling, discard the whole attempt."""
         from scgo.initialization import initializers as init_mod
 
@@ -1308,37 +655,30 @@ class TestSeedGrowthFallbackChain:
             "Pt2": [(0.0, seed_a)],
             "Pt3": [(0.0, seed_b)],
         }
-        valid_combinations = [("Pt2", "Pt3")]
+        valid_combinations: list[tuple[str, ...]] = [("Pt2", "Pt3")]
         call_sizes: list[int] = []
 
         def fake_sample(
-            candidates,
-            strategy,
-            tried_positions,
-            existing_geometries,
-            rng,
-            max_attempts=10,
-        ):
-            # First formula succeeds; second fails → previously caused a partial combine.
+            candidates: list[tuple[float, Atoms]],
+            _strategy: str,
+            _tried_positions: set[tuple[str, int]],
+            _existing_geometries: list[Atoms],
+            _rng: np.random.Generator,
+            **kwargs: object,
+        ) -> tuple[Atoms | None, str | None]:
+            _ = kwargs
+            # First formula succeeds; second fails so the whole combo is discarded.
             if len(candidates) == 1 and len(candidates[0][1]) == 2:
                 return seed_a.copy(), None
             return None, "forced failure"
 
-        def fake_combine_and_grow(*, seeds, **kwargs):
+        def fake_combine_and_grow(*, seeds: list[Atoms], **kwargs: object) -> None:
+            _ = kwargs
             call_sizes.append(len(seeds))
             return None
 
-        random_calls = {"n": 0}
-
-        def fake_grow_from_random_seed(**kwargs):
-            random_calls["n"] += 1
-            return Atoms("Pt5", positions=[[i * 2.5, 0.0, 0.0] for i in range(5)])
-
         monkeypatch.setattr(init_mod, "_sample_suitable_seed", fake_sample)
         monkeypatch.setattr(init_mod, "combine_and_grow", fake_combine_and_grow)
-        monkeypatch.setattr(
-            init_mod, "_grow_from_random_seed", fake_grow_from_random_seed
-        )
 
         out = init_mod._try_seed_growth(
             composition=["Pt"] * 5,
@@ -1352,17 +692,16 @@ class TestSeedGrowthFallbackChain:
         )
 
         assert call_sizes == []
-        assert random_calls["n"] == 1
-        assert out is not None
-        assert len(out) == 5
+        assert out is None
 
-    def test_db_combo_exhaustion_tries_random_seed_growth(
+    def test_db_combo_exhaustion_defers_single_fallback_to_strategy_chain(
         self, monkeypatch, rng, caplog
     ):
-        """When DB combos exist but all fail, still attempt random-seed growth."""
+        """When DB combos fail, _try_seed_growth returns None so strategy chain falls back once."""
         import logging
 
         from scgo.initialization import initializers as init_mod
+        from scgo.utils.phase_logging import InitDiagnosticsCollector
 
         seed = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
         candidates_by_formula = {"Pt2": [(0.0, seed)]}
@@ -1375,16 +714,6 @@ class TestSeedGrowthFallbackChain:
         )
         monkeypatch.setattr(init_mod, "combine_and_grow", lambda **kwargs: None)
 
-        random_calls = {"n": 0}
-
-        def fake_grow_from_random_seed(**kwargs):
-            random_calls["n"] += 1
-            return Atoms("Pt5", positions=[[i * 2.5, 0.0, 0.0] for i in range(5)])
-
-        monkeypatch.setattr(
-            init_mod, "_grow_from_random_seed", fake_grow_from_random_seed
-        )
-
         caplog.set_level(logging.INFO, logger="scgo.initialization.initializers")
         out = init_mod._try_seed_growth(
             composition=["Pt"] * 5,
@@ -1396,776 +725,97 @@ class TestSeedGrowthFallbackChain:
             candidates_by_formula=candidates_by_formula,
             valid_combinations=valid_combinations,
         )
+        assert out is None
 
+        random_calls = {"n": 0}
+
+        def fake_random_spherical(*args, **kwargs):
+            random_calls["n"] += 1
+            return Atoms("Pt5", positions=[[i * 2.5, 0.0, 0.0] for i in range(5)])
+
+        monkeypatch.setattr(init_mod, "random_spherical", fake_random_spherical)
+        InitDiagnosticsCollector.reset()
+        built, used_strategy, fallback_from = (
+            init_mod._generate_single_structure_internal(
+                composition=["Pt"] * 5,
+                strategy="seed+growth",
+                structure_rng=rng,
+                precomputed_candidates_by_formula=candidates_by_formula,
+                valid_seed_combinations=valid_combinations,
+            )
+        )
+        assert built is not None
+        assert len(built) == 5
+        assert used_strategy == "random_spherical"
+        assert fallback_from == "seed+growth"
         assert random_calls["n"] == 1
-        assert out is not None
-        assert "DB combinations exhausted; trying random-seed growth" in caplog.text
 
-
-# ---------------------------------------------------------------------
-# from test_init_template.py
-# ---------------------------------------------------------------------
-
-"""Tests for template initialization mode.
-
-This module consolidates all tests for template mode initialization including:
-- Basic template mode functionality
-- Template removal safety
-- Convex hull placement reliability
-- Large cluster connectivity (50-60 atoms)
-- Template generation optimization
-"""
+        InitDiagnosticsCollector.reset()
+        init_mod.create_initial_cluster(
+            ["Pt"] * 5,
+            rng=rng,
+            mode="seed+growth",
+            emit_diagnostics=False,
+            verbosity=0,
+        )
+        assert ("random_spherical", "seed+growth") in (
+            InitDiagnosticsCollector.fallback_records()
+        )
+        InitDiagnosticsCollector.reset()
 
 
 class TestTemplateModeInitialization:
-    """Tests for template mode initialization."""
+    """Tests for template mode initialization and fallback."""
 
-    def test_template_mode_icosahedron(self, rng):
-        """Test template mode with icosahedral magic number."""
-        comp = ["Pt"] * 13
-        atoms = create_initial_cluster(comp, mode="template", rng=rng)
-        assert len(atoms) == 13
-        assert_cluster_valid(atoms, comp)
-
-    def test_template_mode_decahedron(self, rng):
-        """Test template mode with decahedral size."""
-        comp = ["Pt"] * 23
-        atoms = create_initial_cluster(
-            comp,
-            mode="template",
-            rng=rng,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-            placement_radius_scaling=1.3,
-        )
-        assert len(atoms) == 23
-        assert_cluster_valid(atoms, comp)
-
-    def test_template_mode_near_magic(self, rng):
-        """Test template mode near magic number (adds/removes atoms)."""
-        comp = ["Pt"] * 20  # Near 13 or 23
-        atoms = create_initial_cluster(
-            comp,
-            mode="template",
-            rng=rng,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-            placement_radius_scaling=1.3,
-        )
-        assert len(atoms) == 20
-        assert_cluster_valid(atoms, comp)
-
-    def test_template_mode_fallback(self, rng):
-        """Test template mode fallback when generation fails."""
-        # Very small size that may not have template
-        comp = ["Pt"] * 2
-        atoms = create_initial_cluster(comp, mode="template", rng=rng)
-        # Should fall back to random_spherical and still be valid
-        assert len(atoms) == 2
-        assert_cluster_valid(atoms, comp)
-
-    def test_template_mode_multi_element(self, rng):
-        """Test template mode with multiple elements."""
-        comp = ["Pt", "Au"] * 6 + ["Pt"]  # 13 atoms total
-        atoms = create_initial_cluster(comp, mode="template", rng=rng)
-        assert len(atoms) == 13
-        assert_cluster_valid(atoms, comp)
-        symbols = atoms.get_chemical_symbols()
-        assert "Pt" in symbols
-        assert "Au" in symbols
-
-
-class TestTemplateRemovalSafety:
-    """Tests for template generation with atom removal.
-
-    These tests verify that template generation either produces valid
-    connected structures or cleanly returns None (without producing
-    disconnected clusters).
-    """
-
-    # Sizes just below magic numbers where removal is needed
-    NEAR_MAGIC_SIZES = [
-        (12, 13),  # 12 atoms from 13-atom icosahedron
-        (11, 13),  # 11 atoms from 13-atom icosahedron
-        (52, 55),  # 52 atoms from 55-atom icosahedron
-        (50, 55),  # 50 atoms from 55-atom icosahedron
-    ]
-
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS[:5])
     @pytest.mark.parametrize(
-        "target_n,magic_n", NEAR_MAGIC_SIZES[:2]
-    )  # Just the smaller ones
-    def test_near_match_templates_valid_or_none(self, seed, target_n, magic_n):
-        """Test that near-match templates are either valid or cleanly skipped.
-
-        When generating templates that require atom removal, the result should
-        either be a valid connected structure or None (if removal would disconnect).
-        """
-        # Manual RNG creation needed for parametrized test with specific seeds
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * target_n
-        cell_side = compute_cell_side(comp)
-
-        templates = generate_template_matches(
-            composition=comp,
-            n_atoms=target_n,
-            rng=rng,
-            cell_side=cell_side,
-            include_exact=False,
-            include_near=True,
-        )
-
-        # Each returned template must be valid
-        for template in templates:
-            assert len(template) == target_n, (
-                f"Template has wrong size: {len(template)} != {target_n}"
-            )
-
-            validate_structure_with_diagnostics(
-                template,
-                context=f"seed={seed}, target_n={target_n}, magic_n={magic_n}",
-            )
-
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS[:5])
-    @pytest.mark.parametrize(
-        "template_type", ["icosahedron", "decahedron", "octahedron"]
+        "comp",
+        [
+            ["Pt"] * 2,
+            ["Pt"] * 13,
+            ["Pt"] * 20,
+            ["Pt"] * 23,
+            ["Pt", "Au"] * 6 + ["Pt"],
+        ],
     )
-    def test_template_structure_valid_or_none(self, seed, template_type):
-        """Test that generate_template_structure returns valid or None."""
-        # Manual RNG creation needed for parametrized test with specific seeds
-        rng, _ = create_paired_rngs(seed)
-        n_atoms = 10  # Not a magic number, requires adjustment
-        comp = ["Pt"] * n_atoms
-
-        result = generate_template_structure(
-            composition=comp,
-            n_atoms=n_atoms,
-            template_type=template_type,
-            rng=rng,
-        )
-
-        if result is not None:
-            assert len(result) == n_atoms
-            validate_structure_with_diagnostics(
-                result,
-                context=f"seed={seed}, template_type={template_type}, n_atoms={n_atoms}",
-            )
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS[:2])
-    @pytest.mark.parametrize("target_n,magic_n", NEAR_MAGIC_SIZES)
-    def test_near_match_templates_larger_sizes(self, seed, target_n, magic_n):
-        """Test near-match templates with larger sizes (slow)."""
-        LARGE_CLUSTER_FACTOR = 2.0  # More lenient for larger structures
-        # Manual RNG creation needed for parametrized test with specific seeds
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * target_n
-        cell_side = compute_cell_side(comp)
-
-        templates = generate_template_matches(
-            composition=comp,
-            n_atoms=target_n,
-            rng=rng,
-            cell_side=cell_side,
-            connectivity_factor=LARGE_CLUSTER_FACTOR,
-            include_exact=False,
-            include_near=True,
-        )
-
-        for template in templates:
-            assert len(template) == target_n
-            validate_structure_with_diagnostics(
-                template,
-                connectivity_factor=LARGE_CLUSTER_FACTOR,
-                context=f"seed={seed}, target_n={target_n}",
-            )
-
-
-class TestConvexHullPlacementReliability:
-    """Tests verifying convex hull placement works reliably for normal cases."""
-
-    def test_convex_hull_placement_always_works(self, rng):
-        """Verify convex hull placement works reliably for normal cases (no fallbacks needed)."""
-        # Test seed+growth which uses convex hull placement
-        seed = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.2, 0]])
-        target_comp = ["Pt"] * 10
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-        # Should work with default parameters - convex hull placement should be reliable
-        result = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-            cell_side=cell_side,
-            rng=rng,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-
-        assert result is not None, "Convex hull placement should work for normal cases"
-        assert len(result) == len(target_comp)
-        assert get_composition_counts(
-            result.get_chemical_symbols()
-        ) == get_composition_counts(target_comp)
-        assert is_cluster_connected(result, connectivity_factor=CONNECTIVITY_FACTOR)
-
-    def test_seed_growth_convex_hull_reliable(self, rng):
-        """Verify seed+growth convex hull placement works reliably for normal cases."""
-        # Test various sizes that should work with convex hull placement
-        seed = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        sizes = [5, 8, 12, 15]
-
-        for size in sizes:
-            target_comp = ["Pt"] * size
-            cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-            result = grow_from_seed(
-                seed_atoms=seed,
-                target_composition=target_comp,
-                placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-                cell_side=cell_side,
-                rng=rng,
-            )
-
-            assert result is not None, (
-                f"Seed+growth convex hull placement should work for {size} atoms"
-            )
-            assert len(result) == size
-            assert is_cluster_connected(result)
-
-    def test_seed_combination_convex_hull_reliable(self, rng):
-        """Verify seed combination convex hull placement works reliably."""
-        seed1 = Atoms("Pt", positions=[[0, 0, 0]])
-        seed2 = Atoms("Au", positions=[[0, 0, 0]])
-
-        # Should work with default parameters
-        combined = combine_seeds(
-            seeds=[seed1, seed2],
-            cell_side=10.0,
-            separation_scaling=1.0,
+    def test_template_mode_sizes_and_fallback(self, comp, rng):
+        """Template mode builds valid structures for magic, near-magic, multi-element, and fallback sizes."""
+        atoms = create_initial_cluster(
+            comp,
+            mode="template",
             rng=rng,
             connectivity_factor=CONNECTIVITY_FACTOR,
+            placement_radius_scaling=1.3,
         )
-
-        assert combined is not None, "Seed combination should work reliably"
-        assert len(combined) == 2
-        assert get_composition_counts(
-            combined.get_chemical_symbols()
-        ) == get_composition_counts(["Pt", "Au"])
-
-    def test_default_parameters_sufficient_convex_hull(self, rng):
-        """Verify default parameters work for convex hull placement (shouldn't need relaxation)."""
-        seed = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.2, 0]])
-        target_comp = ["Pt"] * 8
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-        # Use default parameters - should work without relaxation
-        result = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-            cell_side=cell_side,
-            rng=rng,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-
-        assert result is not None, (
-            "Default parameters should be sufficient for convex hull placement"
-        )
-        assert len(result) == len(target_comp)
-        assert is_cluster_connected(result)
-
-    def test_large_clusters_convex_hull_works(self, rng):
-        """Verify large clusters work with convex hull placement using default parameters."""
-        seed = Atoms(
-            "Pt4", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.2, 0], [1.25, 0.73, 1.8]]
-        )
-        target_comp = ["Pt"] * 20
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-        # Large clusters should work with convex hull placement
-        result = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-            cell_side=cell_side,
-            rng=rng,
-        )
-
-        assert result is not None, (
-            "Large clusters should work with convex hull placement"
-        )
-        assert len(result) == len(target_comp)
-        assert is_cluster_connected(result)
-
-
-class TestTemplateGenerationOptimization:
-    """Tests for template generation optimizations."""
-
-    def test_exact_match_avoids_near_match_redundancy(self, rng):
-        """Test that exact magic number matches don't redundantly generate near matches."""
-        # Use exact magic number (13)
-        comp = ["Pt"] * 13
-
-        # Should work without redundant template generation
-        atoms = create_initial_cluster(comp, mode="smart", rng=rng)
-        assert len(atoms) == 13
-        assert get_composition_counts(
-            atoms.get_chemical_symbols()
-        ) == get_composition_counts(comp)
-
-
-# ---------------------------------------------------------------------
-# from test_mixed_compositions.py
-# ---------------------------------------------------------------------
-
-"""Consolidated tests for mixed compositions.
-
-This module was refactored to reduce duplication by parametrizing similar
-cases (bimetallic / trimetallic / multimetallic / small-mixed) while keeping
-edge cases and mode coverage explicit.
-"""
+        assert_cluster_valid(atoms, comp)
 
 
 @pytest.mark.parametrize(
-    "composition",
+    ("composition", "extra_kwargs"),
     [
-        ["Pt", "Au"],
-        ["Pt", "Au"] * 5,
-        ["Pt", "Au", "Au"] * 3,
-        ["Pt", "Pt", "Au"] * 3,
-        ["Pt"] + ["Au"] * 8,
-        ["Pt"] * 8 + ["Au"],
-        ["H", "Pt"] * 5,
-        ["Pt", "Au"] * 10,
+        (["H", "H", "Pt", "Pt", "Pt"], {}),
+        (["H", "Li", "Pt", "Au"] * 2, {}),
+        (
+            ["Pt", "Au"] * 6 + ["Pt"],
+            {
+                "mode": "smart",
+                "connectivity_factor": CONNECTIVITY_FACTOR,
+                "min_distance_factor": 0.5,
+            },
+        ),
+        (
+            ["Pt", "Au", "Pd"] * 4 + ["Pt"],
+            {
+                "mode": "smart",
+                "connectivity_factor": CONNECTIVITY_FACTOR,
+                "min_distance_factor": 0.5,
+            },
+        ),
     ],
 )
-def test_bimetallic_variants(composition, rng):
-    """Parametrized coverage of bimetallic composition shapes and sizes."""
-    atoms = create_initial_cluster(composition, rng=rng)
-    assert_cluster_valid(atoms, composition)
-
-
-@pytest.mark.parametrize(
-    "mode", ["smart", "random_spherical", "seed+growth", "template"]
-)
-def test_bimetallic_all_modes(mode, rng):
-    """Ensure basic bimetallic cases work across all initialization modes."""
-    composition = ["Pt", "Au"] * 3
-    atoms = create_initial_cluster(composition, mode=mode, rng=rng)
-    assert_cluster_valid(atoms, composition)
-
-
-@pytest.mark.parametrize(
-    "composition",
-    [
-        ["Pt", "Au", "Pd"] * 3,
-        ["Pt", "Pt", "Au", "Pd"] * 2 + ["Pt"],
-        ["Pt"] * 7 + ["Au"] + ["Pd"],
-        ["Li", "Pt", "Au"] * 3,
-        ["Pt", "Au", "Pd"] * 5,
-    ],
-)
-def test_trimetallic_variants(composition, rng):
-    """Parametrized trimetallic cases (equal/unequal/skewed/large)."""
-    atoms = create_initial_cluster(composition, rng=rng)
-    assert_cluster_valid(atoms, composition)
-
-
-@pytest.mark.parametrize(
-    "composition",
-    [["Pt", "Au", "Pd", "Ag"] * 2, ["Pt", "Au", "Pd", "Ag", "Cu"] * 2],
-)
-def test_multimetallic_variants(composition, rng):
-    """Parametrized coverage for 4+ element clusters."""
-    atoms = create_initial_cluster(composition, rng=rng)
-    assert_cluster_valid(atoms, composition)
-
-
-@pytest.mark.parametrize(
-    "composition",
-    [
-        ["Pt", "Au"],
-        ["Pt", "Pt", "Au"],
-        ["Pt", "Au", "Pd", "Pt"],
-        ["Pt", "Au", "Pd", "Ag", "Cu"],
-    ],
-)
-def test_small_mixed_compositions(composition, rng):
-    """Small (2-5 atom) mixed-composition smoke tests."""
-    atoms = create_initial_cluster(composition, rng=rng)
-    assert_cluster_valid(atoms, composition)
-
-
-@pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-def test_different_seeds_produce_diversity(seed):
-    """Different RNG seeds should produce diverse structures for mixed comps."""
-    composition = ["Pt", "Au"] * 5
-    rng_test, _ = create_paired_rngs(seed)
-    atoms = create_initial_cluster(composition, rng=rng_test)
-    assert_cluster_valid(atoms, composition)
-
-
-@pytest.mark.reproducibility
-@pytest.mark.requires_cache_isolation
-def test_reproducibility_same_seed(rng):
-    """Same seed produces identical structure and composition."""
-    composition = ["Pt", "Au"] * 5
-    rng1, rng2 = create_paired_rngs(42)
-    atoms1 = create_initial_cluster(composition, rng=rng1)
-    atoms2 = create_initial_cluster(composition, rng=rng2)
-
-    assert np.allclose(atoms1.get_positions(), atoms2.get_positions(), atol=1e-10)
-    assert atoms1.get_chemical_symbols() == atoms2.get_chemical_symbols()
-
-
-@pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-def test_trimetallic_diversity(seed):
-    """Parametrized diversity checks for trimetallic compositions."""
-    composition = ["Pt", "Au", "Pd"] * 4
-    rng_test, _ = create_paired_rngs(seed)
-    atoms = create_initial_cluster(composition, rng=rng_test)
-    assert_cluster_valid(atoms, composition)
-
-
-@pytest.mark.parametrize(
-    "composition",
-    [["H", "H", "Pt", "Pt", "Pt"], ["H", "Li", "Pt", "Au"] * 2],
-)
-def test_edge_case_mixed_compositions(composition, rng):
+def test_edge_case_mixed_compositions(composition, extra_kwargs, rng):
     """Edge cases: extreme size differences, magic numbers, strict connectivity."""
-    atoms = create_initial_cluster(composition, rng=rng)
+    atoms = create_initial_cluster(composition, rng=rng, **extra_kwargs)
     assert_cluster_valid(atoms, composition)
-
-
-@pytest.mark.parametrize(
-    "composition", [["Pt", "Au"] * 6 + ["Pt"], ["Pt", "Au", "Pd"] * 4 + ["Pt"]]
-)
-def test_magic_number_and_strict_connectivity(composition, rng):
-    atoms = create_initial_cluster(
-        composition,
-        mode="smart",
-        rng=rng,
-        connectivity_factor=CONNECTIVITY_FACTOR,
-        min_distance_factor=0.5,
-    )
-    assert_cluster_valid(atoms, composition)
-
-
-# ---------------------------------------------------------------------
-# from test_parameter_sensitivity.py
-# ---------------------------------------------------------------------
-
-"""Tests for parameter sensitivity and cross-mode comparisons.
-
-This module tests:
-- How initialization parameters affect cluster generation across modes
-- Cross-mode behavior comparisons
-- Parameter interactions
-- Performance scaling with cluster size
-
-These tests were identified as coverage gaps and are new additions
-to improve overall test suite coverage.
-"""
-
-
-class TestParameterSensitivity:
-    """Test how parameters affect cluster generation."""
-
-    @pytest.mark.parametrize(
-        "connectivity_factor",
-        [0.9, 1.0, 1.1, 1.3],
-    )
-    def test_connectivity_factor_impact(self, connectivity_factor, rng):
-        """Test that varying connectivity_factor affects cluster generation."""
-        comp = ["Pt"] * 8
-        atoms = create_initial_cluster(
-            comp,
-            mode="random_spherical",
-            connectivity_factor=connectivity_factor,
-            rng=rng,
-        )
-        assert len(atoms) == 8
-        assert_cluster_valid(atoms, comp, connectivity_factor=connectivity_factor)
-
-    @pytest.mark.parametrize(
-        "placement_radius_scaling",
-        [0.4, 0.6, 0.8, 1.0, 1.2],
-    )
-    def test_placement_radius_scaling_impact(self, placement_radius_scaling, rng):
-        """Test that varying placement_radius_scaling still yields a valid cluster."""
-        comp = ["Pt"] * 6
-        atoms = create_initial_cluster(
-            comp,
-            mode="smart",
-            placement_radius_scaling=placement_radius_scaling,
-            rng=rng,
-        )
-        assert atoms is not None
-        assert len(atoms) == 6
-        assert np.all(np.isfinite(atoms.get_positions()))
-        assert_cluster_valid(atoms, comp)
-
-    @pytest.mark.parametrize(
-        "vacuum",
-        [3.0, 5.0, 7.0, 10.0, 15.0],
-    )
-    def test_vacuum_impact_on_cluster(self, vacuum, rng):
-        """Test that vacuum parameter affects cell size appropriately."""
-        comp = ["Pt"] * 5
-        atoms1 = create_initial_cluster(
-            comp, mode="random_spherical", vacuum=3.0, rng=rng
-        )
-        atoms2 = create_initial_cluster(
-            comp, mode="random_spherical", vacuum=10.0, rng=rng
-        )
-
-        cell1 = atoms1.get_cell().lengths()
-        cell2 = atoms2.get_cell().lengths()
-
-        # Larger vacuum should result in larger cells
-        assert np.mean(cell2) > np.mean(cell1)
-
-    def test_parameter_interaction_connectivity_and_radius(self, rng):
-        """Test interaction between connectivity_factor and placement_radius_scaling."""
-        comp = ["Pt"] * 8
-
-        # Test different combinations
-        combinations = [
-            (0.8, 0.5),
-            (1.0, 0.7),
-            (1.2, 1.0),
-        ]
-
-        for cf, prs in combinations:
-            atoms = create_initial_cluster(
-                comp,
-                mode="smart",
-                connectivity_factor=cf,
-                placement_radius_scaling=prs,
-                rng=rng,
-            )
-            assert len(atoms) == 8
-            assert_cluster_valid(atoms, comp, check_connectivity=True)
-
-    @pytest.mark.reproducibility
-    @pytest.mark.requires_cache_isolation
-    @pytest.mark.parametrize("seed", [42, 123, 456, 789, 999])
-    def test_reproducibility_with_parameters(self, seed):
-        """Test that same parameters with same seed produce same structure."""
-        comp = ["Pt"] * 6
-
-        rng1, rng2 = create_paired_rngs(seed)
-        atoms1 = create_initial_cluster(
-            comp,
-            mode="seed+growth",
-            connectivity_factor=1.0,
-            placement_radius_scaling=0.7,
-            rng=rng1,
-        )
-
-        atoms2 = create_initial_cluster(
-            comp,
-            mode="seed+growth",
-            connectivity_factor=1.0,
-            placement_radius_scaling=0.7,
-            rng=rng2,
-        )
-
-        assert np.allclose(
-            atoms1.get_positions(),
-            atoms2.get_positions(),
-            atol=1e-6,
-        )
-
-
-class TestCrossModeComparison:
-    """Compare behavior across different initialization modes."""
-
-    def test_all_modes_produce_similar_composition(self, rng):
-        """Test that all modes respect composition exactly."""
-        comp = ["Pt", "Au", "Pd", "Pt", "Au"]
-
-        modes = ["random_spherical", "seed+growth", "smart"]
-
-        for mode in modes:
-            try:
-                atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-                assert_cluster_valid(atoms, comp)
-            except (ValueError, SCGOValidationError):
-                if mode == "template":
-                    pytest.skip("Template mode may fail for non-magic numbers")
-                raise
-
-    def test_mode_connectivity_consistency(self, rng):
-        """Test that all modes produce connected structures."""
-        comp = ["Pt"] * 10
-
-        modes = ["random_spherical", "seed+growth", "smart"]
-
-        for mode in modes:
-            try:
-                atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-                assert is_cluster_connected(atoms)
-            except (ValueError, SCGOValidationError):
-                if mode == "template":
-                    pytest.skip("Template mode may fail for non-magic numbers")
-                raise
-
-    def test_mode_diversity_comparison(self):
-        """Compare diversity of structures across modes."""
-        comp = ["Pt"] * 6
-
-        def structure_signature(atoms):
-            """Create a unique signature for cluster structure."""
-            p = atoms.get_positions()
-            d = np.linalg.norm(p[:, None, :] - p[None, :, :], axis=-1)
-            triu = d[np.triu_indices(len(p), k=1)]
-            return tuple(np.round(np.sort(triu), 4))
-
-        mode_diversities = {}
-
-        for mode in ["random_spherical", "seed+growth"]:
-            signatures = set()
-            for i in range(5):
-                rng, _ = create_paired_rngs(1000 + i)
-                atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-                signatures.add(structure_signature(atoms))
-
-            mode_diversities[mode] = len(signatures)
-
-        assert all(d >= 2 for d in mode_diversities.values())
-
-    def test_mode_performance_scaling(self, rng):
-        """Verify all initialization modes complete for small cluster sizes."""
-        modes = ["random_spherical", "seed+growth", "smart"]
-        sizes = [3, 5, 8]
-
-        for size in sizes:
-            comp = ["Pt"] * size
-            for mode in modes:
-                try:
-                    atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-                    assert len(atoms) == size
-                    assert is_cluster_connected(atoms) or size <= 2
-                except (ValueError, SCGOValidationError):
-                    if mode == "template":
-                        pytest.skip("Template mode may fail for non-magic numbers")
-                    raise
-
-
-class TestClusterSizeScaling:
-    """Test how algorithms scale with cluster size."""
-
-    @pytest.mark.parametrize("size", SMALL_SIZES)
-    def test_connectivity_scaling_small(self, size, rng):
-        """Test connectivity is maintained for small clusters."""
-        comp = ["Pt"] * size
-        atoms = create_initial_cluster(comp, mode="smart", rng=rng)
-
-        if size > 2:
-            assert is_cluster_connected(atoms)
-
-    @pytest.mark.parametrize("size", MEDIUM_SIZES)
-    @pytest.mark.slow
-    def test_connectivity_scaling_medium(self, size, rng):
-        """Test connectivity is maintained for medium clusters."""
-        comp = ["Pt"] * size
-        atoms = create_initial_cluster(comp, mode="smart", rng=rng)
-
-        if size > 2:
-            assert is_cluster_connected(atoms)
-
-    @pytest.mark.parametrize("size", LARGE_SIZES)
-    @pytest.mark.slow
-    def test_connectivity_scaling_large(self, size, rng):
-        """Test connectivity is maintained for large clusters."""
-        comp = ["Pt"] * size
-        atoms = create_initial_cluster(comp, mode="random_spherical", rng=rng)
-
-        if size > 2:
-            assert is_cluster_connected(atoms)
-
-    def test_cell_size_scales_with_cluster_size(self, rng):
-        """Test that cell size appropriately scales with cluster size."""
-        cell_sizes = {}
-
-        for size in [2, 5, 10, 15]:
-            comp = ["Pt"] * size
-            atoms = create_initial_cluster(comp, vacuum=6.0, rng=rng)
-            cell_volume = atoms.get_cell().volume
-            cell_sizes[size] = cell_volume
-
-        # Larger clusters should have larger cells
-        assert cell_sizes[15] > cell_sizes[10]
-        assert cell_sizes[10] > cell_sizes[5]
-        assert cell_sizes[5] > cell_sizes[2]
-
-    def test_position_variance_scales_with_size(self, rng):
-        """Test that positional variance increases with cluster size."""
-        position_ranges = {}
-
-        for size in [3, 5, 8, 12]:
-            comp = ["Pt"] * size
-            atoms = create_initial_cluster(comp, rng=rng)
-            positions = atoms.get_positions()
-            position_range = np.max(positions) - np.min(positions)
-            position_ranges[size] = position_range
-
-        # Larger clusters should have larger position spreads
-        assert position_ranges[12] > position_ranges[3]
-
-
-class TestCompositionVariety:
-    """Test parameter sensitivity across various compositions."""
-
-    @pytest.mark.parametrize(
-        "composition",
-        [
-            ["Pt"] * 4,
-            ["Au"] * 4,
-            ["Pd"] * 4,
-            ["Pt", "Pt", "Au", "Au"],
-            ["Pt", "Au", "Pd", "Pd"],
-            ["Pt", "Pt", "Pt", "Au"],
-        ],
-    )
-    def test_connectivity_across_compositions(self, composition, rng):
-        """Test that connectivity is maintained across different compositions."""
-        atoms = create_initial_cluster(composition, mode="smart", rng=rng)
-        assert_cluster_valid(atoms, composition)
-
-        if len(atoms) > 2:
-            assert is_cluster_connected(atoms)
-
-    @pytest.mark.parametrize(
-        "composition",
-        [
-            ["Pt"] * 5,
-            ["Au"] * 5,
-            ["Pt", "Pt", "Au", "Au", "Pd"],
-        ],
-    )
-    @pytest.mark.parametrize("cf", [0.8, 1.0, 1.2])
-    def test_parameter_robustness_across_elements(self, composition, cf, rng):
-        """Parameter sensitivity must be consistent: every combo yields a valid cluster."""
-        atoms = create_initial_cluster(
-            composition,
-            mode="seed+growth",
-            connectivity_factor=cf,
-            rng=rng,
-        )
-        assert atoms is not None
-        assert len(atoms) == len(composition)
-        assert np.all(np.isfinite(atoms.get_positions()))
-        assert_cluster_valid(atoms, composition)
-        assert is_cluster_connected(atoms)
-
-
-# ---------------------------------------------------------------------
-# from test_init_logging.py
-# ---------------------------------------------------------------------
-
-"""Test initialization logging to understand the duplicate messages."""
 
 
 def test_create_initial_cluster_batch_logs_and_returns_population(caplog, rng):
@@ -2182,6 +832,8 @@ def test_create_initial_cluster_batch_logs_and_returns_population(caplog, rng):
 
     assert isinstance(population, list)
     assert len(population) == n_structures
+    for atoms in population:
+        assert_cluster_valid(atoms, composition)
     # Ensure expected initialization log messages were emitted
     assert "Initialization for 4-atom clusters" in caplog.text
     assert "Strategy allocation" in caplog.text
@@ -2240,8 +892,8 @@ def test_seed_sampling_log_collector_groups_failures(caplog):
     _SeedSamplingLogCollector.emit_summary_if_any()
 
     assert caplog.text.count("no suitable seed") == 1
-    assert "Pt5x3 [unsuitable linear geometry]" in caplog.text
-    assert "Pt6x2 [need mixed seed geometries]" in caplog.text
+    assert "Pt5: 3 (unsuitable linear geometry)" in caplog.text
+    assert "Pt6: 2 (need mixed seed geometries)" in caplog.text
 
 
 def test_sample_suitable_seed_reports_specific_failure_reason(rng):
@@ -2261,7 +913,7 @@ def test_sample_suitable_seed_reports_specific_failure_reason(rng):
     assert "linear" in reason
 
 
-def test_sample_suitable_seed_uses_stable_sha256_position_digest(rng):
+def test_sample_suitable_seed_uses_stable_sha256_position_digest(rng) -> None:
     atoms = Atoms(
         "Pt4",
         positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]],
@@ -2278,6 +930,100 @@ def test_sample_suitable_seed_uses_stable_sha256_position_digest(rng):
     assert tried == {_get_positions_hash(atoms.get_positions())}
 
 
+def test_sample_suitable_seed_prefers_diversity_but_falls_back_to_same_geometry(
+    rng,
+) -> None:
+    """Same-geometry 3D seeds succeed via fallback instead of hard-rejecting."""
+    tet_3d = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.12],
+        ],
+    )
+    planar_pt4 = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [2.6, 2.6, 0.0],
+            [0.0, 2.6, 0.0],
+        ],
+    )
+
+    # 1. When a planar candidate exists alongside a 3D one and existing is ["3d"],
+    #    prefer the planar candidate and leave the skipped 3D candidate untried.
+    tried_mixed: set[str] = set()
+    chosen, reason = _sample_suitable_seed(
+        [(-10.0, tet_3d), (-5.0, planar_pt4)],
+        strategy=1,  # starts with lowest energy (3D)
+        tried_positions=tried_mixed,
+        existing_geometries=["3d"],
+        rng=rng,
+    )
+    assert chosen is not None and reason is None
+    assert _get_positions_hash(chosen.get_positions()) == _get_positions_hash(
+        planar_pt4.get_positions()
+    )
+    assert _get_positions_hash(tet_3d.get_positions()) not in tried_mixed
+
+    # 2. When ALL candidates are 3D and existing is ["3d"], fall back to the 3D seed.
+    tried_only_3d: set[str] = set()
+    fallback, reason = _sample_suitable_seed(
+        [(-10.0, tet_3d)],
+        strategy=1,
+        tried_positions=tried_only_3d,
+        existing_geometries=["3d"],
+        rng=rng,
+    )
+    assert fallback is not None and reason is None
+    assert _get_positions_hash(tet_3d.get_positions()) in tried_only_3d
+
+
+def test_try_seed_growth_succeeds_with_multi_seed_3d_db_combinations(
+    rng, tmp_path, monkeypatch
+):
+    """Multi-seed 3D DB combinations (Pt4 + Pt5) combine via DB seeds, not fallback."""
+    from scgo.initialization import initializers as init_mod
+
+    pt4_3d = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.12],
+        ],
+    )
+    pt5_3d = Atoms(
+        "Pt5",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.12],
+            [1.3, 0.75, -2.12],
+        ],
+    )
+    candidates_by_formula = {"Pt4": [(-10.0, pt4_3d)], "Pt5": [(-15.0, pt5_3d)]}
+    valid_combinations = [("Pt4", "Pt5")]
+
+    out = init_mod._try_seed_growth(
+        composition=["Pt"] * 9,
+        cell_side=compute_cell_side(["Pt"] * 9),
+        rng=rng,
+        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+        min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+        connectivity_factor=CONNECTIVITY_FACTOR,
+        candidates_by_formula=candidates_by_formula,
+        valid_combinations=valid_combinations,
+    )
+    assert out is not None
+    assert_cluster_valid(out, ["Pt"] * 9)
+
+
 def test_batch_seed_failures_are_grouped_not_repeated(
     caplog, rng, tmp_path, monkeypatch
 ):
@@ -2285,7 +1031,7 @@ def test_batch_seed_failures_are_grouped_not_repeated(
     from scgo.initialization import initializers as init_mod
 
     linear = Atoms("Pt3", positions=[[0, 0, 0], [0, 0, 2.5], [0, 0, 5.0]])
-    db_glob = _write_final_seed_db(tmp_path, [linear] * 3)
+    db_glob = write_formula_seed_dbs(tmp_path, [linear] * 3)
     # Keep linear seeds through the pre-filter so sampling records failures.
     monkeypatch.setattr(init_mod, "_filter_candidates_by_geometry", lambda c: c)
     caplog.set_level(logging.INFO)
@@ -2338,3 +1084,76 @@ def test_all_strategies_none_emits_warning_before_raise(caplog):
         and r.levelno == logging.WARNING
         for r in caplog.records
     )
+
+
+def test_run_indexed_tasks_wrapping_and_deterministic_lowest_index() -> None:
+    """run_indexed_tasks wraps consistently for workers==1 and picks lowest failing index for workers>1."""
+
+    from scgo.initialization._batch_runner import run_indexed_tasks
+
+    def _boom_seq(idx: int, _item: int) -> int:
+        if idx == 1:
+            raise ValueError("unexpected seq")
+        return idx
+
+    with pytest.raises(SCGORuntimeError, match=r"indexes \[1\]"):
+        run_indexed_tasks([0, 1, 2], _boom_seq, n_jobs=1, wrap_unexpected=True)
+
+    with pytest.raises(ValueError, match="unexpected seq"):
+        run_indexed_tasks([0, 1, 2], _boom_seq, n_jobs=1, wrap_unexpected=False)
+
+    # workers > 1: even when index 2 fails before index 0, lowest index 0 is chosen as cause.
+    import threading
+
+    idx2_failed = threading.Event()
+
+    def _boom_par(idx: int, _item: int) -> int:
+        if idx == 0:
+            idx2_failed.wait(timeout=2.0)
+            raise ValueError("err-0")
+        if idx == 2:
+            idx2_failed.set()
+            raise ValueError("err-2")
+        return idx
+
+    with pytest.raises(SCGORuntimeError) as exc_info:
+        run_indexed_tasks([0, 1, 2], _boom_par, n_jobs=3, wrap_unexpected=True)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert str(exc_info.value.__cause__) == "err-0"
+
+    # User errors (SCGOValidationError) take precedence and pick lowest index.
+    idx2_val_failed = threading.Event()
+
+    def _user_err_par(idx: int, _item: int) -> int:
+        if idx == 1:
+            idx2_val_failed.wait(timeout=2.0)
+            raise SCGOValidationError("val-1")
+        if idx == 2:
+            idx2_val_failed.set()
+            raise SCGOValidationError("val-2")
+        raise ValueError("runtime-0")
+
+    with pytest.raises(SCGOValidationError, match="val-1"):
+        run_indexed_tasks([0, 1, 2], _user_err_par, n_jobs=3, wrap_unexpected=True)
+
+
+def test_seed_sampling_log_collector_scoped_per_context(caplog) -> None:
+    """Context-scoped _SeedSamplingLogCollector instances do not bleed into the default collector."""
+    from scgo.initialization import initializers as init_mod
+
+    caplog.set_level(logging.INFO)
+    _SeedSamplingLogCollector.reset()
+
+    scoped = _SeedSamplingLogCollector()
+    token = init_mod._ACTIVE_SEED_COLLECTOR.set(scoped)
+    try:
+        _SeedSamplingLogCollector.record("Pt7", "scoped failure")
+    finally:
+        init_mod._ACTIVE_SEED_COLLECTOR.reset(token)
+
+    # Default collector should be completely empty.
+    _SeedSamplingLogCollector.emit_summary_if_any()
+    assert "scoped failure" not in caplog.text
+
+    scoped.emit_instance()
+    assert "Pt7: 1 (scoped failure)" in caplog.text

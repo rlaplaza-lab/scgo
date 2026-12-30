@@ -19,12 +19,7 @@ project = "SCGO"
 copyright = "2026, R. Laplaza"
 author = "R. Laplaza"
 
-try:
-    from importlib.metadata import version as _pkg_version
-
-    release = _pkg_version("scgo")
-except Exception:
-    from scgo import __version__ as release
+from scgo._version import __version__ as release
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
@@ -34,13 +29,12 @@ extensions = [
     "sphinx.ext.napoleon",
     "sphinx.ext.viewcode",
     "sphinx.ext.intersphinx",
-    "sphinx.ext.todo",
     "sphinx.ext.mathjax",
     "sphinx_copybutton",
     "sphinx_autodoc_typehints",
 ]
 
-# Napoleon settings for Google-style docstrings
+# Napoleon settings for Google- and NumPy-style docstrings
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False
 napoleon_use_param = True
@@ -69,10 +63,20 @@ nitpick_ignore = [
     ("py:class", "ase_ga.offspring_creator.OffspringCreator"),
     ("py:func", "ase.Atoms.get_distance"),
     ("py:class", "scipy.spatial._qhull.ConvexHull"),
-    ("py:class", "InFlightAutoBatcher"),
+    ("py:class", "scgo.calculators.inner_calculator.InnerDelegatingCalculator"),
+    ("py:class", "scgo.ase_ga_patches.mutations._operator_base.MutationOperator"),
+    ("py:class", "scgo.ase_ga_patches.mutations.rattle._RattleBase"),
+    ("py:class", "scgo.calculators.dispersion._DispersionUnset"),
+    ("py:class", "scgo.surface.deposition._SlabDepositionContext"),
+    ("py:class", "scgo.cluster_adsorbate._fragment_mutation._FragmentMutation"),
+    ("py:class", "scgo.algorithms.start_generators._BaseStartGenerator"),
+    ("py:class", "scgo.ts_search.neb_checkpoint._Unset"),
+    ("py:obj", "scgo.utils.cache._K"),
+    ("py:obj", "scgo.utils.cache._V"),
 ]
 
 nitpick_ignore_regex = [
+    (r"py:(class|func|method|mod|data|attr|exc|meth)", r"torch\..*"),
     (r"py:(class|func|method|mod|data|attr|exc|meth)", r"torch_sim\..*"),
     (r"py:(class|func|method|mod|data|attr|exc|meth)", r"ase\..*"),
     (r"py:(class|func|method|mod|data|attr|exc|meth)", r"ase_ga\..*"),
@@ -111,6 +115,9 @@ autodoc_mock_imports = [
     "fairchem.core",
     "e3nn",
     "nvalchemi_toolkit_ops",
+    "nvalchemiops",
+    "upet",
+    "metatomic_torchsim",
 ]
 
 autodoc_default_options = {
@@ -123,30 +130,35 @@ autodoc_default_options = {
 # -- Options for intersphinx -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/extensions/intersphinx.html
 
-# Prefer local inventories when present (avoids hung inventory fetches).
-_inv = _repo_root / ".release_logs" / "inv"
+# Prefer committed local inventories (docs/source/_inv) so CI does not depend on
+# docs.python.org / numpy.org being reachable. Optional refresh cache under
+# .release_logs/inv is used when present (e.g. after a local inventory update).
+_inv_candidates = (
+    _repo_root / "docs" / "source" / "_inv",
+    _repo_root / ".release_logs" / "inv",
+)
+
+
+def _local_inv(name: str) -> str | None:
+    for root in _inv_candidates:
+        path = root / name
+        if path.is_file():
+            return str(path)
+    return None
+
+
 intersphinx_mapping = {
-    "python": (
-        "https://docs.python.org/3",
-        str(_inv / "python.inv") if (_inv / "python.inv").is_file() else None,
-    ),
-    "numpy": (
-        "https://numpy.org/doc/stable/",
-        str(_inv / "numpy.inv") if (_inv / "numpy.inv").is_file() else None,
-    ),
+    "python": ("https://docs.python.org/3", _local_inv("python.inv")),
+    "numpy": ("https://numpy.org/doc/stable/", _local_inv("numpy.inv")),
 }
 # Avoid indefinite hangs when inventory hosts are slow or unreachable.
 intersphinx_timeout = 30
-
-# -- Options for todo extension -----------------------------------------------
-# https://www.sphinx-doc.org/en/master/usage/extensions/todo.html
-
-todo_include_todos = False
 
 
 # -- Custom roles ------------------------------------------------------------
 
 from docutils import nodes
+
 
 def doi_role(name, rawtext, text, lineno, inliner, options=None, content=None):
     options = options or {}
@@ -158,8 +170,13 @@ def doi_role(name, rawtext, text, lineno, inliner, options=None, content=None):
     else:
         label, target = text, None
     if target:
-        return [nodes.reference(rawtext, label, refuri="https://doi.org/" + target, **options)], []
+        return [
+            nodes.reference(
+                rawtext, label, refuri="https://doi.org/" + target, **options
+            )
+        ], []
     return [nodes.Text(label)], []
+
 
 def setup(app):
     app.add_role("doi", doi_role)

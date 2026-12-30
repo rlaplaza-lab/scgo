@@ -21,43 +21,35 @@ own modules; cross-references use the fully qualified paths.
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: _*
    :no-index:
 
-.. automodule:: scgo.initialization.initialization_config
+Initialization steric/connectivity constants
+(:mod:`scgo.initialization.initialization_config`) are documented in
+:doc:`initialization`. Adsorbate structure validation, rigid-bond constraints,
+and local relaxation helpers (:mod:`scgo.cluster_adsorbate.validation`,
+:func:`~scgo.cluster_adsorbate.constraints.attach_adsorbate_internal_geometry_constraints`,
+and :func:`~scgo.cluster_adsorbate.relax.relax_metal_cluster_with_adsorbate`)
+are documented in :doc:`cluster_adsorbate`.
+
+.. automodule:: scgo.algorithms.partition_metadata
    :members:
    :undoc-members:
    :show-inheritance:
    :exclude-members: _*
-   :no-index:
 
-.. automodule:: scgo.cluster_adsorbate.validation
+.. automodule:: scgo.algorithms.search_context
    :members:
    :undoc-members:
    :show-inheritance:
    :exclude-members: _*
-   :no-index:
 
-.. automodule:: scgo.cluster_adsorbate.relax
+.. automodule:: scgo.algorithms.start_generators
    :members:
    :undoc-members:
    :show-inheritance:
    :exclude-members: _*
-   :no-index:
 
-.. automodule:: scgo.cluster_adsorbate.constraints
-   :members:
-   :undoc-members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
-
-.. autofunction:: scgo.cluster_adsorbate.constraints.attach_adsorbate_internal_geometry_constraints
-   :no-index:
-.. autofunction:: scgo.cluster_adsorbate.relax.relax_metal_cluster_with_adsorbate
-   :no-index:
-
-.. automodule:: scgo.algorithms.ga_common
+.. automodule:: scgo.algorithms.ga_operators
    :members:
    :undoc-members:
    :show-inheritance:
@@ -70,6 +62,36 @@ own modules; cross-references use the fully qualified paths.
    :exclude-members: _*
 
 .. automodule:: scgo.ts_search.transition_state
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_alignment
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_interpolation
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_checkpoint
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_finalize
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_execution
    :members:
    :undoc-members:
    :show-inheritance:

@@ -2,20 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from dataclasses import replace
 
 import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.geometry_helpers import (
-    _find_connected_components,
-    validate_cluster_structure,
-)
-from scgo.initialization.initialization_config import (
-    CONNECTIVITY_FACTOR,
-    MIN_DISTANCE_FACTOR_DEFAULT,
-)
+from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.connectivity_factor import (
@@ -28,20 +22,10 @@ from scgo.system_types.policy import (
     SystemType,
     get_system_policy,
     resolve_connectivity_factor,
-    resolve_structure_mic,
+    resolve_physical_mic,
 )
-
-if TYPE_CHECKING:
-    from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-
-
-def _not_connected_message(n_components: int) -> str:
-    return (
-        "Structure is not connected "
-        f"(found {n_components} connected components; enable "
-        "allow_cluster_fragmentation and/or allow_adsorbate_surface_detachment "
-        "to permit splits)"
-    )
+from scgo.system_types.structure_validation import StructureValidationPolicy
+from scgo.utils.validation import format_symbols_preview, validation_context_prefix
 
 
 def _n_slab_for_mobile(
@@ -56,161 +40,6 @@ def _n_slab_for_mobile(
     if surface_config is not None and get_system_policy(system_type).uses_surface:
         return len(surface_config.slab)
     return 0
-
-
-def validate_connectivity_policy(
-    atoms: Atoms,
-    *,
-    uses_surface: bool,
-    n_slab: int,
-    n_core_mobile: int,
-    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-    use_mic: bool,
-    allow_cluster_fragmentation: bool = False,
-    allow_adsorbate_surface_detachment: bool = False,
-    surface_normal_axis: int = 2,
-    slab_stacking_cutoff_a: float | None = None,
-) -> tuple[bool, str]:
-    """Single system-dependent connectivity gate (connected components + slab contact).
-
-    Surface systems operate on the mobile slice ``atoms[n_slab:]`` and require every
-    connected subgroup (classified as ``core`` / ``mixed`` / ``ads_only`` per
-    ``n_core_mobile``) to touch the slab, honoring the fragmentation / detachment
-    toggles. When ``slab_stacking_cutoff_a`` is set (layered-crystal templates),
-    nearest-neighbor stacking against the frozen top layer also counts as contact.
-    Non-surface systems operate on the whole structure and require exactly
-    one connected component (core and adsorbate must be bonded). The
-    ``allow_cluster_fragmentation`` / ``allow_adsorbate_surface_detachment`` toggles
-    are surface-only and ignored on the non-surface path: a non-surface structure is
-    always required to form a single connected component.
-
-    Connected components are computed exactly once.
-    """
-    if uses_surface:
-        return _validate_surface_connectivity_policy(
-            atoms,
-            n_slab=n_slab,
-            n_core_mobile=n_core_mobile,
-            connectivity_factor=connectivity_factor,
-            use_mic=use_mic,
-            allow_cluster_fragmentation=allow_cluster_fragmentation,
-            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-            surface_normal_axis=surface_normal_axis,
-            slab_stacking_cutoff_a=slab_stacking_cutoff_a,
-        )
-    return _validate_gas_connectivity_policy(atoms, connectivity_factor, use_mic)
-
-
-def _validate_gas_connectivity_policy(
-    atoms: Atoms,
-    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-    use_mic: bool,
-) -> tuple[bool, str]:
-    """Non-surface path: the whole structure must be one connected component."""
-    components = _find_connected_components(atoms, connectivity_factor, use_mic)
-    if len(components) != 1:
-        return False, _not_connected_message(len(components))
-    return True, ""
-
-
-def _validate_surface_connectivity_policy(
-    atoms: Atoms,
-    *,
-    n_slab: int,
-    n_core_mobile: int,
-    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-    use_mic: bool,
-    allow_cluster_fragmentation: bool,
-    allow_adsorbate_surface_detachment: bool,
-    surface_normal_axis: int,
-    slab_stacking_cutoff_a: float | None = None,
-) -> tuple[bool, str]:
-    """Surface path: connected subgroups, each touching the slab.
-
-    The slab-contact helpers live in ``scgo.surface.validation``; keep this
-    import inside the function. Hoisting it while that module top-imports
-    ``validate_connectivity_policy`` from this package would recreate a cycle.
-    """
-    from scgo.surface.validation import (
-        _adsorbate_subgroup_touches_slab,
-        _check_mobile_touches_slab,
-        _classify_mobile_component,
-    )
-
-    mobile = atoms[n_slab:]
-    n_ads = len(mobile)
-    if n_ads < 2:
-        return _check_mobile_touches_slab(
-            atoms,
-            n_slab,
-            connectivity_factor=connectivity_factor,
-            use_mic=use_mic,
-            surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=slab_stacking_cutoff_a,
-        )
-
-    components = _find_connected_components(mobile, connectivity_factor, use_mic)
-    subgroups = list(components.values())
-    allow_split = allow_cluster_fragmentation or allow_adsorbate_surface_detachment
-
-    if not allow_split:
-        if len(subgroups) != 1:
-            return False, _not_connected_message(len(subgroups))
-        return _check_mobile_touches_slab(
-            atoms,
-            n_slab,
-            connectivity_factor=connectivity_factor,
-            use_mic=use_mic,
-            surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=slab_stacking_cutoff_a,
-        )
-
-    core_like: list[list[int]] = []
-    ads_only: list[list[int]] = []
-    for subgroup in subgroups:
-        kind = _classify_mobile_component(subgroup, n_core_mobile)
-        if kind == "ads_only":
-            ads_only.append(subgroup)
-        else:
-            core_like.append(subgroup)
-
-    if allow_cluster_fragmentation and not allow_adsorbate_surface_detachment:
-        if ads_only:
-            return (
-                False,
-                "Detached adsorbate-only mobile subgroups are not allowed "
-                "(set allow_adsorbate_surface_detachment=True to permit adsorbates "
-                "on the slab without cluster contact)",
-            )
-    elif (
-        allow_adsorbate_surface_detachment
-        and not allow_cluster_fragmentation
-        and len(core_like) != 1
-    ):
-        return (
-            False,
-            "Exactly one core-connected mobile component is required when "
-            f"allow_cluster_fragmentation=False (found {len(core_like)} "
-            "core/mixed components)",
-        )
-
-    for subgroup in subgroups:
-        if not _adsorbate_subgroup_touches_slab(
-            atoms,
-            n_slab,
-            subgroup,
-            connectivity_factor=connectivity_factor,
-            use_mic=use_mic,
-            surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=slab_stacking_cutoff_a,
-        ):
-            return (
-                False,
-                "Every mobile subgroup must touch the slab "
-                f"(subgroup size {len(subgroup)} has no slab contact within "
-                f"connectivity_factor={format_connectivity_factor(normalize_connectivity_factor(connectivity_factor))})",
-            )
-    return True, ""
 
 
 def validate_mobile_symbols_match_adsorbate_definition(
@@ -236,15 +65,9 @@ def validate_mobile_symbols_match_adsorbate_definition(
         )
 
     if mobile != expected:
-        head_limit = 12
-        expected_head = str(expected[:head_limit]) + (
-            "..." if len(expected) > head_limit else ""
-        )
-        mobile_head = str(mobile[:head_limit]) + (
-            "..." if len(mobile) > head_limit else ""
-        )
         raise SCGOValidationError(
-            f"Mobile symbols mismatch. Expected: {expected_head}; got: {mobile_head}."
+            f"Mobile symbols mismatch. Expected: {format_symbols_preview(expected)}; "
+            f"got: {format_symbols_preview(mobile)}."
         )
 
 
@@ -255,15 +78,8 @@ def validate_structure_for_system_type(
     surface_config: SurfaceSystemConfig | None = None,
     n_slab: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor
-    | None = None,
-    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
-    allow_cluster_fragmentation: bool = False,
-    allow_adsorbate_surface_detachment: bool = False,
-    enforce_adsorbate_subgraph_integrity: bool = True,
-    binding_penetration_tolerance_a: float = 0.1,
-    n_slab_deposit: int | None = None,
+    validation: StructureValidationPolicy | None = None,
+    rewrite_point_group: bool = True,
 ) -> None:
     """Apply system-type-specific structural validation.
 
@@ -277,161 +93,401 @@ def validate_structure_for_system_type(
         surface_config: Surface configuration (for surface systems)
         n_slab: Number of slab atoms (for surface systems)
         adsorbate_definition: Adsorbate definition (for adsorbate systems)
-        connectivity_factor: Explicit connectivity factor (float or per-element/pair
-            dict), used verbatim when not None. Otherwise resolved from
-            ``cluster_adsorbate_config`` then ``surface_config`` then the module
-            default (precedence matches :func:`resolve_connectivity_factor`).
-        cluster_adsorbate_config: Per-config connectivity factor source. When
-            ``connectivity_factor`` is None, its ``structure_connectivity_factor``
-            is honored (overriding ``surface_config``).
-        allow_cluster_fragmentation: For surface systems, allow multiple disconnected
-            core-bearing mobile subgroups (each must touch the slab).
-        allow_adsorbate_surface_detachment: For surface systems, allow adsorbate-only
-            mobile subgroups on the slab without cluster contact (requires exactly
-            one core/mixed subgroup when fragmentation is disabled).
-        enforce_adsorbate_subgraph_integrity: When True, require each adsorbate
-            fragment to remain internally connected.
-        n_slab_deposit: Frozen-prefix length for slab-as-search-target deposit
-            and connectivity checks. Tag partition and mobile-symbol matching
-            still use ``n_slab`` (the full slab). When the search-mobile region
-            includes original top-layer atoms, slab contact follows the
-            template: covalent if the template layers covalently bind, otherwise
-            van der Waals stacking derived from the template interlayer.
+        validation: Connectivity factor, fragmentation flags, penetration
+            tolerance, and ``n_slab_deposit``. ``None`` uses the policy defaults.
+            ``n_slab_deposit`` is the frozen-prefix length for slab-as-search-target
+            deposit and connectivity checks. Tag partition and mobile-symbol
+            matching still use ``n_slab`` (the full slab).
     """
-    # Lazy on purpose: surface.validation top-imports validate_connectivity_policy
-    # from this package; hoisting both sides would recreate a two-module cycle.
     from scgo.cluster_adsorbate.validation import (
         validate_adsorbate_fragment_integrity,
     )
+    from scgo.initialization.geometry_helpers import (
+        format_clash_error,
+        get_structure_diagnostics,
+    )
     from scgo.surface.validation import (
+        effective_deposit_validation_policy,
         layer_stacking_cutoff_from_template,
+        not_connected_message,
+        resolve_slab_stacking_cutoff,
         validate_supported_cluster_deposit,
         validate_surface_config_slab_prefix,
     )
 
+    if len(atoms) == 0:
+        raise SCGOValidationError("Structure is empty")
+
+    flags = validation if validation is not None else StructureValidationPolicy()
+    connectivity_factor = flags.connectivity_factor
+    cluster_adsorbate_config = flags.cluster_adsorbate_config
+    enforce_adsorbate_subgraph_integrity = flags.enforce_adsorbate_subgraph_integrity
+    n_slab_deposit = flags.n_slab_deposit
+
     policy = get_system_policy(system_type)
+    if policy.uses_surface and surface_config is None:
+        raise SCGOValidationError(
+            "surface_config is required for surface system validation."
+        )
+
+    # Validate slab prefix and mobile symbol layout BEFORE point-group rewriting
+    # so invalid layouts fail fast without mutating ``atoms`` in place.
+    if policy.uses_surface and surface_config is not None:
+        validate_surface_config_slab_prefix(atoms, surface_config)
+    n_mobile_slab = (
+        _n_slab_for_mobile(
+            system_type=system_type,
+            n_slab=n_slab,
+            surface_config=surface_config,
+        )
+        if policy.uses_surface
+        else 0
+    )
+    if policy.has_adsorbate and adsorbate_definition is not None:
+        validate_mobile_symbols_match_adsorbate_definition(
+            atoms, n_mobile_slab, adsorbate_definition
+        )
+
+    def _run_point_group_validation() -> None:
+        # Lazy: validate -> analyze imports molsymm.
+        from scgo.symmetry.validate import apply_point_group_validation
+
+        apply_point_group_validation(
+            atoms,
+            system_type=system_type,
+            n_slab=int(n_mobile_slab),
+            adsorbate_definition=adsorbate_definition,
+            validation=flags,
+            rewrite=rewrite_point_group,
+        )
+
+    defer_point_group = flags.target_point_group is None or not rewrite_point_group
+    if not defer_point_group:
+        _run_point_group_validation()
     cf = resolve_connectivity_factor(
         connectivity_factor,
         cluster_adsorbate_config=cluster_adsorbate_config,
         surface_config=surface_config,
     )
-    if policy.uses_surface:
-        if surface_config is None:
-            raise SCGOValidationError(
-                "surface_config is required for surface system validation."
+    min_dist_factor = (
+        cluster_adsorbate_config.effective_min_distance_factor
+        if cluster_adsorbate_config is not None
+        else BLMIN_RATIO_DEFAULT
+    )
+    if policy.uses_surface and surface_config is not None:
+        from scgo.utils.geometry_math import in_plane_pbc_mask
+
+        template_slab = surface_config.slab
+        atoms_for_surface = atoms
+        if (
+            policy.slab_is_search_target
+            and n_slab_deposit is None
+            and len(atoms) >= len(surface_config.slab)
+            and not surface_config.fix_all_slab_atoms
+            and (
+                surface_config.n_relax_top_slab_layers is not None
+                or surface_config.n_fix_bottom_slab_layers is not None
             )
-        if policy.requires_slab_prefix_validation:
-            validate_surface_config_slab_prefix(atoms, surface_config)
-        if policy.needs_supported_deposit_validation:
+        ):
+            from scgo.surface.partition import resolve_slab_search_partition
+
+            part = resolve_slab_search_partition(surface_config)
+            n_slab_deposit = part.n_fixed
+            if part.fixed_indices != tuple(range(part.n_fixed)):
+                order = list(part.fixed_indices) + list(part.mobile_slab_indices)
+                template_slab = surface_config.slab[order]
+                n_s = len(surface_config.slab)
+                pos_ax = atoms.get_positions()[:n_s, surface_config.surface_normal_axis]
+                fixed_idx = np.asarray(part.fixed_indices, dtype=int)
+                mob_idx = np.asarray(part.mobile_slab_indices, dtype=int)
+                if len(fixed_idx) > 0 and len(mob_idx) > 0:
+                    gap_reordered = float(
+                        np.mean(pos_ax[part.n_fixed :])
+                        - np.mean(pos_ax[: part.n_fixed])
+                    )
+                    gap_unreordered = float(
+                        np.mean(pos_ax[mob_idx]) - np.mean(pos_ax[fixed_idx])
+                    )
+                    if gap_unreordered > gap_reordered + 1e-3:
+                        atoms_for_surface = atoms[order + list(range(n_s, len(atoms)))]
+        use_mic = resolve_physical_mic(
+            system_type, surface_config, atoms=atoms_for_surface
+        )
+
+        def _mask_surface_pbc(struct: Atoms) -> Atoms:
+            if not use_mic:
+                return struct
+            eff = in_plane_pbc_mask(
+                struct.cell, struct.pbc, surface_config.surface_normal_axis
+            )
+            if np.array_equal(struct.pbc, eff):
+                return struct
+            masked = struct.copy()
+            masked.set_pbc(eff)
+            return masked
+
+        if policy.needs_supported_deposit_validation or (
+            policy.slab_is_search_target and n_slab_deposit is not None
+        ):
             # For slab-as-search-target the mobile search region is
             # [n_fixed : total] (mobile top layers + adsorbate), so the deposit
-            # boundary must be the fixed prefix, NOT the total slab. The total
-            # slab is still the correct boundary for the slab-prefix structural
-            # and tag-partition checks (handled elsewhere).
+            # boundary is the fixed prefix, NOT the total slab.
             n_slab_full = int(
                 n_slab if n_slab is not None else len(surface_config.slab)
             )
-            if policy.slab_is_search_target and n_slab_deposit is not None:
-                n_slab_eff = int(n_slab_deposit)
-                n_mobile_slab_search = max(0, n_slab_full - n_slab_eff)
-            else:
-                n_slab_eff = n_slab_full
-                n_mobile_slab_search = 0
-            use_mic = resolve_structure_mic(system_type, surface_config)
-            stacking_cutoff = None
-            if n_mobile_slab_search > 0:
-                stacking_cutoff = layer_stacking_cutoff_from_template(
-                    surface_config.slab,
+            n_slab_eff = (
+                int(n_slab_deposit)
+                if (policy.slab_is_search_target and n_slab_deposit is not None)
+                else n_slab_full
+            )
+            n_mobile_slab_search = max(0, n_slab_full - n_slab_eff)
+            axis = surface_config.surface_normal_axis
+            layer_thresh = surface_config.layer_cluster_threshold_ang
+            frag_lengths = (
+                list(adsorbate_definition.effective_fragment_lengths)
+                if adsorbate_definition is not None
+                else None
+            )
+
+            def _check_deposit(
+                target: Atoms,
+                prefix_len: int,
+                *,
+                n_core: int | None,
+                frags: list[int] | None,
+                stacking: float | None,
+                allow_fragmentation_override: bool = False,
+            ) -> None:
+                eff_flags = effective_deposit_validation_policy(
+                    flags, n_core_mobile=n_core, adsorbate_fragment_lengths=frags
+                )
+                if allow_fragmentation_override:
+                    eff_flags = replace(eff_flags, allow_cluster_fragmentation=True)
+                ok, msg = validate_supported_cluster_deposit(
+                    target,
+                    prefix_len,
+                    surface_normal_axis=axis,
+                    use_mic=use_mic,
+                    min_distance_factor=min_dist_factor,
+                    connectivity_factor=cf,
+                    n_core_mobile=n_core,
+                    adsorbate_fragment_lengths=frags,
+                    validation=eff_flags,
+                    slab_stacking_cutoff_a=stacking,
+                    layer_cluster_threshold_ang=layer_thresh,
+                )
+                if not ok:
+                    raise SCGOValidationError(msg)
+
+            def _template_layer_stacking() -> float | None:
+                return layer_stacking_cutoff_from_template(
+                    template_slab,
                     n_slab_eff,
-                    surface_normal_axis=surface_config.surface_normal_axis,
+                    surface_normal_axis=axis,
                     connectivity_factor=cf,
                     use_mic=use_mic,
+                    layer_cluster_threshold_ang=layer_thresh,
                 )
-            if adsorbate_definition is not None:
-                n_core_for_deposit = n_mobile_slab_search + int(
-                    adsorbate_definition.n_core
+
+            def _slab_vdw_cutoff(mob_syms: Sequence[str]) -> float | None:
+                return resolve_slab_stacking_cutoff(
+                    surface_config.slab,
+                    surface_normal_axis=axis,
+                    connectivity_factor=cf,
+                    use_mic=use_mic,
+                    mobile_symbols=mob_syms,
+                    adsorption_height_min=surface_config.adsorption_height_min,
+                    layer_cluster_threshold_ang=layer_thresh,
+                )
+
+            if (
+                policy.slab_is_search_target
+                and policy.has_adsorbate
+                and n_mobile_slab_search > 0
+                and n_slab_full < len(atoms)
+            ):
+                # Validate slab-as-search-target + adsorbate in two layers:
+                # (1) mobile top slab layer(s) against frozen prefix, then
+                # (2) adsorbate fragment(s) against the full slab.
+                _check_deposit(
+                    atoms[:n_slab_full],
+                    n_slab_eff,
+                    n_core=None,
+                    frags=None,
+                    stacking=_template_layer_stacking(),
+                    allow_fragmentation_override=True,
+                )
+                _check_deposit(
+                    atoms,
+                    n_slab_full,
+                    n_core=0,
+                    frags=frag_lengths,
+                    stacking=_slab_vdw_cutoff(
+                        atoms.get_chemical_symbols()[n_slab_full:]
+                    ),
                 )
             else:
-                n_core_for_deposit = None
-            ok, msg = validate_supported_cluster_deposit(
-                atoms,
-                n_slab_eff,
-                surface_normal_axis=surface_config.surface_normal_axis,
-                use_mic=use_mic,
-                connectivity_factor=cf,
-                n_core_mobile=n_core_for_deposit,
-                adsorbate_fragment_lengths=(
-                    list(adsorbate_definition.adsorbate_fragment_lengths)
+                n_core_for_deposit: int | None = (
+                    n_mobile_slab_search + int(adsorbate_definition.n_core)
                     if adsorbate_definition is not None
                     else None
-                ),
-                allow_cluster_fragmentation=allow_cluster_fragmentation,
-                allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-                binding_penetration_tolerance_a=binding_penetration_tolerance_a,
-                slab_stacking_cutoff_a=stacking_cutoff,
+                )
+                stacking_cutoff: float | None = None
+                if n_mobile_slab_search > 0:
+                    stacking_cutoff = _template_layer_stacking()
+                elif n_slab_eff < len(atoms):
+                    mobile_syms = atoms.get_chemical_symbols()[n_slab_eff:]
+                    core_syms_for_vdw = (
+                        mobile_syms[:n_core_for_deposit]
+                        if n_core_for_deposit is not None and n_core_for_deposit > 0
+                        else mobile_syms
+                    )
+                    stacking_cutoff = _slab_vdw_cutoff(core_syms_for_vdw)
+                if (
+                    policy.slab_is_search_target
+                    and n_mobile_slab_search == 0
+                    and n_slab_full >= 2
+                ):
+                    slab_slice = _mask_surface_pbc(atoms_for_surface[:n_slab_full])
+                    slab_diag = get_structure_diagnostics(
+                        slab_slice,
+                        min_dist_factor,
+                        cf,
+                        use_mic=use_mic,
+                        check_connectivity=False,
+                        compute_gap=False,
+                    )
+                    if slab_diag.has_clashes:
+                        raise SCGOValidationError(
+                            format_clash_error(
+                                slab_diag.clash_details,
+                                min_dist_factor,
+                                header=(
+                                    f"Validation failed for {atoms_for_surface[:n_slab_full].get_chemical_formula()} "
+                                    f"surface slab ({n_slab_full} atoms):"
+                                ),
+                            )
+                        )
+                _check_deposit(
+                    atoms_for_surface,
+                    n_slab_eff,
+                    n_core=n_core_for_deposit,
+                    frags=frag_lengths,
+                    stacking=stacking_cutoff,
+                    allow_fragmentation_override=(
+                        policy.slab_is_search_target and n_mobile_slab_search > 0
+                    ),
+                )
+        elif system_type == "surface" and len(atoms) >= 2:
+            # Bare surface with all slab atoms fixed:
+            # still enforce steric clash checks under in-plane MIC so fused slabs fail fast.
+            diagnostics = get_structure_diagnostics(
+                _mask_surface_pbc(atoms_for_surface),
+                min_dist_factor,
+                cf,
+                use_mic=use_mic,
+                check_connectivity=False,
+                compute_gap=False,
+            )
+            if diagnostics.has_clashes:
+                raise SCGOValidationError(
+                    format_clash_error(
+                        diagnostics.clash_details,
+                        min_dist_factor,
+                        header=(
+                            f"Validation failed for {atoms.get_chemical_formula()} surface slab "
+                            f"({len(atoms)} atoms):"
+                        ),
+                    )
+                )
+    else:
+        # Non-surface (gas_cluster_adsorbate or bare gas_cluster). Rigid
+        # adsorbate fragments get the same intra-fragment CLASH_HARD_CAP_FACTOR
+        # exemption as surface deposits so short-bond species (N2, CO) pass at
+        # elevated structure_min_distance_factor.
+        gas_frag_lengths = (
+            list(adsorbate_definition.effective_fragment_lengths)
+            if (policy.has_adsorbate and adsorbate_definition is not None)
+            else None
+        )
+        gas_dist_mat: np.ndarray | None = None
+        if gas_frag_lengths and adsorbate_definition is not None:
+            from scgo.initialization.atomic_radii import covalent_radii_array
+            from scgo.initialization.geometry_helpers import find_connected_components
+            from scgo.surface.validation import _check_mobile_self_clash
+            from scgo.utils.geometry_math import pairwise_distances
+
+            gas_radii = covalent_radii_array(atoms.get_chemical_symbols())
+            gas_dist_mat = (
+                pairwise_distances(atoms.get_positions(), use_mic=False)
+                if len(atoms) >= 2
+                else np.zeros((len(atoms), len(atoms)), dtype=float)
+            )
+            ok, err = _check_mobile_self_clash(
+                gas_radii,
+                d_mob=gas_dist_mat,
+                min_distance_factor=min_dist_factor,
+                n_core_eff=adsorbate_definition.n_core,
+                adsorbate_fragment_lengths=gas_frag_lengths,
             )
             if not ok:
-                raise SCGOValidationError(msg)
-    else:
-        # Non-surface (gas_cluster_adsorbate or bare gas_cluster). The clash check
-        # is a sibling that preserves today's rejection of clashing minima; the
-        # unified connectivity policy then requires a single connected component
-        # across the whole region (core + adsorbate must be bonded).
-        ok, msg = validate_cluster_structure(
-            atoms,
-            MIN_DISTANCE_FACTOR_DEFAULT,
-            cf,
-            check_clashes=True,
-            check_connectivity=False,
-            use_mic=False,
-        )
-        if not ok:
-            raise SCGOValidationError(msg)
-        ok, msg = validate_connectivity_policy(
-            atoms,
-            uses_surface=False,
-            n_slab=0,
-            n_core_mobile=len(atoms),
-            connectivity_factor=cf,
-            use_mic=False,
-            allow_cluster_fragmentation=False,
-            allow_adsorbate_surface_detachment=False,
-        )
-        if not ok:
-            raise SCGOValidationError(msg)
-
-    if policy.has_adsorbate and adsorbate_definition is not None:
-        if policy.uses_surface:
-            if surface_config is None:
-                raise SCGOValidationError(
-                    "surface_config is required for surface adsorbate mobile symbol validation."
+                raise SCGOValidationError(err)
+            n_components = len(
+                find_connected_components(
+                    atoms, cf, False, dist=gas_dist_mat, radii=gas_radii
                 )
-            n_mobile_slab = _n_slab_for_mobile(
-                system_type=system_type,
-                n_slab=n_slab,
-                surface_config=surface_config,
             )
         else:
-            n_mobile_slab = 0
-        validate_mobile_symbols_match_adsorbate_definition(
-            atoms, n_mobile_slab, adsorbate_definition
-        )
-        # Surface branch already applies fragment integrity in
-        # validate_supported_cluster_deposit(...). Avoid duplicate errors.
-        if enforce_adsorbate_subgraph_integrity and not policy.uses_surface:
+            diagnostics = get_structure_diagnostics(
+                atoms,
+                min_dist_factor,
+                cf,
+                use_mic=False,
+                check_clashes=True,
+                compute_gap=False,
+            )
+            if diagnostics.has_clashes:
+                raise SCGOValidationError(
+                    format_clash_error(
+                        diagnostics.clash_details,
+                        min_dist_factor,
+                        header=(
+                            f"Validation failed for {atoms.get_chemical_formula()} cluster "
+                            f"({len(atoms)} atoms):"
+                        ),
+                    )
+                )
+            n_components = diagnostics.n_components
+        if n_components != 1:
+            raise SCGOValidationError(not_connected_message(n_components))
+
+        if (
+            policy.has_adsorbate
+            and adsorbate_definition is not None
+            and enforce_adsorbate_subgraph_integrity
+        ):
+            n_core_gas = adsorbate_definition.n_core
             ok, msg = validate_adsorbate_fragment_integrity(
                 atoms,
-                n_slab=n_mobile_slab,
-                n_core_mobile=adsorbate_definition.n_core,
+                n_slab=0,
+                n_core_mobile=n_core_gas,
                 adsorbate_fragment_lengths=list(
                     adsorbate_definition.effective_fragment_lengths
                 ),
                 connectivity_factor=cf,
                 use_mic=False,
+                forbid_inter_fragment_bonds=n_core_gas > 0,
+                precomputed_distances=(
+                    gas_dist_mat[n_core_gas:, n_core_gas:]
+                    if gas_dist_mat is not None
+                    else None
+                ),
             )
             if not ok:
                 raise SCGOValidationError(msg)
+
+    if defer_point_group:
+        _run_point_group_validation()
 
 
 def _validate_adsorbate_tag_partition(
@@ -450,6 +506,11 @@ def _validate_adsorbate_tag_partition(
     so the check is robust to whatever slab/adsorbate tag convention the
     upstream builder used.
     """
+    if n_slab < 0 or n_slab > len(atoms):
+        raise SCGOValidationError(
+            f"Invalid n_slab={n_slab} for len(atoms)={len(atoms)} "
+            "in adsorbate tag partition validation."
+        )
     n_core = adsorbate_definition.n_core
     frag_lengths = list(adsorbate_definition.effective_fragment_lengths)
     n_expected = n_slab + n_core + sum(frag_lengths)
@@ -494,15 +555,8 @@ def validate_minimum_structure(
     surface_config: SurfaceSystemConfig | None = None,
     n_slab: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor
-    | None = None,
-    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
-    allow_cluster_fragmentation: bool = False,
-    allow_adsorbate_surface_detachment: bool = False,
-    enforce_adsorbate_subgraph_integrity: bool = True,
-    binding_penetration_tolerance_a: float = 0.1,
-    n_slab_deposit: int | None = None,
+    validation: StructureValidationPolicy | None = None,
+    rewrite_point_group: bool = True,
 ) -> None:
     """Shared structural gate for every global-optimization minimum.
 
@@ -520,13 +574,8 @@ def validate_minimum_structure(
         surface_config=surface_config,
         n_slab=n_slab,
         adsorbate_definition=adsorbate_definition,
-        connectivity_factor=connectivity_factor,
-        cluster_adsorbate_config=cluster_adsorbate_config,
-        allow_cluster_fragmentation=allow_cluster_fragmentation,
-        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-        enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-        binding_penetration_tolerance_a=binding_penetration_tolerance_a,
-        n_slab_deposit=n_slab_deposit,
+        validation=validation,
+        rewrite_point_group=rewrite_point_group,
     )
 
     if (
@@ -542,21 +591,29 @@ def validate_minimum_structure(
 
 
 def _validate_input_adsorbate_fragments_connected(
-    adsorbates: list[Atoms], *, context: str
+    adsorbates: list[Atoms],
+    *,
+    context: str,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> None:
     """Ensure each provided input adsorbate fragment is internally connected."""
-    prefix = f"{context}: " if context else ""
+    from scgo.initialization.geometry_helpers import find_connected_components
+
+    prefix = validation_context_prefix(context)
+    factor = normalize_connectivity_factor(connectivity_factor)
     for idx, frag in enumerate(adsorbates):
         if len(frag) <= 1:
             continue
-        components = _find_connected_components(
+        components = find_connected_components(
             frag,
-            connectivity_factor=CONNECTIVITY_FACTOR,
+            connectivity_factor=factor,
             use_mic=False,
         )
         if len(components) > 1:
             raise SCGOValidationError(
                 f"{prefix}adsorbates[{idx}] is disconnected under "
-                f"connectivity_factor={CONNECTIVITY_FACTOR}. Provide a connected "
+                f"connectivity_factor={format_connectivity_factor(factor)}. Provide a connected "
                 "initial adsorbate geometry."
             )

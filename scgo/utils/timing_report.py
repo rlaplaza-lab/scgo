@@ -14,19 +14,17 @@ GO+TS pipeline rollup timing is written at the campaign root as
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.metadata.provenance import output_json_provenance
-from scgo.utils.logging import get_logger
-
-logger = get_logger(__name__)
+from scgo.utils.atomic_json import atomic_write_json
+from scgo.utils.validation import validate_safe_path_segment
 
 TIMING_JSON_FILENAME = "timing.json"
 GO_TS_TIMING_JSON_FILENAME = "go_ts_timing.json"
@@ -34,44 +32,61 @@ GO_TS_TIMING_JSON_FILENAME = "go_ts_timing.json"
 _DB_IO_SUM_KEYS: tuple[str, ...] = (
     "db_read_s",
     "db_write_s",
-    "offspring_db_io_s",
     "initial_unrelaxed_insert_s",
     "initial_relaxed_write_s",
     "offspring_unrelaxed_insert_s",
     "offspring_relaxed_write_s",
-    "unrelaxed_insert_s",
-    "relaxed_write_s",
 )
 
 
-def ga_relax_seconds_from_timings(timings: dict[str, float]) -> float:
+def accumulate_timing(timings: dict[str, Any], key: str, delta: float) -> None:
+    """Add ``delta`` seconds to ``timings[key]`` (creating the key if needed)."""
+    timings[key] = float(timings.get(key, 0.0)) + float(delta)
+
+
+def ga_relax_seconds_from_timings(timings: Mapping[str, Any]) -> float:
     """Total MLIP relax wall time for TorchSim GA (initial + offspring batches)."""
-    if "local_relaxation_s" in timings and "relax_batch_s" not in timings:
+    if (
+        "local_relaxation_s" in timings
+        and "initial_relax_batch_s" not in timings
+        and "relax_batch_s" not in timings
+    ):
         return float(timings.get("local_relaxation_s", 0.0))
     return float(timings.get("initial_relax_batch_s", 0.0)) + float(
         timings.get("relax_batch_s", 0.0)
     )
 
 
-# Discriminate the relax/NEB extractor by the payload's ``kind`` so each runner
-# reports its own wall-time semantics without guessing from magic keys.
-_RELAX_SECONDS_EXTRACTORS: dict[str, Callable[[dict], float]] = {
+def neb_seconds_from_pair_timings(timings: Mapping[str, Any]) -> float:
+    """Return a pair's NEB wall time from serial or parallel timing keys.
+
+    Serial NEB records a true per-pair ``neb_optimization_s``. Parallel NEB
+    records ``neb_optimization_avg_s`` (chunk wall time divided across the
+    pairs in the chunk), so summing it across a chunk recovers the chunk time.
+    """
+    if "neb_optimization_s" in timings:
+        return float(timings.get("neb_optimization_s", 0.0))
+    return float(timings.get("neb_optimization_avg_s", 0.0))
+
+
+# Per-kind extractors. ``neb`` uses key presence (not ``or``) so a stored 0.0 is kept.
+_RELAX_SECONDS_EXTRACTORS: dict[str, Callable[[Mapping[str, Any]], float]] = {
     "ga": ga_relax_seconds_from_timings,
     "bh": ga_relax_seconds_from_timings,
-    "neb": lambda t: float(t.get("neb_optimization_s", 0.0))
-    or float(t.get("neb_optimization_avg_s", 0.0)),
-    "go_ts": lambda t: float(t.get("go_phase_s", 0.0))
-    + float(t.get("ts_neb_sum_s", 0.0)),
+    "neb": neb_seconds_from_pair_timings,
+    "go_ts": lambda t: (
+        float(t.get("go_phase_s", 0.0)) + float(t.get("ts_neb_sum_s", 0.0))
+    ),
 }
 
 
-def relax_seconds_from_timings(timings: dict[str, float]) -> float:
+def relax_seconds_from_timings(timings: Mapping[str, Any]) -> float:
     """Return total relax/NEB wall time, dispatched by the payload ``kind``.
 
     The discriminator is one of ``"ga"``, ``"bh"``, ``"neb"``, ``"go_ts"``.
     """
     kind = timings.get("kind")
-    if kind is None:
+    if not isinstance(kind, str):
         raise SCGOValidationError(
             "Timing payload is missing the required 'kind' discriminator "
             "(expected one of 'ga', 'bh', 'neb', 'go_ts')."
@@ -85,18 +100,32 @@ def relax_seconds_from_timings(timings: dict[str, float]) -> float:
     return extractor(timings)
 
 
-def cpu_non_relax_seconds_from_timings(timings: dict[str, float]) -> float:
+def cpu_non_relax_seconds_from_timings(
+    timings: Mapping[str, Any],
+    *,
+    relax_s: float | None = None,
+) -> float:
     """Return non-relax CPU wall time (precomputed or total minus relax)."""
     total = float(timings.get("total_wall_s", 0.0))
-    if "cpu_non_relax_s" in timings and "initial_relax_batch_s" not in timings:
+    if (
+        relax_s is None
+        and "cpu_non_relax_s" in timings
+        and "initial_relax_batch_s" not in timings
+    ):
         return float(timings["cpu_non_relax_s"])
-    return max(0.0, total - relax_seconds_from_timings(timings))
+    relax = relax_seconds_from_timings(timings) if relax_s is None else float(relax_s)
+    return max(0.0, total - relax)
+
+
+def db_io_seconds_from_timings(timings: Mapping[str, Any]) -> float:
+    """Return total database I/O wall time across all tracked DB timing keys."""
+    return float(sum(float(timings.get(k, 0.0)) for k in _DB_IO_SUM_KEYS))
 
 
 def log_timing_summary(
     logger: logging.Logger,
     backend: str,
-    timings_s: dict[str, float],
+    timings_s: Mapping[str, Any],
     *,
     verbosity: int,
 ) -> None:
@@ -105,8 +134,8 @@ def log_timing_summary(
         return
     total = float(timings_s.get("total_wall_s", 0.0))
     relax = relax_seconds_from_timings(timings_s)
-    cpu = cpu_non_relax_seconds_from_timings(timings_s)
-    db_io = sum(float(timings_s.get(k, 0.0)) for k in _DB_IO_SUM_KEYS)
+    cpu = cpu_non_relax_seconds_from_timings(timings_s, relax_s=relax)
+    db_io = db_io_seconds_from_timings(timings_s)
     logger.info(
         "Timing (%s): total=%.1fs, relax=%.1fs, non_relax=%.1fs, db_io=%.1fs",
         backend,
@@ -124,50 +153,18 @@ def write_timing_file(
     filename: str | None = None,
 ) -> str:
     name = filename if filename is not None else TIMING_JSON_FILENAME
+    validate_safe_path_segment(name, "timing filename")
     path = os.path.join(output_dir, name)
-    os.makedirs(output_dir, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+    atomic_write_json(path, payload)
     return path
-
-
-def read_timing_file(path: str) -> dict[str, Any] | None:
-    """Load a timing JSON file; return ``None`` if missing or unreadable."""
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Failed to read timing file %s: %s", path, exc)
-        return None
-
-
-def resolve_run_timing_path(run_dir: str) -> str:
-    return os.path.join(run_dir, TIMING_JSON_FILENAME)
-
-
-def load_run_timing_payload(run_dir: str) -> dict[str, Any] | None:
-    """Load ``timing.json`` from a run directory."""
-    return read_timing_file(resolve_run_timing_path(run_dir))
-
-
-def flatten_run_timing_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return a flat timing payload (legacy multi-trial documents are rejected)."""
-    if "trials" in payload:
-        raise SCGOValidationError(
-            "Multi-trial timing documents are no longer supported; "
-            "expected a flat timing.json at run root."
-        )
-    return payload
 
 
 def build_timing_payload(
     *,
     backend: str,
-    timings_s: dict[str, float],
+    timings_s: Mapping[str, Any],
     run_id: str | None = None,
-    extra: dict[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a structured timing document with the shared provenance header.
 
@@ -177,7 +174,7 @@ def build_timing_payload(
     payload: dict[str, Any] = {
         **output_json_provenance(),
         "backend": backend,
-        "timings_s": timings_s,
+        "timings_s": dict(timings_s),
     }
     if run_id is not None:
         payload["run_id"] = run_id
@@ -204,20 +201,8 @@ def emit_timing_data(
         )
 
 
-def neb_seconds_from_pair_timings(timings: dict[str, Any]) -> float:
-    """Return a pair's NEB wall time from serial or parallel timing keys.
-
-    Serial NEB records a true per-pair ``neb_optimization_s``. Parallel NEB
-    records ``neb_optimization_avg_s`` (chunk wall time divided across the
-    pairs in the chunk), so summing it across a chunk recovers the chunk time.
-    """
-    if "neb_optimization_s" in timings:
-        return float(timings.get("neb_optimization_s", 0.0))
-    return float(timings.get("neb_optimization_avg_s", 0.0))
-
-
 def sum_neb_seconds_from_ts_results(
-    ts_results: list[dict[str, Any]],
+    ts_results: Sequence[Mapping[str, Any]],
 ) -> float:
     """Sum per-pair NEB wall time from TS result dicts."""
     return sum(

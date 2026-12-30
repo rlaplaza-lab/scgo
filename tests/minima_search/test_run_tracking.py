@@ -16,7 +16,6 @@ from ase.calculators.emt import EMT
 
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
-    DEFAULT_ENERGY_TOLERANCE,
     DEFAULT_PAIR_COR_MAX,
 )
 from scgo.database import (
@@ -63,11 +62,6 @@ def test_run_id_from_directory():
     assert get_run_id_from_dir("not_a_run_dir") is None
     assert get_run_id_from_dir("run_incomplete") is None
 
-    # Test: format should match timestamped run id pattern
-    assert re.match(
-        r"^run_\d{8}_\d{6}_\d{6}$", get_run_id_from_dir("run_20250124_143022_123456")
-    )
-
 
 def test_resolve_run_id_from_db_path_none_without_run_dir(tmp_path):
     db = tmp_path / "orphan" / "ga_go.db"
@@ -110,7 +104,6 @@ def test_save_and_load_metadata(tmp_path):
     with open(metadata_file) as f:
         raw = json.load(f)
     assert raw["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION
-    assert raw["schema_version"] == 4
     assert isinstance(raw.get("scgo_version"), str) and raw["scgo_version"]
     assert isinstance(raw.get("python_version"), str) and raw["python_version"]
     assert isinstance(raw.get("created_at"), str) and raw["created_at"]
@@ -149,66 +142,72 @@ def test_from_dict_raises_on_missing_path_key(tmp_path):
         load_run_dir_record(str(broken_dir))
 
 
+def _run_tracking_trials(
+    composition,
+    output_dir,
+    rng,
+    *,
+    optimizer="bh",
+    gok=None,
+    run_id=None,
+    clean=False,
+):
+    return run_trials(
+        composition=composition,
+        global_optimizer=optimizer,
+        global_optimizer_kwargs=gok or {"niter": 1, "system_type": "gas_cluster"},
+        output_dir=str(output_dir),
+        calculator_for_global_optimization=EMT(),
+        validate_with_hessian=False,
+        rng=rng,
+        verbosity=0,
+        run_id=run_id,
+        clean=clean,
+    )
+
+
 def test_slab_target_metadata(tmp_path, rng):
     """Slab-target runs record a non-empty ``formula`` equal to ``path_key``."""
     surface_config = make_defected_graphite_surface_config(
         slab_layers=2, slab_repeat_xy=1, n_vacancies=1, seed=0
     )
-    output_dir = str(tmp_path / "defected_graphite_searches")
+    output_dir = tmp_path / "defected_graphite_searches"
     run_id = "run_20250124_143022_123456"
-
-    run_trials(
-        composition=[],
-        global_optimizer="ga",
-        global_optimizer_kwargs={
+    _run_tracking_trials(
+        [],
+        output_dir,
+        rng,
+        optimizer="ga",
+        gok={
             "niter": 1,
             "niter_local_relaxation": 1,
             "population_size": 2,
             "system_type": "surface",
             "surface_config": surface_config,
         },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
         run_id=run_id,
         clean=True,
     )
-
-    loaded = load_run_dir_record(str(Path(output_dir) / run_id))
+    loaded = load_run_dir_record(str(output_dir / run_id))
     assert loaded is not None
-    assert loaded.path_key, "path_key must be persisted and non-empty"
-    assert loaded.formula, "slab-target formula must never be empty"
-    assert loaded.formula == loaded.path_key
-    assert loaded.path_key == surface_config.name == "defected_graphite"
+    assert (
+        loaded.path_key == loaded.formula == surface_config.name == "defected_graphite"
+    )
 
 
 def test_run_metadata_includes_run_params(tmp_path, rng):
     """Run_trials should write run parameters to metadata.json."""
-    output_dir = str(tmp_path / "Pt3_searches")
+    output_dir = tmp_path / "Pt3_searches"
     run_id = "run_20250124_143022_123456"
-
-    run_trials(
-        composition=["Pt", "Pt", "Pt"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "niter_local_relaxation": 1,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
+    _run_tracking_trials(
+        ["Pt", "Pt", "Pt"],
+        output_dir,
+        rng,
+        gok={"niter": 1, "niter_local_relaxation": 1, "system_type": "gas_cluster"},
         run_id=run_id,
-        clean=False,
     )
-
-    loaded = load_run_dir_record(str(Path(output_dir) / run_id))
-    assert loaded is not None
-    assert isinstance(loaded.params, dict)
+    loaded = load_run_dir_record(str(output_dir / run_id))
+    assert loaded is not None and isinstance(loaded.params, dict)
     assert loaded.params.get("global_optimizer") == "bh"
     assert loaded.params.get("validate_with_hessian") is False
 
@@ -230,7 +229,7 @@ def test_get_run_directories(tmp_path):
     assert all(os.path.isdir(d) for d in run_dirs)
 
 
-def test_extract_minima_from_database_file(tmp_path, pt3_atoms):
+def test_extract_minima_from_database_file(tmp_path):
     """Test extracting minima from database file."""
     # This function is tested indirectly by test_load_previous_run_results
     # and test_result_merging_across_runs. Just verify it handles missing files gracefully.
@@ -245,50 +244,29 @@ def test_extract_minima_from_database_file(tmp_path, pt3_atoms):
     # Full database testing is covered by integration tests
 
 
-def test_extract_minima_persist_run_id_writes_to_db(test_database):
-    """When persist=True, run_id should be written back into DB rows."""
-    from scgo.database import extract_minima_from_database_file
-
-    db_path = test_database
-    run_id = "run_persist_001"
-
-    # Ensure DB initially has no run_id stored in key_value_pairs
+def test_extract_minima_leaves_db_unchanged(tmp_path):
+    """Default extraction only annotates returned Atoms, leaving DB rows unchanged."""
     import sqlite3
 
-    with sqlite3.connect(db_path) as conn:
-        cur = conn.execute(
-            "SELECT COUNT(*) FROM systems WHERE json_extract(key_value_pairs, '$.run_id') IS NOT NULL"
-        )
-        assert cur.fetchone()[0] == 0
+    from ase import Atoms
 
-    # Call with persist=True
-    minima = extract_minima_from_database_file(db_path, run_id, persist=True)
-    assert minima, "Expected minima to be returned from test DB"
-
-    # At least one DB row should now contain the run_id in key_value_pairs
-    with sqlite3.connect(db_path) as conn:
-        cur = conn.execute(
-            "SELECT COUNT(*) FROM systems WHERE json_extract(key_value_pairs, '$.run_id') = ?",
-            (run_id,),
-        )
-        assert cur.fetchone()[0] >= 1
-
-
-def test_extract_minima_no_persist_leaves_db_unchanged(test_database):
-    """Default (persist=False) should only annotate returned Atoms, not DB rows."""
     from scgo.database import extract_minima_from_database_file
+    from tests.helpers import PT2_DIMER_POSITIONS, write_minima_db
 
-    db_path = test_database
+    db_path = str(
+        write_minima_db(
+            tmp_path / "test.db",
+            [(Atoms("Pt2", positions=PT2_DIMER_POSITIONS), 10.0)],
+        )
+    )
     run_id = "run_no_persist"
 
-    # Call without persistence
-    minima = extract_minima_from_database_file(db_path, run_id, persist=False)
+    minima = extract_minima_from_database_file(db_path, run_id)
     assert minima, "Expected minima to be returned from test DB"
 
-    # DB should remain unchanged (no run_id written into key_value_pairs)
-    import sqlite3
+    from contextlib import closing
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         cur = conn.execute(
             "SELECT COUNT(*) FROM systems WHERE json_extract(key_value_pairs, '$.run_id') = ?",
             (run_id,),
@@ -296,7 +274,7 @@ def test_extract_minima_no_persist_leaves_db_unchanged(test_database):
         assert cur.fetchone()[0] == 0
 
 
-def test_load_previous_run_results(tmp_path, pt3_atoms):
+def test_load_previous_run_results(tmp_path):
     """Test loading results from previous runs."""
     # This function is tested more thoroughly by test_result_merging_across_runs
     # Here we just verify it handles empty directories and non-existent paths
@@ -319,149 +297,141 @@ def test_load_previous_run_results(tmp_path, pt3_atoms):
     # Full database loading is tested by integration tests
 
 
-def test_result_merging_across_runs(tmp_path, rng):
-    """Test that results from multiple runs are merged and deduplicated."""
-    # H2 (EMT keeps the diatomic bonded) so the connectivity gate passes; the
-    # test exercises run_trials merge/dedup logic, not a specific metal.
-    composition = ["H", "H"]
-    output_dir = str(tmp_path / "H2_searches")
+@pytest.mark.slow
+def test_result_merging_across_runs(tmp_path, rng, pt4_tetrahedron, monkeypatch):
+    """Results from two runs finding distinct Pt4 isomers are merged into 2 unique minima."""
+    from ase import Atoms
 
-    # First run
-    results1 = run_trials(
-        composition=composition,
-        global_optimizer="simple",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
-        run_id="run_20250124_143022",
-        clean=False,
+    from scgo.minima_search import core as core_mod
+    from tests.constants import EMT_PT2_BOND_ANG
+
+    composition = ["Pt", "Pt", "Pt", "Pt"]
+    output_dir = str(tmp_path / "Pt4_searches")
+
+    square_planar = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [EMT_PT2_BOND_ANG, 0.0, 0.0],
+            [EMT_PT2_BOND_ANG, EMT_PT2_BOND_ANG, 0.0],
+            [0.0, EMT_PT2_BOND_ANG, 0.0],
+        ],
+        cell=[15.0, 15.0, 15.0],
+        pbc=False,
+    )
+    seeds = iter([pt4_tetrahedron.copy(), square_planar])
+    monkeypatch.setattr(
+        core_mod,
+        "create_initial_cluster",
+        lambda *_a, **_kw: next(seeds),
     )
 
-    # Second run (should merge with first)
-    results2 = run_trials(
-        composition=composition,
-        global_optimizer="simple",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
-        run_id="run_20250125_091500",
-        clean=False,
+    bh_gok = {
+        "niter": 1,
+        "dr": 0.01,
+        "temperature": 0.0,
+        "niter_local_relaxation": 80,
+        "system_type": "gas_cluster",
+    }
+    results1 = _run_tracking_trials(
+        composition, output_dir, rng, gok=bh_gok, run_id="run_20250124_143022"
+    )
+    assert len(results1) == 1
+    results2 = _run_tracking_trials(
+        composition, output_dir, rng, gok=bh_gok, run_id="run_20250125_091500"
     )
 
-    # Results should include minima from both runs (after deduplication)
-    assert len(results2) >= len(results1)
+    assert len(results2) == 2
+    assert len(results2) > len(results1)
 
-    # Verify final_unique_minima directory contains files from both runs
     final_dir = Path(output_dir) / "final_unique_minima"
     assert final_dir.exists(), "Expected final_unique_minima directory to exist"
-    xyz_files = list(final_dir.glob("*.xyz"))
-    assert xyz_files, "Expected at least one .xyz file in final_unique_minima"
-    run_ids_in_files = set()
-    for xyz_file in xyz_files:
-        if "run_20250124_143022" in xyz_file.name:
-            run_ids_in_files.add("run_20250124_143022")
-        if "run_20250125_091500" in xyz_file.name:
-            run_ids_in_files.add("run_20250125_091500")
-
-    # Should have files from at least one run (might have duplicates filtered)
-    assert run_ids_in_files
+    xyz_files = sorted(final_dir.glob("*.xyz"))
+    assert len(xyz_files) == 2
+    run_ids_in_files = {
+        rid
+        for xyz_file in xyz_files
+        for rid in ("run_20250124_143022", "run_20250125_091500")
+        if rid in xyz_file.name
+    }
+    assert run_ids_in_files == {"run_20250124_143022", "run_20250125_091500"}
 
 
+@pytest.mark.slow
 def test_clean_mode(tmp_path, rng):
     """Test that clean mode ignores previous runs."""
-    # H2 (EMT keeps the diatomic bonded) so the connectivity gate passes; the
-    # test exercises run_trials clean-mode logic, not a specific metal.
+    # EMT H–H is 0.78 Å, past the 1.2 cutoff, so this run passes a 1.6 factor.
+    # The test exercises run_trials clean-mode logic, not a specific metal.
     composition = ["H", "H"]
     output_dir = str(tmp_path / "H2_searches")
 
-    # First run
-    run_trials(
-        composition=composition,
-        global_optimizer="simple",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
+    h2_gok = {"niter": 1, "system_type": "gas_cluster", "connectivity_factor": 1.6}
+    _run_tracking_trials(
+        composition,
+        output_dir,
+        rng,
+        optimizer="simple",
+        gok=h2_gok,
         run_id="run_20250124_143022",
-        clean=False,
     )
-
-    # Second run with clean=True (should ignore first run)
-    results2 = run_trials(
-        composition=composition,
-        global_optimizer="simple",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
+    results2 = _run_tracking_trials(
+        composition,
+        output_dir,
+        rng,
+        optimizer="simple",
+        gok=h2_gok,
         run_id="run_20250125_091500",
-        clean=True,  # Clean mode - ignore previous
+        clean=True,
     )
 
-    # Should not load previous results when clean=True
-    # Results should be from current run only
-    assert isinstance(results2, list)
+    # Should not load previous results when clean=True:
+    # results, exported XYZ files, and summary must reference only the clean run.
+    from scgo.metadata.atoms import get_tag
+
+    assert results2, "Expected clean run to produce at least one minimum"
+    for _energy, atoms in results2:
+        assert get_tag(atoms, "run_id") == "run_20250125_091500"
+
+    final_dir = Path(output_dir) / "final_unique_minima"
+    xyz_files = list(final_dir.glob("*.xyz"))
+    assert xyz_files, "Expected exported XYZ files for clean run"
+    assert all("run_20250125_091500" in f.name for f in xyz_files)
+    assert all("run_20250124_143022" not in f.name for f in xyz_files)
+
+    summary = json.loads((Path(output_dir) / "results_summary.json").read_text())
+    assert set(summary["minima_by_run"].keys()) == {"run_20250125_091500"}
 
 
+@pytest.mark.slow
 def test_composition_isolation(tmp_path, rng):
     """Test that results from different compositions don't interfere."""
-    # H2/H3 with EMT so the connectivity gate passes; this exercises
+    # H2/H3 with a 1.6 factor so EMT's long H–H bond passes the gate; this exercises
     # composition-isolated output dirs, not a specific metal.
-    run_trials(
-        composition=["H", "H"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={
+    _run_tracking_trials(
+        ["H", "H"],
+        tmp_path / "H2_searches",
+        rng,
+        gok={
             "niter": 2,
-            "niter_local_relaxation": 5,
+            "niter_local_relaxation": 20,
             "system_type": "gas_cluster",
+            "connectivity_factor": 1.6,
         },
-        output_dir=str(tmp_path / "H2_searches"),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
         run_id="run_20250124_143022",
-        clean=False,
     )
-
-    run_trials(
-        composition=["H", "H", "H"],
-        global_optimizer="ga",
-        global_optimizer_kwargs={
+    _run_tracking_trials(
+        ["H", "H", "H"],
+        tmp_path / "H3_searches",
+        rng,
+        optimizer="ga",
+        gok={
             "niter": 1,
-            "niter_local_relaxation": 5,
+            "niter_local_relaxation": 20,
             "population_size": 4,
             "system_type": "gas_cluster",
+            "connectivity_factor": 1.6,
         },
-        output_dir=str(tmp_path / "H3_searches"),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        verbosity=0,
         run_id="run_20250124_143022",
-        clean=False,
     )
 
     h2_dir = tmp_path / "H2_searches"
@@ -481,107 +451,66 @@ def test_composition_isolation(tmp_path, rng):
     assert len(minima3[0][1]) == 3
 
 
-# `test_xyz_file_naming_with_run_id` removed — filename/run-id assertions
-# consolidated in `tests/minima_search/test_output.py::test_file_naming_convention` (preferred
-# single source-of-truth). Keep mode-specific tests only when they exercise
-# behavior not covered by the consolidated output tests.
-
-
+@pytest.mark.slow
 def test_no_duplicates_across_runs(tmp_path):
-    """Test that duplicate structures from different runs are filtered out."""
-    from tests.helpers import create_paired_rngs
-
-    # H2 (EMT keeps the diatomic bonded) so the connectivity gate passes; the
-    # test exercises cross-run dedup, not a specific metal.
-    composition = ["H", "H"]
-    output_dir = str(tmp_path / "H2_searches")
-
-    # Create first run with known structure
-    seed = 42
-    rng1, rng2 = create_paired_rngs(seed)
-    _results1 = run_trials(
-        composition=composition,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 5,
-            "niter_local_relaxation": 10,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng1,
-        verbosity=0,
-        run_id="run_20250124_143022",
-        clean=False,
-    )
-
-    # Create second run with same seed (may produce similar/duplicate structures)
-    results2 = run_trials(
-        composition=composition,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 5,
-            "niter_local_relaxation": 10,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng2,
-        verbosity=0,
-        run_id="run_20250125_091500",
-        clean=False,  # Should merge with first run
-    )
-
-    # Check final_unique_minima for duplicates
-    final_dir = Path(output_dir) / "final_unique_minima"
-    assert final_dir.exists(), "Expected final_unique_minima directory to exist"
-    assert results2, "Expected results from second run"
-    xyz_files = list(final_dir.glob("*.xyz"))
-
-    # Load all structures and check for duplicates
+    """Duplicate structures from different runs are collapsed in final_unique_minima."""
     from ase.io import read
 
-    structures = []
-    for xyz_file in xyz_files:
-        atoms = read(str(xyz_file))
-        structures.append(atoms)
+    from scgo.metadata.atoms import get_tag
+    from scgo.utils.comparators import PureInteratomicDistanceComparator
+    from tests.helpers import create_paired_rngs
 
-        # Check that no two structures are identical
-        # Use PureInteratomicDistanceComparator (doesn't require calculator)
-        # since atoms from XYZ files don't have calculators attached
-        from scgo.utils.comparators import PureInteratomicDistanceComparator
-
-        structural_comparator = PureInteratomicDistanceComparator(
-            n_top=2,
-            tol=DEFAULT_COMPARATOR_TOL,
-            pair_cor_max=DEFAULT_PAIR_COR_MAX,
-            dE=DEFAULT_ENERGY_TOLERANCE,
-            mic=False,
+    output_dir = str(tmp_path / "H2_searches")
+    rng1, rng2 = create_paired_rngs(42)
+    gok = {
+        "niter": 3,
+        "niter_local_relaxation": 10,
+        "system_type": "gas_cluster",
+        "connectivity_factor": 1.6,
+    }
+    for run_id, run_rng in (
+        ("run_20250124_143022", rng1),
+        ("run_20250125_091500", rng2),
+    ):
+        results = run_trials(
+            composition=["H", "H"],
+            global_optimizer="bh",
+            global_optimizer_kwargs=gok,
+            output_dir=output_dir,
+            calculator_for_global_optimization=EMT(),
+            validate_with_hessian=False,
+            rng=run_rng,
+            verbosity=0,
+            run_id=run_id,
+            clean=False,
         )
-        for i, atoms1 in enumerate(structures):
-            for j, atoms2 in enumerate(structures[i + 1 :], start=i + 1):
-                # Get energy from info (should be present in XYZ files from run_trials)
-                energy1 = atoms1.info.get("energy") or atoms1.info.get(
-                    "key_value_pairs", {}
-                ).get("raw_score")
-                energy2 = atoms2.info.get("energy") or atoms2.info.get(
-                    "key_value_pairs", {}
-                ).get("raw_score")
 
-                if energy1 is None or energy2 is None:
-                    continue  # Skip if energy not available
+    assert results
+    xyz_files = list((Path(output_dir) / "final_unique_minima").glob("*.xyz"))
+    assert xyz_files
+    structures = [read(str(f)) for f in xyz_files]
+    comparator = PureInteratomicDistanceComparator(
+        n_top=2,
+        tol=DEFAULT_COMPARATOR_TOL,
+        pair_cor_max=DEFAULT_PAIR_COR_MAX,
+        mic=False,
+    )
+    energies = [
+        float(a.info["energy"])
+        if "energy" in a.info
+        else float(get_tag(a, "raw_score"))
+        for a in structures
+    ]
+    for i, a1 in enumerate(structures):
+        for j, a2 in enumerate(structures[i + 1 :], start=i + 1):
+            assert not (
+                comparator.looks_like(a1, a2) and abs(energies[i] - energies[j]) < 0.1
+            ), (
+                f"Found duplicate structures: {xyz_files[i].name} and {xyz_files[j].name}"
+            )
 
-                # Check for duplicates (structural similarity + energy similarity)
-                assert not (
-                    structural_comparator.looks_like(atoms1, atoms2)
-                    and abs(float(energy1) - float(energy2)) < DEFAULT_ENERGY_TOLERANCE
-                ), (
-                    f"Found duplicate structures: {xyz_files[i].name} and {xyz_files[j].name}"
-                )
 
-
+@pytest.mark.slow
 def test_campaign_run_id_consistency(tmp_path):
     """Test that campaign functions generate consistent run IDs."""
     from scgo.runner_api import build_one_element_compositions
@@ -609,14 +538,16 @@ def test_campaign_run_id_consistency(tmp_path):
         output_dir=str(campaign_dir),
     )
 
-    # Check that all compositions used the same run_id (output under campaign_dir)
-    base_dir = (
-        campaign_dir / "Pt2_searches"
-        if (campaign_dir / "Pt2_searches").exists()
-        else campaign_dir / "Pt3_searches"
-    )
-    assert base_dir.exists(), "Expected campaign search directory to exist"
-    run_dirs = get_run_directories(str(base_dir))
-    # All compositions in campaign should share same run_id
-    # (only one run directory per composition, but same run_id pattern)
-    assert run_dirs
+    # Check that BOTH compositions exist and share the exact same run_id
+    pt2_dir = campaign_dir / "Pt2_searches"
+    pt3_dir = campaign_dir / "Pt3_searches"
+    assert pt2_dir.exists(), "Expected Pt2_searches directory to exist"
+    assert pt3_dir.exists(), "Expected Pt3_searches directory to exist"
+    pt2_run_dirs = get_run_directories(str(pt2_dir))
+    pt3_run_dirs = get_run_directories(str(pt3_dir))
+    assert len(pt2_run_dirs) == 1
+    assert len(pt3_run_dirs) == 1
+    pt2_run_id = get_run_id_from_dir(pt2_run_dirs[0])
+    pt3_run_id = get_run_id_from_dir(pt3_run_dirs[0])
+    assert pt2_run_id is not None
+    assert pt2_run_id == pt3_run_id

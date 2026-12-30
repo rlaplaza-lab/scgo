@@ -5,9 +5,9 @@ This directory contains the Sphinx documentation source for SCGO (Simple Cluster
 ## Building the Documentation
 
 ```bash
-pip install -e ".[mace]"
+pip install -e .
 pip install -r docs/source/requirements.txt
-cd docs && make html
+cd docs && make html SPHINXOPTS='-W'
 ```
 
 The built documentation will be available in `docs/build/html/index.html`. For PDF: `make latexpdf` (output in `docs/build/latex/scgo.pdf`).
@@ -31,4 +31,4 @@ The API reference is generated from docstrings — improve them in source, then 
 
 ## Releases (maintainers)
 
-Publish via the GitHub Actions **Publish to PyPI** workflow (`workflow_dispatch`, `confirm=publish`). Configure trusted publishing for the `pypi` environment (and `testpypi` if used).
+Bump `scgo/_version.py` and the matching `##` heading in `CHANGELOG.md`, wait for green full CI on `main`, then run the GitHub Actions **Publish to PyPI** workflow (`workflow_dispatch`, `confirm=publish`). Configure trusted publishing for the `pypi` environment (and `testpypi` if used).

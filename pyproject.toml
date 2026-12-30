@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ dynamic = ["version"]
 description = "Global optimization of atomic clusters using ASE with Basin Hopping and Genetic Algorithms, MLIP calculators (MACE, UMA, UPET), surface/adsorbate workflows, and NEB transition-state search."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
   { name = "R. Laplaza", email = "ruben.laplaza@iiq.csic.es" },
 ]
@@ -16,19 +17,21 @@ keywords = ["computational-chemistry", "structure-optimization", "atomic-cluster
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Chemistry",
     "Topic :: Scientific/Engineering :: Physics",
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
-    "ase>=3.22.0",
+    "ase>=3.30.0",
     "ase-ga>=0.1.0",
+    "libmolsymm>=3.3.0",
     "numpy>=2.2,<2.5",
+    "packaging>=23.0",
     "scipy>=1.14,<3",
     "tqdm>=4.60.0",
 ]
@@ -43,37 +46,39 @@ Issues = "https://github.com/rlaplaza-lab/scgo/issues"
 # Install exactly one of [mace], [uma], or [upet] for MLIPs; they use incompatible stacks.
 mace = [
     "e3nn==0.4.4",
-    "mace-torch==0.3.16",
+    "mace-torch==0.3.17",
     "nvalchemi-toolkit-ops[torch]==0.4.1",
-    "nvidia-nccl-cu12>=2.28",
-    "torch>=2.12.0,<2.13",
-    "torch-sim-atomistic[mace]==0.6.1",
+    "nvidia-nccl-cu12>=2.28; sys_platform == 'linux'",
+    "torch>=2.8.0,<2.16",
+    "torch-sim-atomistic[mace]==0.7.0",
 ]
 uma = [
-    "fairchem-core>=2.20.0",
-    "torch-sim-atomistic[fairchem]==0.6.1",
+    "fairchem-core>=2.26.0",
+    "torch-sim-atomistic[fairchem]==0.7.0",
 ]
 upet = [
-    "upet>=0.2.6",
-    "metatomic-torchsim>=0.1.3",
-    # vesin 0.6.0 required at runtime for NeighborList(skin=...).
-    # Install after this extra: pip install 'vesin==0.6.0' --force-reinstall --no-deps
-    # See docs/source/installation.rst for details.
-    "torch-sim-atomistic==0.6.1",
+    "upet>=0.3.1",
+    "metatomic-ase>=0.1.4",
+    "metatomic-torchsim>=0.1.7",
+    "torch-sim-atomistic==0.7.0",
 ]
 dev = [
+    "mypy>=1.15",
+    "pre-commit>=3.0.0",
     "pytest>=7.0.0",
-    "pytest-xdist>=3.0.0",
     "pytest-cov>=4.0.0",
     "pytest-timeout>=2.3.0",
-    "psutil>=7.0.0",
+    "pytest-xdist>=3.0.0",
     "ruff==0.14.0",
-    "pre-commit>=3.0.0",
+    "vulture>=2.14",
 ]
 
 
-[tool.setuptools]
-packages = { find = {} }
+[tool.setuptools.packages.find]
+include = ["scgo*"]
+
+[tool.setuptools.package-data]
+"scgo.calculators" = ["data/dftd3_reference.npz"]
 
 [tool.setuptools.dynamic]
 version = { attr = "scgo._version.__version__" }
@@ -102,6 +107,7 @@ select = [
     "PIE", # flake8-pie
     "RUF001", # ambiguous unicode characters in strings
     "RET506", # unnecessary elif after raise
+    "S101",   # forbid runtime assert statements in production code
     "D",   # pydocstyle (Google convention)
 ]
 ignore = [
@@ -110,10 +116,10 @@ ignore = [
     "C901",  # too complex
     "PERF401", # manual lists are fine
     "UP046",  # Keep current generic class style used across the codebase.
-    # Docstring *completeness* (per-function/class/method docstrings) is a
-    # larger, separate effort (see plan Open Question 3). We enforce the
-    # Google-style *structural* conventions (formatting, module docstrings,
-    # escape sequences) but not missing-docstring completeness here.
+    # Docstring completeness (a docstring on every public class, method, and
+    # function) is deferred. Structural Google-style rules stay on: formatting,
+    # module docstrings, and escape sequences. Missing-docstring rules below
+    # stay ignored until that pass.
     "D101",  # undocumented public class
     "D102",  # undocumented public method
     "D103",  # undocumented public function
@@ -124,12 +130,10 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "scgo/__init__.py" = ["E402"]  # set PYTORCH_CUDA_ALLOC_CONF before torch/torch_sim and scgo imports
-"scgo/calculators/mace_helpers.py" = ["E402"]  # patch torch.load before mace/e3nn import
-# PEP 695 ``type CompositionInput = ...`` after imports confuses isort's import-block span (I001).
-"scgo/runner_api.py" = ["I001"]
-"tests/**/*" = ["B011", "D"]  # test modules are not part of the public API docstring convention
+"tests/**/*" = ["B011", "D", "S101"]  # test modules use pytest asserts and are not public API
 "scgo/ase_ga_patches/*" = ["B011", "E402", "D", "I001"]
-"benchmark/*" = ["E501", "T201", "SIM108", "C408", "PERF401", "D"]  # scripts: prints, dict builders, nested grid loops
+"benchmark/*" = ["E501", "T201", "SIM108", "C408", "PERF401", "D", "S101"]  # scripts: prints, dict builders, nested grid loops
+".github/scripts/*" = ["S101"]  # CI helper scripts
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -139,3 +143,35 @@ quote-style = "double"
 indent-style = "space"
 skip-magic-trailing-comma = false
 line-ending = "auto"
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = false
+exclude = [
+    "^(examples|docs|benchmark)/",
+]
+
+[tool.vulture]
+paths = ["scgo", "tests", ".github/scripts"]
+exclude = [
+    "examples/",
+    "docs/",
+    "benchmark/",
+]
+min_confidence = 60
+ignore_decorators = ["@pytest.fixture"]
+ignore_names = [
+    "_compute_stress",
+    "_memory_scales_with",
+    "index_shuffle",
+    "mace_matpes_0",
+    "mace_mp_0b_small",
+    "mace_mp_small",
+    "mace_mpa_medium",
+    "mace_off_small",
+    "min_inputs",
+    "optimizer_params",
+    "pytest_runtest_setup",
+    "pytestmark",
+]

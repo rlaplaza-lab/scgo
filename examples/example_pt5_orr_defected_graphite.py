@@ -1,28 +1,8 @@
 #!/usr/bin/env python3
-"""Pt5 and ORR intermediates (O, OH, OOH) on vacancy graphite: GO via ``run_go``.
+"""Four separate ``run_go`` searches: bare Pt5, then Pt5+O, Pt5+OH, and Pt5+OOH.
 
-Four separate searches on a monovacancy graphite slab
-(:func:`~scgo.make_hopg_5x5_defected_graphite_surface_config`):
-
-- bare Pt5 (``system_type="surface_cluster"``, no ``adsorbates``)
-- Pt5+O, Pt5+OH, Pt5+OOH (``system_type="surface_cluster_adsorbate"``)
-
-That is the usual ORR protocol (clean cluster plus ``*O``, ``*OH``, ``*OOH``),
-not co-adsorption of all three fragments.
-
-Requires ``scgo[mace]``. Pass the same ``surface_config`` to the preset builder
-and ``run_go`` as a top-level value (they must agree when both are set).
-See ``docs/source/parameters.rst`` (*Parameter resolution*) for merge rules.
-Params come from the reduced-budget (~25% of production)
-:func:`~scgo.param_presets.get_low_effort_torchsim_ga_params`, which keeps the
-production calculator but shrinks the GA budget. This example is GO-only
-(no ``run_go_ts`` / ``ts_params``). Swap in
-:func:`~scgo.param_presets.get_torchsim_ga_params` for a full-strength search.
-
-Output: ``results/pt5_orr_defected_graphite_mace/`` with sibling searches trees
-``Pt5_defected_graphite_searches/``, ``Pt5_O_defected_graphite_searches/``,
-``Pt5_OH_defected_graphite_searches/``, and
-``Pt5_O2H_defected_graphite_searches/`` (OOH path-key formula is ``O2H``).
+Usual ORR protocol on vacancy graphite, not co-adsorption of all three
+fragments. The OOH path key is ``O2H``.
 """
 
 from __future__ import annotations
@@ -36,22 +16,20 @@ from ase import Atoms
 from scgo import (
     SurfaceSystemConfig,
     get_low_effort_torchsim_ga_params,
-    get_system_path_key,
-    make_hopg_5x5_defected_graphite_surface_config,
-    parse_composition_arg,
+    make_defected_graphite_surface_config,
     run_go,
 )
+from scgo.system_types import GLOptimizerParams, SystemType
 
 COMPOSITION = "Pt5"
 SEED = 42
-BARE_SYSTEM_TYPE = "surface_cluster"
-ADSORBATE_SYSTEM_TYPE = "surface_cluster_adsorbate"
+BARE_SYSTEM_TYPE: SystemType = "surface_cluster"
+ADSORBATE_SYSTEM_TYPE: SystemType = "surface_cluster_adsorbate"
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "results"
 OUTPUT_STEM = "pt5_orr_defected_graphite"
 
 
 def _resolve_output_stem() -> str:
-    """Prefer ``SCGO_EXAMPLE_OUTPUT_STEM`` for clean end-to-end runs."""
     return (
         os.environ.get("SCGO_EXAMPLE_OUTPUT_STEM", OUTPUT_STEM).strip() or OUTPUT_STEM
     )
@@ -94,53 +72,30 @@ ORR_ADSORBATES: tuple[Atoms, ...] = (
 def _build_go_params(
     surface_config: SurfaceSystemConfig,
     *,
-    system_type: str,
+    system_type: SystemType,
     freeze_adsorbate: bool = False,
-) -> dict:
+) -> GLOptimizerParams:
     go_params = get_low_effort_torchsim_ga_params(
         system_type=system_type,
         surface_config=surface_config,
         seed=SEED,
     )
-    go_params["connectivity_factor"] = 1.8
     go_params["optimizer_params"]["ga"].update(
-        write_timing_json=True,
-        detailed_timing=True,
+        {
+            "write_timing_json": True,
+            "detailed_timing": True,
+        }
     )
-    go_params[
-        "n_jobs"
-    ] = -2  # one switch parallelizes population init, offspring, and validation
+    go_params["n_jobs"] = -2
     if freeze_adsorbate:
         go_params["freeze_adsorbate_internal_geometry"] = True
     return go_params
 
 
-def _searches_dir(
-    campaign_root: Path,
-    surface_config: SurfaceSystemConfig,
-    fragment: Atoms | None = None,
-) -> Path:
-    core = parse_composition_arg(COMPOSITION)
-    ads_def = None
-    if fragment is not None:
-        symbols = list(fragment.get_chemical_symbols())
-        ads_def = {
-            "core_symbols": core,
-            "adsorbate_symbols": symbols,
-            "adsorbate_fragment_lengths": [len(symbols)],
-        }
-    path_key = get_system_path_key(
-        core,
-        adsorbate_definition=ads_def,
-        surface_name=surface_config.name,
-    )
-    return campaign_root / f"{path_key}_searches"
-
-
 def main() -> None:
-    surface_config = make_hopg_5x5_defected_graphite_surface_config(seed=SEED)
+    surface_config = make_defected_graphite_surface_config(seed=SEED)
     campaign_root = DEFAULT_OUTPUT_ROOT / f"{_resolve_output_stem()}_mace"
-    cases: list[tuple[str, Atoms | None]] = [(BARE_SYSTEM_TYPE, None)]
+    cases: list[tuple[SystemType, Atoms | None]] = [(BARE_SYSTEM_TYPE, None)]
     cases.extend((ADSORBATE_SYSTEM_TYPE, frag) for frag in ORR_ADSORBATES)
     for system_type, fragment in cases:
         run_go(
@@ -152,7 +107,7 @@ def main() -> None:
             ),
             seed=SEED,
             verbosity=1,
-            output_dir=_searches_dir(campaign_root, surface_config, fragment),
+            output_dir=campaign_root,
             surface_config=surface_config,
             system_type=system_type,
             adsorbates=fragment,

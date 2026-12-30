@@ -21,9 +21,10 @@ Chemical composition matching uses ASE-style formulas (for example ``H2O2Pt5``).
 Output directories
 ------------------
 
-``output_dir`` semantics differ by runner, but every runner resolves a single
-**campaign root**. GO writes ``{root}/{path_key}_searches/`` and TS writes
-``{root}/{path_key}_ts_results/`` as siblings:
+Every runner resolves a single **campaign root** from ``output_dir``. GO writes
+``{root}/{path_key}_searches/`` and TS writes ``{root}/{path_key}_ts_results/``
+as siblings (passing an existing ``*_searches/`` or ``*_ts_results/`` directory
+infers its parent as the campaign root):
 
 .. list-table::
    :widths: 22 28 50
@@ -33,7 +34,7 @@ Output directories
      - ``output_dir`` is
      - Default when omitted
    * - ``run_go``
-     - The ``{path_key}_searches/`` directory itself; the campaign root is its parent
+     - Campaign root → ``{root}/{path_key}_searches/`` (or an existing ``*_searches/`` path directly)
      - ``{path_key}_searches/`` in the current working directory
    * - ``run_go_campaign``
      - The shared campaign root; each composition → ``{root}/{path_key}_searches/``
@@ -48,7 +49,7 @@ Output directories
      - Campaign root (or an existing ``*_searches/`` path; parent is inferred)
      - CWD; minima from ``{path_key}_searches/``, TS to ``{path_key}_ts_results/``
    * - ``run_ts_campaign``
-     - Shared campaign root for all compositions
+     - Shared campaign root for all compositions (or an existing ``*_searches/`` path; parent is inferred)
      - CWD per composition
 
 ``output_root`` and ``output_stem`` (``run_go_ts`` / ``run_go_ts_campaign`` only):
@@ -64,7 +65,7 @@ directory; the campaign root becomes ``searches_dir.parent``.
 .. code-block:: text
 
    results/pt5_gas_mace/
-   ├── go_ts_timing.json              # optional (write_timing_json in go/ts params)
+   ├── go_ts_timing.json              # optional ({path_key}_go_ts_timing.json in run_go_ts_campaign)
    ├── Pt5_searches/
    │   ├── run_20260703_120000_123456/
    │   │   ├── metadata.json
@@ -143,7 +144,10 @@ UTC-based):
        ``status="success"``.
 
 Repeat ``run_go`` to add sibling ``run_*`` epochs; SCGO merges prior minima
-via database discovery and deduplication.
+via database discovery and deduplication. When a subsequent ``clean=False``
+search yields zero valid minima, existing campaign exports under
+``final_unique_minima/`` and prior DB tags are preserved (pass ``clean=True``
+to start fresh and prune stale campaign exports).
 :func:`~scgo.metadata.run_dir.get_run_directories`
 lists only datetime-pattern ``run_*`` dirs; custom IDs work at runtime but are
 omitted by that helper.
@@ -155,7 +159,7 @@ Under each ``run_*`` directory:
 
 - ``metadata.json``: composition, params snapshot, ``path_key``, and provenance
   header (``schema_version`` = 4, ``scgo_version``, ``created_at`` UTC ISO-8601
-  with ``Z``, ``python_version``)
+  with ``Z``—preserved across resumes with the same ``run_id``—``python_version``)
 - ``ga_go.db`` / ``bh_go.db`` / ``simple_go.db``: optimizer database (GO only)
 - ``timing.json``: optional wall-time breakdown (``write_timing_json=True``);
   includes ``run_id`` and the same provenance header (``schema_version`` = 4).
@@ -166,8 +170,8 @@ NEB pair metadata
 ~~~~~~~~~~~~~~~~~
 
 Each ``neb_{pair_id}_metadata.json`` records barrier fields (``status``,
-``ts_energy``, ``barrier_*``, ``neb_converged``, …) plus surface-band
-diagnostics written at finalize (not used to set ``status``):
+``ts_energy``, ``barrier_*``, ``neb_converged``, …) plus saddle-verification,
+mechanism, and surface-band fields written at finalize:
 
 .. list-table::
    :widths: 32 68
@@ -175,6 +179,11 @@ diagnostics written at finalize (not used to set ``status``):
 
    * - Field
      - Meaning
+   * - ``saddle_verified``
+     - ``True`` when the constrained Hessian confirmed a first-order saddle
+       (``n_imaginary_modes == 1``), ``False`` when rejected or unavailable
+       (marks the pair ``status="failed"`` when
+       ``require_first_order_saddle=True``).
    * - ``fidelity_single_step``
      - ``True`` if bond-change images form one contiguous window containing
        the energy maximum with no interior local minimum; ``False`` if
@@ -184,8 +193,41 @@ diagnostics written at finalize (not used to set ``status``):
      - ``True`` if the global energy argmax lies in the bond-change region;
        ``False`` / ``None`` as above.
    * - ``n_imaginary_modes``
-     - Finite-difference imaginary-mode count at the TS image for ≤ 12 free
-       atoms when forces are available; else ``None``. Cutoff ``−50`` cm⁻¹.
+     - Constrained vibrational imaginary-mode count (modes below the mass-scaled
+       cutoff ``−15.0 * min(1, sqrt(20 / mu))`` cm⁻¹, where ``mu`` is the
+       harmonic-mean mobile atomic mass in amu) at the TS image on its active
+       manifold (projecting ``FixAtoms``, ``FixBondLengths`` with Riemannian
+       geodesic curvature, and free-gas Eckart modes). Computed analytically via
+       backpropagation Hessians on MACE (+ r²SCAN-D3), UMA, and UPET, or via
+       unconstrained ``0.002`` Å central finite differences for ≤ 12 mobile
+       atoms on other potentials; ``None`` when unavailable.
+   * - ``ts_imaginary_freq_cm``
+     - Lowest constrained vibrational frequency (signed cm⁻¹) when below the
+       mass-scaled ``−15.0 * min(1, sqrt(20 / mu))`` cm⁻¹ cutoff; else ``None``.
+   * - ``ts_mode_tangent_overlap``
+     - Unsigned inner-product alignment ``|v_0 · τ_int|`` (in ``[0, 1]``)
+       between the lowest constrained Hessian mode and the mass-weighted NEB
+       reaction chord projected onto the active internal subspace; ``None``
+       when unavailable.
+   * - ``ts_target_mode`` / ``freeze_core_geometry``
+     - Requested cluster-adsorbate mechanism mode (``"any"``,
+       ``"adsorbate_repositioning"``, or ``"nanoparticle_restructuring"``) and
+       rigid-core flag recorded for traceability.
+   * - ``ts_mechanism``
+     - Classified cluster-adsorbate saddle mechanism
+       (``"adsorbate_repositioning"``, ``"nanoparticle_restructuring"``, or
+       ``"coupled"``) on ``gas_cluster_adsorbate`` and
+       ``surface_cluster_adsorbate``; ``None`` on other system types. When an
+       explicit ``ts_target_mode`` other than ``"any"`` is requested, a
+       mismatched mechanism marks the pair ``status="failed"``.
+   * - ``endpoint_core_rms`` / ``endpoint_ads_hop`` / ``ts_core_rms``
+     - Core RMS displacement (Å) and maximum adsorbate-atom displacement (Å)
+       between aligned endpoints, plus maximum core RMS displacement of the TS
+       image from either endpoint; ``None`` outside ``*_cluster_adsorbate``.
+   * - ``ts_mode_core_weight`` / ``ts_mode_adsorbate_weight``
+     - Normalized Cartesian squared-displacement fractions (in ``[0, 1]``) of
+       the lowest constrained vibrational mode on the nanoparticle core versus
+       adsorbate atoms; ``None`` when unavailable.
 
 Campaign-level files:
 
@@ -193,10 +235,11 @@ Campaign-level files:
 - ``final_unique_minima/`` or ``final_unique_ts/``: unique-structure
   exports (see :doc:`/uniqueness`)
 - ``ts_network_metadata.json``: minima connectivity graph (TS only)
-- ``go_ts_timing.json``: GO+TS pipeline rollup at the campaign root when timing
-  JSON is enabled in ``go_params`` and/or ``ts_params``; includes
-  ``current_go_run_id``, ``current_ts_run_id``, and relative paths to per-run
-  ``timing.json`` files when present
+- ``go_ts_timing.json`` (``run_go_ts``) or ``{path_key}_go_ts_timing.json`` per
+  composition (``run_go_ts_campaign``): GO+TS pipeline rollup at the campaign
+  root when timing JSON is enabled in ``go_params`` and/or ``ts_params``;
+  includes ``current_go_run_id``, ``current_ts_run_id``, and relative paths to
+  per-run ``timing.json`` files when present
 
 See :mod:`scgo.utils.timing_report` for timing JSON layout.
 
@@ -216,8 +259,12 @@ TS results record endpoint lineage in ``minima_provenance`` (in
      - Meaning
    * - ``schema_version`` / ``scgo_version`` / ``created_at`` / ``python_version``
      - Shared output-JSON provenance header on summaries, metadata, and timing
-       files (``schema_version`` = 4). The SQLite ``scgo_metadata`` table stamp
-       uses ``schema_version`` = 2; see :mod:`scgo.metadata.db_stamp`.
+       files (``schema_version`` = 4). Optimizer databases use the pure ASE
+       SQLite layout plus an explicit ``scgo_metadata`` schema stamp
+       (``schema_version`` = 2); :func:`~scgo.metadata.db_stamp.is_scgo_db`
+       requires both ``created_by == 'scgo'`` and an explicit integer
+       ``schema_version`` in ``scgo_metadata`` (see
+       :mod:`scgo.metadata.db_stamp`).
    * - ``path_key``
      - Component-aware directory identity (for example ``Pt5``,
        ``Pt5_OH_OH_graphite``, ``defected_graphite``). For slab-target types
@@ -280,15 +327,19 @@ To reload minima from completed searches without re-running GO:
 
 .. code-block:: python
 
-   from scgo import load_previous_run_results, SCGODatabaseManager
+   from scgo import load_previous_run_results
+   from scgo.database import load_reference_structures_cached
 
    minima = load_previous_run_results("Pt5_searches")
-   # Or browse databases with context-manager cleanup:
-   with SCGODatabaseManager(base_dir="Pt5_searches") as manager:
-       refs = manager.load_reference_structures("**/*.db", composition=["Pt"] * 5)
+   # Or reload with TTL + file-fingerprint caching:
+   refs = load_reference_structures_cached(
+       "Pt5_searches", "**/*.db", composition=["Pt"] * 5
+   )
 
-``SCGODatabaseManager`` caching uses both TTL and a lightweight filesystem
-fingerprint (database file count/path/mtime), so cached reads are invalidated
-when matching database files are added, removed, or updated.
+Cache validation combines TTL with a lightweight filesystem fingerprint covering
+each database file's resolved path and ``(mtime_ns, size)`` plus any companion
+``-wal`` or ``-journal`` file's ``(mtime_ns, size)``, so cached reads invalidate
+immediately when matching databases or their SQLite sidecar files are added,
+removed, or updated.
 
 See :doc:`/api/database` for HPC-oriented database access patterns.

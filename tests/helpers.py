@@ -1,19 +1,20 @@
 """Shared test helpers; re-exports selected names from tests.constants."""
 
-import os
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.build import fcc111
 from ase.calculators.emt import EMT
 
 import tests.constants as _tc
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import is_scgo_db
 from scgo.metadata.run_dir import get_run_directories, load_run_dir_record
+from scgo.system_types import SystemType
 
 # Re-exported for `from tests.helpers import ...` (single source: _tc).
 REPRODUCIBILITY_RTOL = _tc.REPRODUCIBILITY_RTOL
@@ -27,17 +28,207 @@ BATCH_TEST_SAMPLES = _tc.BATCH_TEST_SAMPLES
 BATCH_TEST_SAMPLES_SLOW = _tc.BATCH_TEST_SAMPLES_SLOW
 UNIQUENESS_THRESHOLD = _tc.UNIQUENESS_THRESHOLD
 RNG_SEED_RANGE = _tc.RNG_SEED_RANGE
-DIVERSITY_TEST_SAMPLES_SMALL = _tc.DIVERSITY_TEST_SAMPLES_SMALL
 DIVERSITY_TEST_SAMPLES_MEDIUM = _tc.DIVERSITY_TEST_SAMPLES_MEDIUM
 DIVERSITY_TEST_SAMPLES_LARGE = _tc.DIVERSITY_TEST_SAMPLES_LARGE
 DIVERSITY_THRESHOLD_MIN = _tc.DIVERSITY_THRESHOLD_MIN
 DIVERSITY_THRESHOLD_DEFAULT = _tc.DIVERSITY_THRESHOLD_DEFAULT
 EMT_PT2_BOND_ANG = _tc.EMT_PT2_BOND_ANG
-EMT_PT2_BOND_TOL_ANG = _tc.EMT_PT2_BOND_TOL_ANG
 EMT_H2_BARRIER_EV = _tc.EMT_H2_BARRIER_EV
 NN_DISTANCE_BAND = _tc.NN_DISTANCE_BAND
 TS_FMAX_CONVERGED = _tc.TS_FMAX_CONVERGED
 ADSORPTION_HEIGHT_TOLERANCE_ANG = _tc.ADSORPTION_HEIGHT_TOLERANCE_ANG
+TEST_VACUUM_GAS = _tc.TEST_VACUUM_GAS
+TEST_VACUUM_SLAB = _tc.TEST_VACUUM_SLAB
+PT2_DIMER_POSITIONS = _tc.PT2_DIMER_POSITIONS
+PT3_TRIANGLE_POSITIONS = _tc.PT3_TRIANGLE_POSITIONS
+
+
+def oh_template() -> Atoms:
+    return Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]], pbc=False)
+
+
+def water_c2v_atoms(*, vacuum: float | None = None) -> Atoms:
+    """Idealized C2v water geometry used by point-group tests."""
+    atoms = Atoms(
+        "OHH",
+        positions=[
+            [0.0, 0.0, 0.1173],
+            [0.0, 0.7572, -0.4692],
+            [0.0, -0.7572, -0.4692],
+        ],
+    )
+    if vacuum is not None:
+        atoms.center(vacuum=vacuum)
+    return atoms
+
+
+def build_pt111_slab(
+    size=(2, 2, 2),
+    vacuum: float | None = None,
+    *,
+    pbc: bool | Sequence[bool] = True,
+    orthogonal: bool = True,
+):
+    """Build a Pt(111) fcc slab for tests."""
+    if vacuum is None:
+        vacuum = TEST_VACUUM_SLAB
+    slab = fcc111("Pt", size=size, vacuum=vacuum, orthogonal=orthogonal)
+    slab.pbc = pbc
+    return slab
+
+
+def make_pt111_surface_config(
+    size=(2, 2, 2),
+    vacuum: float | None = None,
+    *,
+    pbc: bool | tuple = (True, True, False),
+    orthogonal: bool = True,
+    **kwargs: Any,
+):
+    """Build a ``SurfaceSystemConfig`` on a Pt(111) slab for tests."""
+    from scgo.surface import SurfaceSystemConfig
+
+    slab = build_pt111_slab(size=size, vacuum=vacuum, pbc=pbc, orthogonal=orthogonal)
+    return SurfaceSystemConfig(slab=slab, **kwargs)
+
+
+def pt4_td_atoms() -> Atoms:
+    """Idealized Td Pt4 tetrahedron in a 20 Å gas cell."""
+    a = 2.7 / (2.0 * np.sqrt(2.0))
+    return Atoms(
+        "Pt4",
+        positions=[
+            [a, a, a],
+            [a, -a, -a],
+            [-a, a, -a],
+            [-a, -a, a],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def pt3_triangle(
+    bond_length: float = 2.5, *, cell: float | None = None, height: float | None = None
+) -> Atoms:
+    """Equilateral-ish Pt3 triangle in the xy plane."""
+    h = height if height is not None else bond_length * 0.866
+    pos = [[0.0, 0.0, 0.0], [bond_length, 0.0, 0.0], [0.5 * bond_length, h, 0.0]]
+    kwargs: dict[str, Any] = {"positions": pos, "pbc": False}
+    if cell is not None:
+        kwargs["cell"] = [cell, cell, cell]
+    return Atoms("Pt3", **kwargs)
+
+
+def planar_co4_square() -> Atoms:
+    """Planar Co4 square in the yz plane at covalent bond spacing."""
+    from ase.data import atomic_numbers, covalent_radii
+
+    s = 2.0 * float(covalent_radii[atomic_numbers["Co"]]) / np.sqrt(2.0)
+    return Atoms(
+        "Co4",
+        positions=[[0.0, -s, 0.0], [0.0, 0.0, -s], [0.0, s, 0.0], [0.0, 0.0, s]],
+        pbc=False,
+    )
+
+
+def build_layered_slab(n_per_layer: int = 2, n_layers: int = 3) -> Atoms:
+    """Minimal layered C/N slab for slab-search and dedup-geometry tests."""
+    pos = np.zeros((n_per_layer * n_layers, 3))
+    symbols: list[str] = []
+    for layer in range(n_layers):
+        for j in range(n_per_layer):
+            idx = layer * n_per_layer + j
+            pos[idx, 0] = j * 1.5
+            pos[idx, 2] = float(layer)
+            symbols.append("C" if layer < n_layers - 1 or j == 0 else "N")
+    return Atoms(
+        symbols=symbols,
+        positions=pos,
+        cell=[8, 8, 12],
+        pbc=[True, True, False],
+    )
+
+
+def disconnected_gas_cluster() -> Atoms:
+    """Two isolated Pt atoms far apart — not a single connected component."""
+    return Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def blmin_for_atoms(atoms: Atoms, ratio: float = 0.7) -> dict[tuple[int, int], float]:
+    """Build a GA ``blmin`` dict for ``atoms`` at the given covalent-radius ratio."""
+    from scgo.initialization.atomic_radii import build_blmin
+
+    return build_blmin(atoms.get_chemical_symbols(), ratio=ratio)
+
+
+def write_minima_db(
+    db_path: Path | str,
+    entries: Sequence[tuple[Atoms, float] | tuple[Atoms, float, dict[str, Any]]],
+    *,
+    stamp: bool = True,
+    final: bool = True,
+    run_id: str | None = None,
+) -> Path:
+    """Write relaxed (and optionally final-marked) minima rows to a stamped SCGO DB."""
+    from ase.db import connect
+
+    from scgo.metadata.atoms import compute_final_id
+    from scgo.metadata.db_stamp import stamp_db
+
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with connect(str(path)) as db:
+        for rank, item in enumerate(entries, start=1):
+            atoms, energy = item[0], float(item[1])
+            extra = dict(item[2]) if len(item) > 2 else {}
+            kvp: dict[str, Any] = {
+                "relaxed": True,
+                "raw_score": -energy,
+                "potential_energy": energy,
+            }
+            if run_id is not None:
+                kvp["run_id"] = run_id
+            if final:
+                kvp["final_unique_minimum"] = True
+                kvp["final_rank"] = rank
+                kvp.setdefault("final_id", compute_final_id(atoms, energy))
+            kvp.update(extra)
+            db.write(atoms, key_value_pairs=kvp)
+    if stamp:
+        stamp_db(path)
+    return path
+
+
+def gas_fixture_atoms(
+    symbols: str, positions, *, vacuum: float | None = None, attach_emt: bool = True
+):
+    """Centered gas-phase Atoms, optionally with EMT attached."""
+    if vacuum is None:
+        vacuum = TEST_VACUUM_GAS
+    atoms = Atoms(symbols, positions=positions)
+    atoms.center(vacuum=vacuum)
+    if attach_emt:
+        atoms.calc = EMT()
+    return atoms
+
+
+def adsorbates_oh(*, n: int = 1) -> list[Atoms]:
+    return [
+        Atoms(
+            "OH",
+            positions=[[2.2 * i, 0.0, 0.0], [2.2 * i, 0.0, 0.96]],
+            pbc=False,
+        )
+        for i in range(n)
+    ]
+
+
 PT_O_DISTANCE_ANG = _tc.PT_O_DISTANCE_ANG
 
 
@@ -52,34 +243,14 @@ class MockRelaxer:
 
 
 def positions_equal(a: Atoms, b: Atoms, tolerance: float = 1e-6) -> bool:
-    """Check if two Atoms objects have the same positions within tolerance.
-
-    Args:
-        a: First Atoms object to compare
-        b: Second Atoms object to compare
-        tolerance: Maximum allowed difference in positions (default: 1e-6)
-
-    Returns:
-        True if positions are equal within tolerance, False otherwise
-
-    Note:
-        This function only compares positions, not other properties like
-        chemical symbols, cell, or other attributes.
-    """
-    if len(a) != len(b):
-        return False
-    return np.allclose(a.get_positions(), b.get_positions(), atol=tolerance)
+    """Return True if ``a`` and ``b`` have matching positions within ``tolerance``."""
+    return len(a) == len(b) and bool(
+        np.allclose(a.get_positions(), b.get_positions(), atol=tolerance)
+    )
 
 
 def create_paired_rngs(seed: int):
-    """Create two RNGs with the same seed for reproducibility testing.
-
-    Args:
-        seed: Integer seed for both RNGs
-
-    Returns:
-        Tuple of (rng1, rng2) both initialized with the same seed
-    """
+    """Create two identically seeded NumPy RNGs."""
     return np.random.default_rng(seed), np.random.default_rng(seed)
 
 
@@ -165,12 +336,8 @@ def assert_batch_init_reproducible(
 def isolated_workflow_cwd(run_dir: Path) -> Iterator[Path]:
     """Run a workflow from an empty directory so seed discovery ignores repo dbs."""
     run_dir.mkdir(parents=True, exist_ok=True)
-    previous = os.getcwd()
-    os.chdir(run_dir)
-    try:
+    with chdir(run_dir):
         yield run_dir
-    finally:
-        os.chdir(previous)
 
 
 @contextmanager
@@ -198,24 +365,27 @@ def compare_minima_lists(
     minima2,
     rtol=REPRODUCIBILITY_RTOL,
     atol=REPRODUCIBILITY_ATOL,
+    *,
+    allow_empty: bool = False,
 ):
-    """Compare two lists of minima (energy, atoms) tuples.
-
-    Args:
-        minima1: First list of (energy, atoms) tuples
-        minima2: Second list of (energy, atoms) tuples
-        rtol: Relative tolerance for energy comparison
-        atol: Absolute tolerance for energy comparison
-
-    Returns:
-        True if lists are equal (order-independent), False otherwise
-    """
+    """Order-independent equality check for two ``(energy, Atoms)`` minima lists."""
     if len(minima1) != len(minima2):
         return False
+    if not minima1:
+        return allow_empty
 
-    # Sort by energy to make comparison order-independent
-    minima1_sorted = sorted(minima1, key=lambda x: x[0])
-    minima2_sorted = sorted(minima2, key=lambda x: x[0])
+    def _sort_key(
+        item: tuple[float, Atoms],
+    ) -> tuple[float, tuple[int, ...], tuple[float, ...]]:
+        energy, atoms = item
+        return (
+            round(float(energy), 6),
+            tuple(int(z) for z in atoms.get_atomic_numbers()),
+            tuple(round(float(x), 5) for x in atoms.get_positions().ravel()),
+        )
+
+    minima1_sorted = sorted(minima1, key=_sort_key)
+    minima2_sorted = sorted(minima2, key=_sort_key)
 
     for (e1, a1), (e2, a2) in zip(minima1_sorted, minima2_sorted, strict=True):
         if not np.isclose(e1, e2, rtol=rtol, atol=atol):
@@ -233,16 +403,7 @@ def compare_minima_lists(
 
 
 def setup_test_atoms(atoms: Atoms, cell_size: float = 10.0, pbc: bool = False) -> Atoms:
-    """Set up standard cell and pbc for test Atoms objects.
-
-    Args:
-        atoms: Atoms object to configure
-        cell_size: Size of the cell (default: 10.0)
-        pbc: Periodic boundary conditions (default: False)
-
-    Returns:
-        The same Atoms object with cell and pbc configured
-    """
+    """Configure cubic cell and PBC on ``atoms`` in-place and return it."""
     atoms.set_cell([cell_size, cell_size, cell_size])
     atoms.set_pbc(pbc)
     return atoms
@@ -258,40 +419,17 @@ def create_test_atoms(
     cell_size: float = 10.0,
     pbc: bool = False,
 ) -> Atoms:
-    """Create test atoms with optional calculator and metadata.
-
-    This is the unified factory for all test atom creation, consolidating
-    create_atoms_with_calc() and create_atoms_with_info() functionality.
-
-    Args:
-        composition: Chemical composition (list or formula string)
-        positions: Optional atom positions (uses defaults if None)
-        calc: Optional calculator (uses EMT() if None and metadata provided)
-        raw_score: Optional energy for metadata
-        trial: Optional trial number for metadata
-        cell_size: Cell size (default: 10.0)
-        pbc: Periodic boundary conditions (default: False)
-
-    Returns:
-        Atoms object configured for testing
-    """
-    # Create atoms with positions if provided
-    if positions is None:
-        atoms = Atoms(composition)
-    else:
-        atoms = Atoms(composition, positions=positions)
-
-    # Attach calculator if provided
+    """Create test Atoms with optional calculator, cell, and metadata tags."""
+    atoms = (
+        Atoms(composition)
+        if positions is None
+        else Atoms(composition, positions=positions)
+    )
     if calc is not None:
         atoms.calc = calc
     elif raw_score is not None or trial is not None:
-        # If metadata provided but no calc, use EMT for consistency
         atoms.calc = EMT()
-
-    # Set up test environment
     setup_test_atoms(atoms, cell_size=cell_size, pbc=pbc)
-
-    # Stamp structure tags if provided
     if raw_score is not None or trial is not None:
         kwargs = {}
         if raw_score is not None:
@@ -299,7 +437,6 @@ def create_test_atoms(
         if trial is not None:
             kwargs["trial_id"] = trial
         set_tags(atoms, **kwargs)
-
     return atoms
 
 
@@ -312,29 +449,7 @@ def run_algorithm_reproducibility_test(
     output_suffix_1: str = "run1",
     output_suffix_2: str = "run2",
 ) -> tuple[list, list]:
-    """Run algorithm reproducibility test by executing twice with the same NumPy seed.
-
-    SCGO algorithms consume only the explicit ``rng`` argument; callers should
-    not rely on Python's global ``random`` module for reproducibility.
-
-    Args:
-        algorithm_func: The algorithm function to test (bh_go or ga_go)
-        composition: Chemical composition list
-        seed: Random seed for reproducibility
-        tmp_path: Pytest tmp_path fixture for output directories
-        algorithm_params: Parameters to pass to the algorithm function
-        output_suffix_1: Suffix for first run output directory
-        output_suffix_2: Suffix for second run output directory
-
-    Returns:
-        Tuple of (minima1, minima2) from the two runs
-
-    Example:
-        >>> minima1, minima2 = run_algorithm_reproducibility_test(
-        ...     bh_go, ["Pt", "Pt", "Pt"], 123, tmp_path,
-        ...     {"niter": 3, "dr": 0.2, "temperature": 0.01}
-        ... )
-    """
+    """Run ``bh_go``/``ga_go`` twice with identical explicit RNG and different global seeds."""
     from scgo.algorithms import ga_go
     from scgo.initialization import create_initial_cluster
 
@@ -361,7 +476,7 @@ def run_algorithm_reproducibility_test(
                 **algorithm_params,
             )
 
-    with seeded_globals(seed):
+    with seeded_globals(seed + 9999):
         _, rng2 = create_paired_rngs(seed)
         if is_ga_function:
             with isolated_workflow_cwd(tmp_path / output_suffix_2):
@@ -392,28 +507,11 @@ def create_preparedb(
     population_size: int | None = None,
     **prepare_kwargs,
 ):
-    """Create a PrepareDB instance for testing.
-
-    This helper reduces duplication in database tests by extracting the common
-    pattern of creating a PrepareDB with the correct stoichiometry.
-
-    Args:
-        atoms: Atoms object to use as simulation cell and for stoichiometry
-        db_path: Path to the database file (Path or string)
-        population_size: Optional population size forwarded to PrepareDB
-        **prepare_kwargs: Any additional keyword args forwarded to PrepareDB
-
-    Returns:
-        PrepareDB instance configured for the given atoms
-
-    Example:
-        >>> db = create_preparedb(pt3_atoms, tmp_path / "test.db", population_size=10)
-        >>> db.add_unrelaxed_candidate(test_atoms, description="test")
-    """
+    """Create and register a ``PrepareDB`` for ``atoms`` at ``db_path``."""
     from ase_ga.data import PrepareDB
 
     all_atom_numbers = [int(num) for num in atoms.get_atomic_numbers()]
-    prepare_args = {
+    prepare_args: dict[str, Any] = {
         "db_file_name": str(db_path),
         "simulation_cell": atoms,
         "stoichiometry": all_atom_numbers,
@@ -434,17 +532,7 @@ def create_preparedb(
 
 
 def mark_test_minima_as_final(db_path: Path | str) -> None:
-    """Mark all relaxed minima in a test DB as final_unique_minimum.
-
-    TS runs require final-tagged minima from GO. Call this after add_relaxed_step
-    in test fixtures that need run_transition_state_search to find minima.
-
-    Uses ASE db.update() to keep index tables (number_key_values, etc.) in sync.
-    Also adds scgo_metadata so DatabaseDiscovery.find_databases() includes this DB.
-
-    Args:
-        db_path: Path to the database file.
-    """
+    """Mark all relaxed minima in ``db_path`` as ``final_unique_minimum`` and stamp DB."""
     db_path = Path(db_path)
     if not db_path.exists():
         return
@@ -510,14 +598,9 @@ def create_cu2_ts_searches_dir(
     return root
 
 
-def create_ga_comparator(n_top: int):
-    from scgo.algorithms.ga_common import create_structure_comparator
-    from scgo.constants import DEFAULT_ENERGY_TOLERANCE
-
-    return create_structure_comparator(n_top, DEFAULT_ENERGY_TOLERANCE)
-
-
-def get_structure_signature(atoms: Atoms, *, precision: int = 6) -> tuple[float, ...]:
+def get_structure_signature(
+    atoms: Atoms, *, precision: int = 6
+) -> tuple[float, ...] | tuple[tuple[str, str, float], ...]:
     """Geometry signature for tests (delegates to production helper)."""
     from scgo.initialization.candidate_discovery import get_structure_signature as _sig
 
@@ -527,30 +610,11 @@ def get_structure_signature(atoms: Atoms, *, precision: int = 6) -> tuple[float,
 def assert_cluster_valid(
     atoms: Atoms,
     expected_composition: list[str],
-    min_distance_factor: float = _tc.MIN_DISTANCE_FACTOR_DEFAULT,
+    min_distance_factor: float = _tc.BLMIN_RATIO_DEFAULT,
     connectivity_factor: float | None = None,
     check_connectivity: bool | None = None,
 ) -> None:
-    """Assert that a cluster satisfies all standard invariants.
-
-    This helper reduces duplication in tests by consolidating common validation
-    patterns: composition match, connectivity, and no clashes.
-
-    Args:
-        atoms: Atoms object to validate
-        expected_composition: Expected chemical composition list
-        min_distance_factor: Minimum distance factor for clash checking
-            (default: MIN_DISTANCE_FACTOR_DEFAULT, currently 0.4)
-        connectivity_factor: Connectivity factor to use (default: None uses CONNECTIVITY_FACTOR)
-        check_connectivity: Whether to check connectivity (default: None auto-detects from atom count)
-
-    Raises:
-        AssertionError: If any invariant is violated
-
-    Example:
-        >>> atoms = create_initial_cluster(["Pt", "Pt"], rng=rng)
-        >>> assert_cluster_valid(atoms, ["Pt", "Pt"])
-    """
+    """Assert composition match, connectivity, and clash-free validity of ``atoms``."""
     from scgo.initialization import is_cluster_connected
     from scgo.initialization.geometry_helpers import validate_cluster_structure
     from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
@@ -587,32 +651,151 @@ def assert_cluster_valid(
     assert is_valid is True, f"Cluster validation failed: {msg}"
 
 
+def _assert_frozen_slab_immobile(
+    atoms: Atoms,
+    surface_config: Any,
+    *,
+    tol_ang: float = 1e-4,
+) -> None:
+    """Assert slab cell/PBC are preserved and fixed slab atoms did not drift."""
+    from ase.geometry import find_mic
+
+    from scgo.surface.partition import resolve_slab_search_partition
+
+    ref_slab = surface_config.slab
+    n_slab = len(ref_slab)
+    assert len(atoms) >= n_slab, (
+        f"Structure length {len(atoms)} shorter than slab length {n_slab}"
+    )
+    np.testing.assert_allclose(
+        np.asarray(atoms.cell, dtype=float),
+        np.asarray(ref_slab.cell, dtype=float),
+        atol=tol_ang,
+    )
+    assert tuple(bool(p) for p in atoms.pbc) == tuple(bool(p) for p in ref_slab.pbc), (
+        f"PBC mismatch: got {tuple(atoms.pbc)}, expected {tuple(ref_slab.pbc)}"
+    )
+    if surface_config.fix_all_slab_atoms:
+        fixed_idx = tuple(range(n_slab))
+    else:
+        fixed_idx = resolve_slab_search_partition(surface_config).fixed_indices
+    if not fixed_idx:
+        return
+    idx_arr = np.asarray(fixed_idx, dtype=int)
+    disp = atoms.get_positions()[idx_arr] - ref_slab.get_positions()[idx_arr]
+    if any(bool(p) for p in ref_slab.pbc):
+        _, dists = find_mic(disp, ref_slab.cell, ref_slab.pbc)
+        max_drift = float(np.max(dists))
+    else:
+        max_drift = float(np.max(np.linalg.norm(disp, axis=1)))
+    assert max_drift <= tol_ang, (
+        f"Fixed slab atoms moved by {max_drift:.3e} Å (tol={tol_ang:.1e} Å)"
+    )
+
+
+def _assert_adsorbate_internal_geometry_preserved(
+    atoms: Atoms,
+    *,
+    n_slab: int,
+    n_core_mobile: int,
+    adsorbates: list[Atoms],
+    tol_ang: float = 0.02,
+) -> None:
+    """Assert frozen adsorbate intra-fragment pairwise distances match templates."""
+    offset = n_slab + n_core_mobile
+    use_mic = any(bool(p) for p in atoms.pbc)
+    for frag_idx, template in enumerate(adsorbates):
+        flen = len(template)
+        if flen >= 2:
+            for i in range(flen):
+                for j in range(i + 1, flen):
+                    d_ref = float(template.get_distance(i, j, mic=False))
+                    d_got = float(
+                        atoms.get_distance(offset + i, offset + j, mic=use_mic)
+                    )
+                    assert abs(d_got - d_ref) <= tol_ang, (
+                        f"Adsorbate fragment {frag_idx} internal distance ({i},{j}) "
+                        f"drifted to {d_got:.4f} Å (template {d_ref:.4f} Å, "
+                        f"tol={tol_ang:.3f} Å)"
+                    )
+        offset += flen
+
+
 def assert_ts_result_valid(
     result: dict[str, Any],
     *,
     barrier_range: tuple[float, float] = EMT_H2_BARRIER_EV,
     require_interior_ts: bool = True,
+    require_saddle_verified: bool = False,
+    expected_n_atoms: int | None = None,
+    surface_config: Any = None,
+    n_core_mobile: int | None = None,
+    adsorbates: list[Atoms] | None = None,
+    freeze_adsorbate_internal_geometry: bool = False,
 ) -> None:
-    """Assert a NEB/TS result satisfies basic transition-state physics invariants."""
+    """Assert a NEB/TS result satisfies transition-state physics invariants."""
+    from scgo.initialization.geometry_helpers import validate_cluster_structure
+    from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+
     barrier = result.get("barrier_height")
     assert barrier is not None, f"Missing barrier_height in result: {result}"
+    barrier_f = float(barrier)
+    assert np.isfinite(barrier_f), f"Non-finite barrier_height: {barrier_f}"
     lo, hi = barrier_range
-    assert lo <= barrier <= hi, f"barrier_height {barrier} not in [{lo}, {hi}]"
+    assert lo <= barrier_f <= hi, f"barrier_height {barrier_f} not in [{lo}, {hi}]"
 
     ts_energy = result.get("ts_energy")
     reactant_energy = result.get("reactant_energy")
     product_energy = result.get("product_energy")
     assert ts_energy is not None, f"Missing ts_energy in result: {result}"
-    if reactant_energy is not None and product_energy is not None:
-        assert ts_energy >= min(reactant_energy, product_energy) - 1e-6, (
-            f"TS energy {ts_energy} below endpoint minimum "
-            f"({reactant_energy}, {product_energy})"
+    ts_e = float(ts_energy)
+    assert np.isfinite(ts_e), f"Non-finite ts_energy: {ts_e}"
+    if require_interior_ts:
+        assert reactant_energy is not None, (
+            f"Missing reactant_energy for interior TS: {result}"
         )
+        assert product_energy is not None, (
+            f"Missing product_energy for interior TS: {result}"
+        )
+    if reactant_energy is not None and product_energy is not None:
+        r_e = float(reactant_energy)
+        p_e = float(product_energy)
+        assert np.isfinite(r_e) and np.isfinite(p_e)
+        assert ts_e >= min(r_e, p_e) - 1e-6, (
+            f"TS energy {ts_e} below endpoint minimum ({r_e}, {p_e})"
+        )
+        if require_interior_ts:
+            # A genuine interior saddle must lie strictly above BOTH endpoints.
+            assert ts_e > max(r_e, p_e), (
+                f"Interior TS energy {ts_e:.6f} is not strictly above both "
+                f"endpoints (reactant={r_e:.6f}, product={p_e:.6f})"
+            )
+            assert abs(barrier_f - (ts_e - min(r_e, p_e))) <= 1e-4, (
+                f"barrier_height {barrier_f:.6f} inconsistent with "
+                f"ts_energy - min(E_R, E_P) = {ts_e - min(r_e, p_e):.6f}"
+            )
+            for key in ("barrier_forward", "barrier_reverse"):
+                if result.get(key) is not None:
+                    val = float(result[key])
+                    assert np.isfinite(val) and val > 0.0, (
+                        f"Expected positive {key} for interior TS, got {val}"
+                    )
 
     if require_interior_ts:
         assert result.get("status") == "success", (
             f"Expected successful interior TS, got status={result.get('status')!r} "
             f"error={result.get('error')!r}"
+        )
+        assert result.get("neb_converged") is True, (
+            f"Expected neb_converged=True on successful TS, got "
+            f"{result.get('neb_converged')!r}"
+        )
+        final_fmax = result.get("final_fmax")
+        assert final_fmax is not None and np.isfinite(float(final_fmax)), (
+            f"Missing/non-finite final_fmax on converged TS: {final_fmax!r}"
+        )
+        assert float(final_fmax) < TS_FMAX_CONVERGED, (
+            f"final_fmax {final_fmax} >= {TS_FMAX_CONVERGED} despite neb_converged"
         )
         ts_idx = result.get("ts_image_index")
         n_images = result.get("n_images")
@@ -625,13 +808,73 @@ def assert_ts_result_valid(
             f"TS image index {ts_idx} not interior for n_images={n_images} "
             f"(valid range 1..{n_images})"
         )
-
-    if result.get("neb_converged"):
+    elif result.get("neb_converged"):
         final_fmax = result.get("final_fmax")
         assert final_fmax is not None
         assert float(final_fmax) < TS_FMAX_CONVERGED, (
             f"final_fmax {final_fmax} >= {TS_FMAX_CONVERGED} despite neb_converged"
         )
+
+    if require_saddle_verified:
+        assert result.get("saddle_verified") is True, (
+            f"Expected verified first-order saddle, got "
+            f"saddle_verified={result.get('saddle_verified')!r}, "
+            f"n_imaginary_modes={result.get('n_imaginary_modes')!r}"
+        )
+        assert result.get("n_imaginary_modes") == 1, (
+            f"Expected exact first-order saddle (n_imaginary_modes==1), got "
+            f"{result.get('n_imaginary_modes')!r}"
+        )
+        imag_freq = result.get("ts_imaginary_freq_cm")
+        assert imag_freq is not None and np.isfinite(float(imag_freq)), (
+            f"Missing/non-finite ts_imaginary_freq_cm: {imag_freq!r}"
+        )
+        assert float(imag_freq) < 0.0, (
+            f"Expected negative imaginary frequency, got {imag_freq}"
+        )
+        overlap = result.get("ts_mode_tangent_overlap")
+        if overlap is not None:
+            ov = float(overlap)
+            assert np.isfinite(ov) and 0.0 <= ov <= 1.0, (
+                f"Invalid ts_mode_tangent_overlap={ov!r}"
+            )
+
+    ts_atoms = result.get("transition_state")
+    if require_interior_ts:
+        assert isinstance(ts_atoms, Atoms), (
+            f"Expected transition_state Atoms for interior TS, got {type(ts_atoms)!r}"
+        )
+    if isinstance(ts_atoms, Atoms):
+        assert np.all(np.isfinite(ts_atoms.get_positions())), (
+            "TS structure has non-finite positions"
+        )
+        if expected_n_atoms is not None:
+            assert len(ts_atoms) == expected_n_atoms, (
+                f"TS atom count {len(ts_atoms)} != expected {expected_n_atoms}"
+            )
+        clash_ok, clash_msg = validate_cluster_structure(
+            ts_atoms,
+            min_distance_factor=_tc.MIN_DISTANCE_FACTOR_DEFAULT,
+            connectivity_factor=CONNECTIVITY_FACTOR,
+            check_clashes=True,
+            check_connectivity=False,
+            use_mic=any(bool(p) for p in ts_atoms.pbc),
+        )
+        assert clash_ok, f"TS structure has severe steric clash: {clash_msg}"
+        if surface_config is not None:
+            _assert_frozen_slab_immobile(ts_atoms, surface_config)
+        if (
+            freeze_adsorbate_internal_geometry
+            and adsorbates
+            and n_core_mobile is not None
+        ):
+            n_slab = len(surface_config.slab) if surface_config is not None else 0
+            _assert_adsorbate_internal_geometry_preserved(
+                ts_atoms,
+                n_slab=n_slab,
+                n_core_mobile=n_core_mobile,
+                adsorbates=adsorbates,
+            )
 
 
 def assert_nn_distances_in_band(
@@ -680,17 +923,13 @@ def assert_deposition_height_in_bounds(
     tolerance: float = ADSORPTION_HEIGHT_TOLERANCE_ANG,
     mobile_slice: slice | None = None,
 ) -> None:
-    """Assert **initial placement** heights lie in the deposition sampler window.
+    """Assert the deposited cluster's bottom gap lies in ``[h_min, h_max]``.
 
-    ``SurfaceSystemConfig.adsorption_height_min/max`` constrain only the
-    **bottom** of the deposited cluster: ``scgo.surface.deposition`` places the
-    cluster bottom at ``slab_top + effective_height`` where
-    ``effective_height = max(h_min, min(sampled, target_height))`` and
-    ``sampled ~ Uniform(h_min, h_max)``. So only the *bottom gap*
-    ``min(mobile_z) - slab_top`` is guaranteed inside ``[h_min, h_max]``; a
-    non-spherical cluster's top atoms legitimately sit far outside. GA and NEB
-    may move atoms further during relaxation -- use
-    :func:`assert_supported_cluster_binding` after relaxation instead.
+    Pass the window deposition sampled: the steric floor through the bond
+    cutoff of the lowest cluster atom, intersected with
+    ``adsorption_height_min`` / ``adsorption_height_max`` when those are set.
+    Only ``min(mobile_z) - slab_top`` is checked. After GA or NEB, use
+    :func:`assert_supported_cluster_binding`.
     """
     from scgo.surface.deposition import slab_surface_extreme
 
@@ -724,28 +963,52 @@ def assert_supported_cluster_binding(
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
 ) -> None:
-    """Assert a relaxed slab+cluster remains chemisorbed and geometrically valid.
+    """Assert a relaxed slab+cluster remains bound and geometrically valid.
 
-    Checks surface contact, no penetration below the slab top, connectivity,
-    and (when fragment lengths are given) adsorbate fragment integrity.
+    Checks surface contact (including species-aware Alvarez vdW stacking on
+    layered crystals such as graphite), no penetration below the slab top,
+    connectivity, and (when fragment lengths are given) adsorbate fragment
+    integrity.
     """
-    from scgo.surface.validation import validate_supported_cluster_deposit
+    from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+    from scgo.surface.validation import (
+        resolve_slab_stacking_cutoff,
+        validate_supported_cluster_deposit,
+    )
+    from scgo.system_types import StructureValidationPolicy
 
-    kwargs: dict[str, object] = {
-        "n_core_mobile": n_core_mobile,
-        "adsorbate_fragment_lengths": adsorbate_fragment_lengths,
-        "allow_cluster_fragmentation": allow_cluster_fragmentation,
-        "allow_adsorbate_surface_detachment": allow_adsorbate_surface_detachment,
-        "enforce_adsorbate_subgraph_integrity": enforce_adsorbate_subgraph_integrity,
-    }
-    if connectivity_factor is not None:
-        kwargs["connectivity_factor"] = connectivity_factor
+    cf = CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
+    n_slab = len(surface_config.slab)
+    mobile_syms = atoms.get_chemical_symbols()[n_slab:]
+    core_syms_for_vdw = (
+        mobile_syms[:n_core_mobile]
+        if n_core_mobile is not None and n_core_mobile > 0
+        else mobile_syms
+    )
+    use_mic = bool(np.any(atoms.get_pbc()))
+    stacking_cutoff = resolve_slab_stacking_cutoff(
+        surface_config.slab,
+        surface_normal_axis=surface_config.surface_normal_axis,
+        connectivity_factor=cf,
+        use_mic=use_mic,
+        mobile_symbols=core_syms_for_vdw or None,
+        adsorption_height_min=surface_config.adsorption_height_min,
+    )
+    validation = StructureValidationPolicy(
+        allow_cluster_fragmentation=allow_cluster_fragmentation,
+        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+        enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+    )
     ok, msg = validate_supported_cluster_deposit(
         atoms,
-        len(surface_config.slab),
+        n_slab,
         surface_normal_axis=surface_config.surface_normal_axis,
-        use_mic=surface_config.comparator_use_mic,
-        **kwargs,
+        use_mic=use_mic,
+        n_core_mobile=n_core_mobile,
+        adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+        validation=validation,
+        connectivity_factor=cf,
+        slab_stacking_cutoff_a=stacking_cutoff,
     )
     assert ok, msg
 
@@ -823,8 +1086,9 @@ def assert_e2e_run_artifacts(
     if atoms is None:
         return
     run_id = get_tag(atoms, "run_id")
-    if run_id is None:
-        return
+    assert run_id is not None, (
+        f"Expected atoms to carry a persisted run_id tag for artifacts under {root}"
+    )
     assert any(r.run_id == run_id for r in records), (
         f"atoms run_id={run_id!r} not found in run-dir records under {root}"
     )
@@ -853,6 +1117,82 @@ def assert_minima_structurally_valid(
         )
 
 
+def _validate_e2e_minima_physics(
+    minima: list[tuple[float, Atoms]],
+    *,
+    system_type: SystemType,
+    surface_config: Any = None,
+    n_core_mobile: int | None = None,
+    adsorbates: list[Atoms] | None = None,
+    adsorbate_fragment_lengths: list[int] | None = None,
+    connectivity_factor: float | None = None,
+    freeze_adsorbate_internal_geometry: bool = False,
+) -> None:
+    """Validate every returned minimum against system-type structural physics."""
+    from scgo.surface.partition import resolve_slab_search_partition
+    from scgo.system_types import (
+        AdsorbateDefinition,
+        StructureValidationPolicy,
+        get_system_policy,
+    )
+    from scgo.system_types.validation import validate_structure_for_system_type
+
+    policy = get_system_policy(system_type)
+    n_slab = len(surface_config.slab) if surface_config is not None else 0
+    n_slab_deposit: int | None = None
+    if (
+        policy.slab_is_search_target
+        and surface_config is not None
+        and not surface_config.fix_all_slab_atoms
+    ):
+        part = resolve_slab_search_partition(surface_config)
+        if part.fixed_indices == tuple(range(part.n_fixed)):
+            n_slab_deposit = int(part.n_fixed)
+
+    ads_def: AdsorbateDefinition | None = None
+    if policy.has_adsorbate and adsorbates:
+        ads_syms = [s for frag in adsorbates for s in frag.get_chemical_symbols()]
+        frag_lens = (
+            list(adsorbate_fragment_lengths)
+            if adsorbate_fragment_lengths is not None
+            else [len(frag) for frag in adsorbates]
+        )
+        n_core = int(n_core_mobile or 0)
+        core_syms = [
+            str(s)
+            for s in minima[0][1].get_chemical_symbols()[n_slab : n_slab + n_core]
+        ]
+        ads_def = AdsorbateDefinition(
+            core_symbols=core_syms,
+            adsorbate_symbols=ads_syms,
+            adsorbate_fragment_lengths=frag_lens,
+        )
+
+    validation = StructureValidationPolicy(
+        connectivity_factor=connectivity_factor,
+        n_slab_deposit=n_slab_deposit,
+    )
+    for _energy, atoms in minima:
+        validate_structure_for_system_type(
+            atoms,
+            system_type=system_type,
+            surface_config=surface_config,
+            n_slab=n_slab if policy.uses_surface else None,
+            adsorbate_definition=ads_def,
+            validation=validation,
+            rewrite_point_group=False,
+        )
+        if policy.uses_surface and surface_config is not None:
+            _assert_frozen_slab_immobile(atoms, surface_config)
+        if freeze_adsorbate_internal_geometry and adsorbates:
+            _assert_adsorbate_internal_geometry_preserved(
+                atoms,
+                n_slab=n_slab,
+                n_core_mobile=int(n_core_mobile or 0),
+                adsorbates=adsorbates,
+            )
+
+
 def assert_e2e_minima_list(
     minima: list[tuple[float, Atoms]],
     *,
@@ -860,14 +1200,39 @@ def assert_e2e_minima_list(
     output_dir: Path | str | None = None,
     expect_final_tag: bool = False,
     expect_xyz_export: bool = False,
+    system_type: SystemType | None = None,
+    surface_config: Any = None,
+    n_core_mobile: int | None = None,
+    adsorbates: list[Atoms] | None = None,
+    adsorbate_fragment_lengths: list[int] | None = None,
+    connectivity_factor: float | None = None,
+    freeze_adsorbate_internal_geometry: bool = False,
 ) -> Atoms:
-    """Strict bars for a ``run_go`` minima list."""
-    assert minima, "Expected at least one minimum"
-    assert all(np.isfinite(energy) for energy, _atoms in minima)
+    """Strict physics and artifact bars for a ``run_go`` minima list."""
+    assert_minima_structurally_valid(minima, expected_n_atoms=expected_n_atoms)
+    energies = [float(e) for e, _a in minima]
+    for idx in range(len(energies) - 1):
+        assert energies[idx] <= energies[idx + 1] + 1e-9, (
+            f"Minima energies not sorted ascending at index {idx}: "
+            f"{energies[idx]} > {energies[idx + 1]}"
+        )
+    ref_symbols = sorted(minima[0][1].get_chemical_symbols())
+    for idx, (_e, atoms) in enumerate(minima[1:], start=1):
+        assert sorted(atoms.get_chemical_symbols()) == ref_symbols, (
+            f"Minimum {idx} composition mismatch vs rank-0 minimum"
+        )
+    if system_type is not None:
+        _validate_e2e_minima_physics(
+            minima,
+            system_type=system_type,
+            surface_config=surface_config,
+            n_core_mobile=n_core_mobile,
+            adsorbates=adsorbates,
+            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+            connectivity_factor=connectivity_factor,
+            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        )
     _energy, best = minima[0]
-    assert len(best) == expected_n_atoms, (
-        f"Expected {expected_n_atoms} atoms, got {len(best)}"
-    )
     if output_dir is not None:
         root = Path(output_dir)
         assert_e2e_run_artifacts(root, atoms=best)
@@ -877,8 +1242,11 @@ def assert_e2e_minima_list(
             )
         if expect_xyz_export:
             xyz_files = list((root / "final_unique_minima").glob("*.xyz"))
+            if not xyz_files:
+                xyz_files = list(root.glob("*_searches/final_unique_minima/*.xyz"))
             assert xyz_files, (
-                f"No XYZ minima exported under {root / 'final_unique_minima'}"
+                f"No XYZ minima exported under {root} "
+                f"(checked final_unique_minima/ and *_searches/final_unique_minima/)"
             )
     return best
 
@@ -918,6 +1286,11 @@ def ts_band_is_barrierless_endpoint(result: dict[str, Any]) -> bool:
     """
     if result.get("status") != "failed":
         return False
+    final_fmax = result.get("final_fmax")
+    if final_fmax is None or not (
+        np.isfinite(float(final_fmax)) and float(final_fmax) < TS_FMAX_CONVERGED
+    ):
+        return False
     ts_idx = result.get("ts_image_index")
     n_images = result.get("n_images")
     if ts_idx is None or n_images is None:
@@ -933,30 +1306,32 @@ def assert_e2e_go_ts_summary(
     expected_formula: str,
     expected_mobile_atoms: int,
     output_dir: Path | str | None = None,
+    system_type: SystemType | None = None,
     surface_config=None,
     n_core_mobile: int | None = None,
+    adsorbates: list[Atoms] | None = None,
     adsorbate_fragment_lengths: list[int] | None = None,
     connectivity_factor: float | None = None,
+    freeze_adsorbate_internal_geometry: bool = False,
     check_supported_binding: bool = False,
     require_ts_candidates: bool = False,
     expect_zero_ts: bool = False,
     barrier_range: tuple[float, float] | None = None,
     require_interior_ts: bool = True,
     require_ts_success: bool = True,
+    require_saddle_verified: bool = False,
+    allow_barrierless_only: bool = False,
 ) -> Atoms:
-    """Strict bars for a public ``run_go_ts`` summary dict.
+    """Strict physics and artifact bars for a public ``run_go_ts`` summary dict.
 
-    ``require_ts_candidates=True`` is the "trial of fire" mode used by the GPU
-    example matrix for surface systems. It refuses any OOM / never-ran band (the
+    ``require_ts_candidates=True`` refuses any OOM / never-ran band (the
     silent-swap regression guard) and, when ``require_ts_success=True`` (the
-    default), additionally demands at least one *successful* saddle (or a
-    fully-converged *barrierless* reaction whose every band peaks at an
-    endpoint). ``require_ts_success=False`` relaxes only the "must find a
-    saddle" demand for system types that are genuinely stochastic under the
-    low-effort CI budget (e.g. heavy adsorbate/surface cases on a 16 GB T4),
-    while the degradation guard stays strict so a dropped band still fails. Cases
-    whose CI budget legitimately leaves no on-disk pairs (gas examples) keep
-    ``require_ts_candidates=False`` and only get the structural checks below.
+    default), demands at least one converged interior saddle (optionally
+    allowing all-barrierless converged paths only when
+    ``allow_barrierless_only=True``). Passing ``system_type`` validates every
+    returned minimum through ``validate_structure_for_system_type``, checks
+    frozen-slab immobility on surface systems, and checks frozen-adsorbate
+    bond lengths when ``freeze_adsorbate_internal_geometry=True``.
     """
     assert isinstance(summary, dict)
     for key in (
@@ -971,14 +1346,22 @@ def assert_e2e_go_ts_summary(
     assert summary["formula"] == expected_formula
     minima = summary["minima_by_formula"][expected_formula]
     n_slab = len(surface_config.slab) if surface_config is not None else 0
+    expected_n_atoms = n_slab + expected_mobile_atoms
     best = assert_e2e_minima_list(
         minima,
-        expected_n_atoms=n_slab + expected_mobile_atoms,
+        expected_n_atoms=expected_n_atoms,
         output_dir=output_dir,
         expect_final_tag=False,
+        system_type=system_type,
+        surface_config=surface_config,
+        n_core_mobile=n_core_mobile,
+        adsorbates=adsorbates,
+        adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+        connectivity_factor=connectivity_factor,
+        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
     )
 
-    if check_supported_binding:
+    if check_supported_binding and system_type is None:
         assert surface_config is not None
         assert_supported_cluster_binding(
             best,
@@ -998,10 +1381,6 @@ def assert_e2e_go_ts_summary(
     assert "ts_total_count" in summary
     assert isinstance(summary["ts_total_count"], int)
     if require_ts_candidates:
-        # The degradation guard is *always* strict: a pair count alone cannot
-        # distinguish "searched and found a saddle" from "every band OOM'd and
-        # was dropped". Reject any OOM / never-ran band so a silent GPU
-        # regression cannot ship a green run, independent of require_ts_success.
         degraded = [
             (result.get("pair_id"), reason, result.get("error"))
             for result in ts_results
@@ -1013,15 +1392,8 @@ def assert_e2e_go_ts_summary(
         if require_ts_success:
             assert summary["ts_total_count"] >= 1
             assert ts_results, "Expected TS result dicts"
-            # Demand at least one interior saddle, OR a fully-converged
-            # *barrierless* reaction (every band peaks at an endpoint, i.e. the
-            # product is the local maximum and no interior saddle exists).
-            # MACE-MP in particular yields monotonic-to-product paths for some
-            # adsorbate systems; that is legitimate chemistry, not a
-            # silently-dropped band, so it must not fail the trial of fire. The
-            # degradation guard above still rejects OOM / never-ran bands.
             if not summary["ts_success_count"] >= 1:
-                barrierless = all(
+                barrierless = allow_barrierless_only and all(
                     ts_band_is_barrierless_endpoint(r) for r in ts_results
                 )
                 assert barrierless, (
@@ -1043,6 +1415,12 @@ def assert_e2e_go_ts_summary(
                 result,
                 barrier_range=barrier_range,
                 require_interior_ts=require_interior_ts,
+                require_saddle_verified=require_saddle_verified,
+                expected_n_atoms=expected_n_atoms,
+                surface_config=surface_config,
+                n_core_mobile=n_core_mobile,
+                adsorbates=adsorbates,
+                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
             )
         else:
             barrier = result.get("barrier_height")
@@ -1061,9 +1439,10 @@ def assert_db_final_row(db_path, expected_run_id, expect_final_id=True):
     """
     import json
     import sqlite3
+    from contextlib import closing
 
     dbp = str(db_path)
-    with sqlite3.connect(dbp) as conn:
+    with closing(sqlite3.connect(dbp)) as conn:
         cur = conn.cursor()
         cur.execute("SELECT key_value_pairs FROM systems")
         rows = cur.fetchall()
@@ -1094,67 +1473,6 @@ def assert_db_final_row(db_path, expected_run_id, expect_final_id=True):
         )
 
 
-def validate_structure_with_diagnostics(
-    atoms: Atoms,
-    min_distance_factor: float | None = None,
-    connectivity_factor: float | None = None,
-    context: str = "",
-) -> None:
-    """Validate structure and provide detailed diagnostics on failure.
-
-    This helper reduces duplication in tests by consolidating validation
-    with diagnostic information.
-
-    Args:
-        atoms: Atoms object to validate
-        min_distance_factor: Minimum distance factor for clash checking
-            (default: None uses MIN_DISTANCE_FACTOR_DEFAULT)
-        connectivity_factor: Connectivity factor to use
-            (default: None uses CONNECTIVITY_FACTOR)
-        context: Optional context string for error messages
-
-    Raises:
-        pytest.fail: If validation fails, with detailed diagnostics
-    """
-    from scgo.initialization import get_structure_diagnostics
-    from scgo.initialization.geometry_helpers import (
-        _should_check_connectivity,
-        validate_cluster_structure,
-    )
-    from scgo.initialization.initialization_config import (
-        CONNECTIVITY_FACTOR,
-        MIN_DISTANCE_FACTOR_DEFAULT,
-    )
-
-    if len(atoms) == 0:
-        return  # Empty structures are trivially valid
-
-    if min_distance_factor is None:
-        min_distance_factor = MIN_DISTANCE_FACTOR_DEFAULT
-    if connectivity_factor is None:
-        connectivity_factor = CONNECTIVITY_FACTOR
-
-    is_valid, error_msg = validate_cluster_structure(
-        atoms,
-        min_distance_factor,
-        connectivity_factor,
-        check_clashes=True,
-        check_connectivity=_should_check_connectivity(atoms, uses_surface=False),
-    )
-
-    if not is_valid:
-        diagnostics = get_structure_diagnostics(
-            atoms, min_distance_factor, connectivity_factor
-        )
-        import pytest
-
-        pytest.fail(
-            f"Structure validation failed{' (' + context + ')' if context else ''}: "
-            f"{error_msg}\n"
-            f"Diagnostics: {diagnostics.summary}"
-        )
-
-
 def run_batch_connectivity_test(
     composition: list[str],
     mode: str,
@@ -1166,39 +1484,20 @@ def run_batch_connectivity_test(
     connectivity_factor: float | None = None,
     composition_label: str = "",
 ) -> None:
-    """Run batch connectivity test with uniqueness check.
-
-    This helper reduces duplication in batch connectivity tests by consolidating
-    the common pattern of generating multiple samples, checking connectivity,
-    and verifying uniqueness.
-
-    Args:
-        composition: Target chemical composition
-        mode: Initialization mode name (for error messages)
-        n_atoms: Expected number of atoms
-        rng: Random number generator (used to generate seeds, not mutated)
-        create_atoms_func: Function that creates atoms: (comp, mode, rng) -> Atoms
-        n_samples: Number of samples to generate (default: BATCH_TEST_SAMPLES)
-        uniqueness_threshold: Minimum uniqueness ratio (default: UNIQUENESS_THRESHOLD)
-        connectivity_factor: Connectivity factor to use (default: None uses CONNECTIVITY_FACTOR)
-        composition_label: Label for composition type in error messages (e.g., "bimetallic")
-
-    Raises:
-        pytest.fail: If connectivity or uniqueness checks fail
-    """
+    """Generate ``n_samples`` clusters and assert connectivity and uniqueness ratio."""
     import pytest
 
-    from scgo.initialization import is_cluster_connected
-    from scgo.initialization.geometry_helpers import analyze_disconnection
-    from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+    from scgo.initialization import get_structure_diagnostics, is_cluster_connected
+    from scgo.initialization.initialization_config import (
+        BLMIN_RATIO_DEFAULT,
+        CONNECTIVITY_FACTOR,
+    )
     from scgo.utils.helpers import get_composition_counts
 
     if connectivity_factor is None:
         connectivity_factor = CONNECTIVITY_FACTOR
 
-    # Pre-generate seeds to avoid mutating parent RNG state
-    seed_rng = np.random.default_rng(42)  # Fixed seed for reproducible test seeds
-    seeds = [seed_rng.integers(*RNG_SEED_RANGE) for _ in range(n_samples)]
+    seeds = [int(rng.integers(*RNG_SEED_RANGE)) for _ in range(n_samples)]
 
     failures = []
     signatures = []
@@ -1216,15 +1515,15 @@ def run_batch_connectivity_test(
             atoms, connectivity_factor=connectivity_factor
         )
         if not is_connected:
-            (
-                suggested_factor,
-                analysis_msg,
-            ) = analyze_disconnection(atoms, connectivity_factor)
+            diag = get_structure_diagnostics(
+                atoms, BLMIN_RATIO_DEFAULT, connectivity_factor
+            )
             failures.append(
                 {
                     "sample": i,
-                    "suggested_factor": suggested_factor,
-                    "analysis": analysis_msg,
+                    "suggested_factor": diag.suggested_connectivity_factor
+                    or connectivity_factor,
+                    "analysis": diag.summary,
                 }
             )
 
@@ -1256,21 +1555,86 @@ def run_batch_connectivity_test(
     )
 
 
-def _make_minima_atoms(raw_score: float, run_id: str) -> Atoms:
-    """Create a Pt atom with the metadata required by ``filter_unique_minima``."""
-    atoms = Atoms("Pt", positions=[[0, 0, 0]])
-    atoms.info = {"key_value_pairs": {"raw_score": raw_score, "run_id": run_id}}
-    return atoms
-
-
 def _pt3_with_calc() -> tuple[Atoms, Any]:
     """Return a Pt3 cluster with an attached EMT calculator."""
     atoms = Atoms(
         "Pt3",
-        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.165, 0.0]],
+        positions=PT3_TRIANGLE_POSITIONS,
         cell=[20.0, 20.0, 20.0],
         pbc=False,
     )
     calc = EMT()
     atoms.calc = calc
     return atoms, calc
+
+
+@contextmanager
+def capture_logger_records(logger_name: str) -> Iterator[list[Any]]:
+    """Attach a NOTSET handler to ``logger_name`` and yield captured LogRecords."""
+    import logging
+
+    class _RecordListHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(level=logging.NOTSET)
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    target_logger = logging.getLogger(logger_name)
+    handler = _RecordListHandler()
+    target_logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        target_logger.removeHandler(handler)
+
+
+def final_minima_kvp(
+    score: float,
+    run_id: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Standard ASE DB key-value pairs for a final unique minimum row."""
+    kvp: dict[str, Any] = {
+        "raw_score": score,
+        "final_unique_minimum": 1,
+        "final_rank": 1,
+    }
+    if run_id is not None:
+        kvp["run_id"] = run_id
+    kvp.update(extra)
+    return kvp
+
+
+def expected_case_formula(case: Any) -> str:
+    """Resolve expected output formula/name for a runner integration test case."""
+    from scgo.utils.helpers import get_cluster_formula
+
+    if getattr(case, "expected_formula", None) is not None:
+        return str(case.expected_formula)
+    if case.composition:
+        symbols = list(case.composition)
+        if getattr(case, "adsorbates", None) is not None:
+            for ads in case.adsorbates:
+                symbols.extend(ads.get_chemical_symbols())
+        return get_cluster_formula(symbols)
+    if getattr(case, "surface_config", None) is not None:
+        return case.surface_config.name or "surface"
+    return ""
+
+
+def cluster_passes_ga_blmin(atoms: Atoms, blmin_ratio: float) -> bool:
+    """Return True if ``atoms`` satisfies ASE GA steric checks at ``blmin_ratio``."""
+    from scgo.ase_ga_patches._slab_clash import mobile_self_clash_arrays
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+
+    numbers = atoms.get_atomic_numbers()
+    blmin = build_blmin_from_zs(numbers, ratio=blmin_ratio)
+    return not mobile_self_clash_arrays(
+        numbers,
+        atoms.get_positions(),
+        atoms.get_pbc(),
+        atoms.get_cell(),
+        blmin,
+    )

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import contextvars
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
+
+from scgo.utils.mutation_weights import (
+    DEFAULT_OPERATOR_CREDIT_MIN_TRIALS,
+    operator_credit_weight_factor,
+)
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -40,13 +46,44 @@ def log_phase_subheader(
 
 
 def format_count_summary(counts: Mapping[str, int]) -> str:
-    """Format outcome counts as ``label x N, ...``."""
+    """Format outcome counts as ``N label, ...``.
+
+    Highest counts come first. Underscores in a label are written as spaces.
+    """
     parts = [
-        f"{label}x{count}"
+        f"{count} {str(label).replace('_', ' ')}"
         for label, count in sorted(counts.items(), key=lambda x: (-x[1], x[0]))
         if count > 0
     ]
     return ", ".join(parts) if parts else ""
+
+
+def format_count_of(
+    count: int,
+    total: int,
+    *,
+    before: str = "",
+    after: str = "",
+) -> str:
+    """Return ``8 succeeded of 10`` or ``0 of 12 pairs``."""
+    left = f"{count} {before}".rstrip()
+    right = f"{total} {after}".rstrip()
+    return f"{left} of {right}"
+
+
+def format_counted(count: int, singular: str, plural: str | None = None) -> str:
+    """Return ``1 seed`` or ``2 seeds``."""
+    word = (
+        singular if count == 1 else (plural if plural is not None else f"{singular}s")
+    )
+    return f"{count} {word}"
+
+
+def with_detail(text: str, detail: str) -> str:
+    """Append `` (detail)`` when ``detail`` is non-empty."""
+    if not detail:
+        return text
+    return f"{text} ({detail})"
 
 
 def compact_neb_pair_reason(message: str) -> str:
@@ -98,7 +135,7 @@ def compact_ga_ineligible_reason(message: str) -> str:
 
 def log_neb_search_summaries(
     logger: Logger,
-    ts_results: list[Mapping[str, Any]],
+    ts_results: Sequence[Mapping[str, Any]],
     *,
     verbosity: int,
     run_dir: str,
@@ -133,13 +170,15 @@ def log_neb_search_summaries(
 
     n_skipped = sum(skipped_reasons.values())
     n_failed = sum(failed_reasons.values())
-    parts = [f"{n_success}/{n_total} succeeded"]
+    parts = [format_count_of(n_success, n_total, before="succeeded")]
     if n_skipped:
-        detail = format_count_summary(skipped_reasons)
-        parts.append(f"skippedx{n_skipped}" + (f" ({detail})" if detail else ""))
+        parts.append(
+            with_detail(f"{n_skipped} skipped", format_count_summary(skipped_reasons))
+        )
     if n_failed:
-        detail = format_count_summary(failed_reasons)
-        parts.append(f"failedx{n_failed}" + (f" ({detail})" if detail else ""))
+        parts.append(
+            with_detail(f"{n_failed} failed", format_count_summary(failed_reasons))
+        )
     logger.info("NEB search: %s", "; ".join(parts))
     logger.info(
         "Saved NEB artifacts under %s: %s",
@@ -159,41 +198,43 @@ def log_neb_search_summaries(
         return
 
     for result in ts_results:
-        if str(result.get("status") or "") == "success":
+        status = str(result.get("status") or "")
+        if status == "success":
             continue
+        verb = "Skipping" if status == "skipped" else "Failed"
         logger.debug(
-            "Skipping pair %s: %s",
+            "%s pair %s: %s",
+            verb,
             result.get("pair_id", "?"),
-            result.get("error") or result.get("status"),
+            result.get("error") or status,
         )
 
 
 class InitDiagnosticsCollector:
-    """Thread-safe accumulator for initialization fallbacks and placement failures."""
+    """Thread- and context-safe accumulator for initialization diagnostics."""
 
-    _lock = threading.Lock()
-    _fallback_records: list[tuple[str, str]] = []
-    _placement_failures: list[tuple[str, str]] = []
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._instance_fallbacks: list[tuple[str, str]] = []
+        self._instance_placement_failures: list[tuple[str, str]] = []
 
-    @classmethod
-    def reset(cls) -> None:
-        with cls._lock:
-            cls._fallback_records.clear()
-            cls._placement_failures.clear()
+    def clear_instance(self) -> None:
+        with self._lock:
+            self._instance_fallbacks.clear()
+            self._instance_placement_failures.clear()
 
-    @classmethod
-    def record_fallback(cls, used_strategy: str, from_strategy: str) -> None:
-        with cls._lock:
-            cls._fallback_records.append((used_strategy, from_strategy))
+    def record_fallback_instance(self, used_strategy: str, from_strategy: str) -> None:
+        with self._lock:
+            self._instance_fallbacks.append((used_strategy, from_strategy))
 
-    @classmethod
-    def record_placement_failure(cls, compact_line: str, detail_msg: str) -> None:
-        with cls._lock:
-            cls._placement_failures.append((compact_line, detail_msg))
+    def record_placement_failure_instance(
+        self, compact_line: str, detail_msg: str
+    ) -> None:
+        with self._lock:
+            self._instance_placement_failures.append((compact_line, detail_msg))
 
-    @classmethod
-    def emit_summary(
-        cls,
+    def emit_instance(
+        self,
         logger: Logger,
         *,
         verbosity: int,
@@ -205,38 +246,40 @@ class InitDiagnosticsCollector:
 
         Clears accumulated records after copying.
         """
-        with cls._lock:
-            fallbacks = list(cls._fallback_records)
-            placement_failures = list(cls._placement_failures)
-            cls._fallback_records.clear()
-            cls._placement_failures.clear()
+        with self._lock:
+            fallbacks = list(self._instance_fallbacks)
+            placement_failures = list(self._instance_placement_failures)
+            self._instance_fallbacks.clear()
+            self._instance_placement_failures.clear()
 
         if verbosity < 1:
             return
 
-        template_to_random = sum(
-            1
-            for used, fb in fallbacks
-            if used == "random_spherical" and fb == "template"
-        )
-        seed_to_random = sum(
-            1
-            for used, fb in fallbacks
-            if used == "random_spherical" and fb == "seed+growth"
-        )
+        fallback_counts: dict[tuple[str, str], int] = {}
+        for used, fb in fallbacks:
+            fallback_counts[(fb, used)] = fallback_counts.get((fb, used), 0) + 1
 
-        parts: list[str] = [f"built {n_structures}/{n_structures} candidates"]
-        if template_to_random or seed_to_random:
-            parts.append(
-                f"fallbacks template→randomx{template_to_random}, "
-                f"seed→randomx{seed_to_random}"
-            )
+        extras: list[str] = []
+        for (fb, used), count in sorted(fallback_counts.items()):
+            if used == "random_spherical" and fb == "template":
+                extras.append(
+                    f"{format_counted(count, 'template')} fell back to random"
+                )
+            elif used == "random_spherical" and fb == "seed+growth":
+                extras.append(f"{format_counted(count, 'seed')} fell back to random")
+            else:
+                target = "random" if used == "random_spherical" else used
+                extras.append(f"{count} {fb} fell back to {target}")
         if placement_failures:
-            parts.append(f"placement failuresx{len(placement_failures)}")
+            extras.append(format_counted(len(placement_failures), "placement failure"))
         if extra:
-            parts.append(extra)
+            extras.append(extra)
 
-        logger.info("%s: %s", prefix, "; ".join(parts))
+        summary = with_detail(
+            f"built {format_counted(n_structures, 'candidate')}",
+            ", ".join(extras),
+        )
+        logger.info("%s: %s", prefix, summary)
 
         if verbosity < 2:
             return
@@ -248,12 +291,67 @@ class InitDiagnosticsCollector:
             if detail != compact:
                 logger.debug("%s", detail)
 
+    @classmethod
+    def _current(cls) -> InitDiagnosticsCollector:
+        active = _ACTIVE_INIT_DIAGNOSTICS.get()
+        return active if active is not None else _DEFAULT_INIT_DIAGNOSTICS
+
+    @classmethod
+    def reset(cls) -> None:
+        cls._current().clear_instance()
+
+    @classmethod
+    def record_fallback(cls, used_strategy: str, from_strategy: str) -> None:
+        cls._current().record_fallback_instance(used_strategy, from_strategy)
+
+    @classmethod
+    def record_placement_failure(cls, compact_line: str, detail_msg: str) -> None:
+        cls._current().record_placement_failure_instance(compact_line, detail_msg)
+
+    @classmethod
+    def fallback_records(cls) -> list[tuple[str, str]]:
+        """Return a thread-safe snapshot of recorded strategy fallbacks in the active context."""
+        inst = cls._current()
+        with inst._lock:
+            return list(inst._instance_fallbacks)
+
+    @classmethod
+    def placement_failures(cls) -> list[tuple[str, str]]:
+        """Return a thread-safe snapshot of recorded placement failures in the active context."""
+        inst = cls._current()
+        with inst._lock:
+            return list(inst._instance_placement_failures)
+
+    @classmethod
+    def emit_summary(
+        cls,
+        logger: Logger,
+        *,
+        verbosity: int,
+        n_structures: int,
+        prefix: str = "Population initialization",
+        extra: str = "",
+    ) -> None:
+        cls._current().emit_instance(
+            logger,
+            verbosity=verbosity,
+            n_structures=n_structures,
+            prefix=prefix,
+            extra=extra,
+        )
+
+
+_DEFAULT_INIT_DIAGNOSTICS = InitDiagnosticsCollector()
+_ACTIVE_INIT_DIAGNOSTICS: contextvars.ContextVar[InitDiagnosticsCollector | None] = (
+    contextvars.ContextVar("_active_init_diagnostics", default=None)
+)
+
 
 def log_generation_offspring_summaries(
     logger: Logger,
     *,
     verbosity: int,
-    job_results: list[Mapping[str, Any]],
+    job_results: Sequence[Mapping[str, Any]],
     total_jobs: int,
     created: int,
     n_offspring: int,
@@ -263,29 +361,45 @@ def log_generation_offspring_summaries(
     if verbosity >= 1:
         failures: dict[str, int] = {}
         mutation_applied = 0
+        pairing_ok = 0
+        unary_ok = 0
         for result in job_results:
             reason = result.get("failure_reason")
             if reason:
                 failures[str(reason)] = failures.get(str(reason), 0) + 1
+            elif str(result.get("desc") or "").startswith("mutation:"):
+                unary_ok += 1
+            else:
+                pairing_ok += 1
             if result.get("mutation_applied"):
                 mutation_applied += 1
 
         if total_jobs > 0:
-            succeeded = total_jobs - sum(failures.values())
-            detail = format_count_summary(failures)
-            crossover_msg = f"Crossover: {succeeded}/{total_jobs} succeeded"
-            if detail:
-                crossover_msg = f"{crossover_msg} ({detail})"
-            logger.info(crossover_msg)
+            detail_parts = []
+            failure_summary = format_count_summary(failures)
+            if failure_summary:
+                detail_parts.append(failure_summary)
+            if unary_ok:
+                detail_parts.append(f"{unary_ok} unary")
             logger.info(
-                "Mutation: applied to %d/%d offspring",
-                mutation_applied,
-                total_jobs,
+                "Crossover: %s",
+                with_detail(
+                    format_count_of(pairing_ok, total_jobs, before="succeeded"),
+                    ", ".join(detail_parts),
+                ),
+            )
+            logger.info(
+                "Mutation: %s",
+                format_count_of(
+                    mutation_applied,
+                    total_jobs,
+                    before="applied",
+                    after="offspring",
+                ),
             )
         logger.info(
-            "Offspring: created %d/%d (attempts=%d)",
-            created,
-            n_offspring,
+            "Offspring: %s (%d attempts)",
+            format_count_of(created, n_offspring, before="created"),
             attempts,
         )
 
@@ -305,6 +419,143 @@ def log_generation_offspring_summaries(
         )
 
 
+def log_initial_population_summary(
+    logger: Logger,
+    *,
+    verbosity: int,
+    population_size: int,
+    eligible: int,
+    discarded: int,
+    ineligible: int,
+    reasons: Mapping[str, int],
+) -> None:
+    """Log the relaxed initial population as one info line."""
+    if verbosity < 1:
+        return
+    relaxed = eligible + ineligible
+    text = (
+        f"Initial population: {format_counted(population_size, 'structure')}, "
+        f"{format_count_of(eligible, relaxed, before='eligible', after='relaxed')}, "
+        f"{discarded} discarded before relaxation, "
+        f"{ineligible} ineligible after relaxation"
+    )
+    logger.info("%s", with_detail(text, format_count_summary(reasons)))
+
+
+def log_relaxation_summary(
+    logger: Logger,
+    *,
+    verbosity: int,
+    eligible: int,
+    ineligible: int,
+    reasons: Mapping[str, int],
+) -> None:
+    """Log how many relaxed offspring stayed eligible for the GA."""
+    if verbosity < 1 or eligible + ineligible <= 0:
+        return
+    total = eligible + ineligible
+    text = (
+        f"{format_count_of(eligible, total, before='eligible')}, "
+        f"{ineligible} ineligible"
+    )
+    logger.info(
+        "Relaxation: %s",
+        with_detail(text, format_count_summary(reasons)),
+    )
+
+
+def _mutation_yield_detail(
+    name: str,
+    raw_unique: int,
+    raw_trials: int,
+    *,
+    include_selection: bool,
+    decayed_unique: float = 0.0,
+    decayed_trials: float = 0.0,
+    decayed_improved: float = 0.0,
+    total_decayed_trials: float | None = None,
+) -> str:
+    """One operator line: counts, percent new, and optional selection effect."""
+    percent = round(100.0 * raw_unique / raw_trials)
+    line = (
+        f"{name}: {format_count_of(raw_unique, raw_trials, before='new', after='relaxed')} "
+        f"({percent}% new)"
+    )
+    if not include_selection:
+        return line
+    factor = operator_credit_weight_factor(
+        decayed_unique,
+        decayed_trials,
+        improved=decayed_improved,
+        total_trials=total_decayed_trials,
+        min_trials=DEFAULT_OPERATOR_CREDIT_MIN_TRIALS,
+    )
+    if factor is None:
+        note = "too few relaxations to change how often it is picked"
+    elif factor < 1.0:
+        note = f"picked less often (weight x{factor:.2f})"
+    elif factor > 1.0:
+        note = f"picked more often (weight x{factor:.2f})"
+    else:
+        note = f"picked about as often (weight x{factor:.2f})"
+    return f"{line}; {note}"
+
+
+def log_mutation_structure_yield(
+    logger: Logger,
+    stats: Mapping[str, Mapping[str, int | float]],
+    *,
+    verbosity: int,
+) -> None:
+    """Log how many relaxed mutants of each operator were new structures.
+
+    Verbosity 1 prints one summary. Verbosity 2 adds each operator's share
+    of new structures. Verbosity 3 also reports whether that share changes
+    how often the operator is picked.
+    """
+    if verbosity < 1 or not stats:
+        return
+    active: list[tuple[str, int, int, Mapping[str, int | float]]] = []
+    for name, record in sorted(stats.items()):
+        raw_trials = int(
+            round(float(record.get("raw_trials", record.get("trials", 0))))
+        )
+        if raw_trials > 0:
+            raw_unique = int(
+                round(float(record.get("raw_unique", record.get("unique", 0))))
+            )
+            active.append((name, raw_unique, raw_trials, record))
+    if not active:
+        return
+    summary = "New structures by mutation: " + ", ".join(
+        f"{name} {format_count_of(raw_unique, raw_trials, before='new', after='relaxed')}"
+        for name, raw_unique, raw_trials, _record in active
+    )
+    logger.info("%s", summary)
+    if verbosity < 2:
+        return
+    include_selection = verbosity >= 3
+    total_decayed_trials = (
+        sum(float(r.get("trials", 0.0)) for r in stats.values())
+        if include_selection
+        else None
+    )
+    for name, raw_unique, raw_trials, record in active:
+        logger.debug(
+            "%s",
+            _mutation_yield_detail(
+                name,
+                raw_unique,
+                raw_trials,
+                include_selection=include_selection,
+                decayed_unique=float(record.get("unique", 0.0)),
+                decayed_trials=float(record.get("trials", 0.0)),
+                decayed_improved=float(record.get("improved", 0.0)),
+                total_decayed_trials=total_decayed_trials,
+            ),
+        )
+
+
 def format_offspring_outcome_line(
     index: int,
     *,
@@ -317,13 +568,13 @@ def format_offspring_outcome_line(
     if failure_reason == "pairing_failed":
         return f"Offspring {index}: crossover failed"
     if failure_reason == "too_close_prefilter":
-        return f"Offspring {index}: rejected (atoms too close prefilter)"
+        return f"Offspring {index}: rejected (atoms too close before relaxation)"
     if failure_reason == "validation_failed":
         err = (validation_error or "validation failed").splitlines()[0]
-        return f"Offspring {index}: validation_failed — {err}"
-    if desc and "mutation:" in desc:
-        op = desc.split("mutation:", 1)[1].strip().split()[0]
-        mutation = f"mutation={op}"
-    else:
-        mutation = "mutation applied" if mutation_applied else "no mutation"
-    return f"Offspring {index}: crossover ok, {mutation}, eligible"
+        return f"Offspring {index}: validation failed ({err})"
+    if desc and str(desc).startswith("mutation:"):
+        tokens = str(desc).split("mutation:", 1)[1].strip().split()
+        op = tokens[0] if tokens else "unknown"
+        return f"Offspring {index}: unary mutation {op}, eligible"
+    mutation = "mutation applied" if mutation_applied else "no mutation"
+    return f"Offspring {index}: crossover succeeded, {mutation}, eligible"

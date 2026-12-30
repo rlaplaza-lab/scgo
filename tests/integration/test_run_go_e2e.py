@@ -8,7 +8,6 @@ from typing import Literal
 
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 
 from scgo.param_presets import get_testing_params, get_ts_search_params
 from scgo.runner_api import run_go, run_go_ts
@@ -18,36 +17,26 @@ from scgo.surface.presets import (
     make_n_doped_graphite_surface_config,
 )
 from scgo.system_types import SystemType, get_system_policy
-from scgo.utils.helpers import get_cluster_formula
 from tests.constants import PT4_EMT_BARRIER_EV
+from tests.helpers import (
+    adsorbates_oh as _adsorbates_oh,
+)
 from tests.helpers import (
     assert_e2e_go_ts_summary,
     assert_e2e_minima_list,
     assert_supported_cluster_binding,
+    expected_case_formula,
+    make_pt111_surface_config,
+    ts_result_degraded_reason,
 )
 
 SEED = 42
-CONNECTIVITY = 1.8
-
-
-def _adsorbates_oh(*, n: int = 1) -> list[Atoms]:
-    out: list[Atoms] = []
-    for i in range(n):
-        shift = float(2.2 * i)
-        out.append(
-            Atoms(
-                symbols=["O", "H"],
-                positions=[[shift, 0.0, 0.0], [shift, 0.0, 0.96]],
-            )
-        )
-    return out
 
 
 def _pt111_surface_config() -> SurfaceSystemConfig:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = True
-    return SurfaceSystemConfig(
-        slab=slab,
+    return make_pt111_surface_config(
+        size=(2, 2, 2),
+        pbc=True,
         adsorption_height_min=1.0,
         adsorption_height_max=2.8,
         fix_all_slab_atoms=True,
@@ -141,7 +130,10 @@ EMT_E2E_CASES = [
         expected_mobile_atoms=5,
         n_core_mobile=3,
         adsorbate_fragment_lengths=[2],
-        connectivity_factor=CONNECTIVITY,
+        # EMT poorly describes O-H covalent bonding; freeze adsorbate internal
+        # geometry (matching sibling EMT adsorbate cases) while keeping default
+        # CONNECTIVITY_FACTOR=1.2.
+        freeze_adsorbate_internal_geometry=True,
         ga_overrides={"niter": 1, "population_size": 2, "niter_local_relaxation": 5},
         tag_final_minima=True,
         expect_xyz_export=True,
@@ -155,7 +147,6 @@ EMT_E2E_CASES = [
         expected_mobile_atoms=4,
         n_core_mobile=2,
         adsorbate_fragment_lengths=[2],
-        connectivity_factor=CONNECTIVITY,
         ga_overrides={
             "niter": 2,
             "population_size": 4,
@@ -174,7 +165,6 @@ EMT_E2E_CASES = [
         surface_config=_defected_graphite(),
         expected_mobile_atoms=0,
         n_core_mobile=0,
-        connectivity_factor=CONNECTIVITY,
         ga_overrides={"niter": 1, "population_size": 4, "niter_local_relaxation": 5},
         seed=0,
     ),
@@ -188,15 +178,11 @@ EMT_E2E_CASES = [
         n_core_mobile=0,
         adsorbate_fragment_lengths=[2],
         expected_formula="HO",
-        connectivity_factor=CONNECTIVITY,
         freeze_adsorbate_internal_geometry=True,
         ga_overrides={
             # EMT poorly describes the H-O bond and relaxes it apart during the
-            # adsorbate-only GO; the post-relaxation cluster validation ("Cluster
-            # is not connected") then rejects every candidate, emptying the GA
-            # population (0 minima). Freezing the adsorbate internal geometry
-            # keeps OH intact (mirrors the sibling surface_cluster_adsorbate
-            # case). The budget bump is secondary safety margin only.
+            # adsorbate-only GO; freezing the adsorbate internal geometry keeps
+            # OH intact at default CONNECTIVITY_FACTOR=1.2.
             "niter": 2,
             "population_size": 8,
             "niter_local_relaxation": 10,
@@ -205,7 +191,6 @@ EMT_E2E_CASES = [
             "max_pairs": 1,
             "neb_steps": 15,
             "write_timing_json": False,
-            "connectivity_factor": CONNECTIVITY,
         },
         seed=0,
     ),
@@ -213,7 +198,7 @@ EMT_E2E_CASES = [
 
 
 def _build_go_params(case: EmtE2eCase) -> dict:
-    params = get_testing_params()
+    params: dict = dict(get_testing_params())
     if case.connectivity_factor is not None:
         params["connectivity_factor"] = case.connectivity_factor
     if case.tag_final_minima:
@@ -246,20 +231,6 @@ def _build_ts_params(case: EmtE2eCase) -> dict:
     return params
 
 
-def _expected_formula(case: EmtE2eCase) -> str:
-    if case.expected_formula is not None:
-        return case.expected_formula
-    if case.composition:
-        symbols = list(case.composition)
-        if case.adsorbates is not None:
-            for ads in case.adsorbates:
-                symbols.extend(ads.get_chemical_symbols())
-        return get_cluster_formula(symbols)
-    if case.surface_config is not None:
-        return case.surface_config.name or "surface"
-    return ""
-
-
 @pytest.mark.slow
 @pytest.mark.integration
 @pytest.mark.parametrize("case", EMT_E2E_CASES, ids=lambda c: c.system_type)
@@ -287,6 +258,14 @@ def test_run_go_e2e_system_type_matrix(tmp_path: Path, case: EmtE2eCase) -> None
             output_dir=output_dir,
             expect_final_tag=case.tag_final_minima,
             expect_xyz_export=case.expect_xyz_export,
+            system_type=case.system_type,
+            surface_config=case.surface_config,
+            n_core_mobile=case.n_core_mobile,
+            adsorbates=case.adsorbates,
+            adsorbate_fragment_lengths=case.adsorbate_fragment_lengths,
+            connectivity_factor=case.connectivity_factor
+            or go_params.get("connectivity_factor"),
+            freeze_adsorbate_internal_geometry=case.freeze_adsorbate_internal_geometry,
         )
         if case.check_supported_binding and policy.needs_supported_deposit_validation:
             assert case.surface_config is not None
@@ -315,14 +294,17 @@ def test_run_go_e2e_system_type_matrix(tmp_path: Path, case: EmtE2eCase) -> None
         )
         assert_e2e_go_ts_summary(
             summary,
-            expected_formula=_expected_formula(case),
+            expected_formula=expected_case_formula(case),
             expected_mobile_atoms=case.expected_mobile_atoms,
             output_dir=output_dir,
+            system_type=case.system_type,
             surface_config=case.surface_config,
             n_core_mobile=case.n_core_mobile,
+            adsorbates=case.adsorbates,
             adsorbate_fragment_lengths=case.adsorbate_fragment_lengths,
             connectivity_factor=case.connectivity_factor
             or go_params.get("connectivity_factor"),
+            freeze_adsorbate_internal_geometry=case.freeze_adsorbate_internal_geometry,
             check_supported_binding=(
                 case.check_supported_binding
                 and policy.needs_supported_deposit_validation
@@ -330,6 +312,10 @@ def test_run_go_e2e_system_type_matrix(tmp_path: Path, case: EmtE2eCase) -> None
             require_ts_candidates=case.require_ts_candidates,
             barrier_range=case.barrier_range,
         )
+        for result in summary.get("ts_results") or []:
+            assert ts_result_degraded_reason(result) is None, (
+                f"TS stage silently degraded: {result}"
+            )
         return
 
     raise AssertionError(f"Unhandled e2e mode: {case.mode!r}")
@@ -362,8 +348,13 @@ def test_run_go_pt2_produces_tagged_minima(tmp_path: Path) -> None:
 @pytest.mark.slow
 @pytest.mark.integration
 def test_run_go_ts_h2_has_no_ts_pairs(tmp_path: Path) -> None:
-    """H2 GO+TS finds no candidate pairs (negative control)."""
+    """H2 GO+TS finds no candidate pairs (negative control).
+
+    EMT's H–H minimum sits past the default 1.2 covalent cutoff, so this
+    case raises the factor the way the composition-isolation run does.
+    """
     go_params = get_testing_params()
+    go_params["connectivity_factor"] = 1.6
     go_params["optimizer_params"]["simple"].update(
         {"niter": 2, "niter_local_relaxation": 8}
     )

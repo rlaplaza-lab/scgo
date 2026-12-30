@@ -2,19 +2,98 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, TypeAlias
 
 from ase import Atoms
 
+from scgo.cluster_adsorbate.helpers import (
+    is_int_not_bool,
+    parse_positive_fragment_lengths,
+    validate_anchor_index,
+    validate_bond_axis,
+)
+from scgo.constants import get_composition_counts
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.system_types.connectivity_factor import (
+    ConnectivityFactorInput,
+    NormalizedConnectivityFactor,
+)
 from scgo.system_types.policy import SystemType, get_system_policy
-from scgo.utils.composition import get_composition_counts
+from scgo.utils.validation import validation_context_prefix
 
-AdsorbatesInput = Atoms | list[Atoms]
-AdsorbateFragmentInput = Atoms | list[Atoms]
+AdsorbatesInput: TypeAlias = Atoms | list[Atoms] | tuple[Atoms, ...]  # noqa: UP040
+AdsorbateFragmentInput: TypeAlias = AdsorbatesInput  # noqa: UP040
+
+
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_adsorbate_fields(
+    *,
+    core_symbols: Any = None,
+    adsorbate_symbols: Any = None,
+    adsorbate_fragment_lengths: Any = None,
+    fragment_anchor_index: Any = None,
+    fragment_bond_axis: Any = None,
+    prefix: str = "",
+    check_sum: bool = False,
+    check_bounds: bool = False,
+) -> list[int] | None:
+    """Validate ``AdsorbateDefinition`` fields; return normalized ``fragment_bond_axis``."""
+    for field_name, vals in (
+        ("core_symbols", core_symbols),
+        ("adsorbate_symbols", adsorbate_symbols),
+    ):
+        if vals is not None and not (
+            isinstance(vals, list) and all(_is_nonempty_str(s) for s in vals)
+        ):
+            raise SCGOValidationError(
+                f"{prefix}adsorbate_definition[{field_name!r}] must be a list[str] of non-empty symbols."
+            )
+
+    ads_len = len(adsorbate_symbols or [])
+    parsed_lengths: list[int] = []
+    if adsorbate_fragment_lengths is not None:
+        len_label = f"{prefix}adsorbate_definition['adsorbate_fragment_lengths']"
+        if not isinstance(adsorbate_fragment_lengths, list):
+            raise SCGOValidationError(f"{len_label} must be a list[int].")
+        parsed_lengths = parse_positive_fragment_lengths(
+            adsorbate_fragment_lengths,
+            label=len_label,
+            allow_empty=True,
+        )
+        if check_sum and parsed_lengths and sum(parsed_lengths) != ads_len:
+            raise SCGOValidationError(
+                f"{len_label} must sum to the adsorbate length ({ads_len}), "
+                f"got {sum(parsed_lengths)}."
+            )
+
+    eff_lengths = parsed_lengths or ([ads_len] if ads_len else [])
+    max_frag_len = max(eff_lengths) if eff_lengths else 0
+
+    if fragment_anchor_index is not None:
+        anchor_label = f"{prefix}adsorbate_definition['fragment_anchor_index']"
+        anchor_int = validate_anchor_index(fragment_anchor_index, label=anchor_label)
+        if check_bounds and eff_lengths and anchor_int >= max_frag_len:
+            raise SCGOValidationError(
+                f"{anchor_label}={fragment_anchor_index} is out of range for "
+                f"fragment lengths {eff_lengths}."
+            )
+
+    if fragment_bond_axis is None:
+        return None
+    axis_label = f"{prefix}adsorbate_definition['fragment_bond_axis']"
+    ia, ja = validate_bond_axis(fragment_bond_axis, label=axis_label)
+    if check_bounds and eff_lengths and (ia >= max_frag_len or ja >= max_frag_len):
+        raise SCGOValidationError(
+            f"{axis_label}={[ia, ja]!r} is out of range for fragment lengths {eff_lengths}."
+        )
+    return [ia, ja]
 
 
 @dataclass(frozen=True)
@@ -22,11 +101,12 @@ class AdsorbateDefinition:
     """Role and layout for ``*_adsorbate`` system types (gas or surface mobile region).
 
     Both ``core_symbols`` and ``adsorbate_symbols`` must be set (use ``[]`` for
-    the side that is empty). They must form an **ordered** partition of the run
-    ``composition`` such that
-    ``composition == core_symbols + adsorbate_symbols`` (list equality, same
-    length and order for the mobile atoms). Element symbols may appear in both
-    lists (e.g. oxide cores with O-containing adsorbates). The slab, if any, is *not* part of
+    the side that is empty). Together they define the mobile-region partition
+    ``core_symbols + adsorbate_symbols`` (ordered as ``[slab | core | adsorbate]``
+    in constructed structures; validation accepts either the full mobile
+    composition multiset or a core-only composition when core and adsorbate are
+    supplied separately). Element symbols may appear in both lists (e.g. oxide
+    cores with O-containing adsorbates). The slab, if any, is *not* part of
     ``composition``.
 
     **Empty core** (``core_symbols=[]``): all mobile atoms are in
@@ -36,13 +116,53 @@ class AdsorbateDefinition:
     :func:`~scgo.cluster_adsorbate.placement.place_fragment_on_cluster` (one site per fragment),
     then (for surface) deposit. Pass ``adsorbates`` as ``list[Atoms]`` with one
     entry per fragment at the runner API; ``adsorbate_fragment_lengths`` must match.
+    When ``fragment_bond_axis`` is omitted, placement infers an outward
+    orientation from the anchor's bonded substituents (the anchor→neighbor bond
+    for single-neighbor anchors such as OH/CO/OOH, or the mean outward
+    substituent vector for multi-neighbor anchors such as water; fragments with
+    no inferable outward vector are randomly rotated).
     """
 
     core_symbols: list[str] = field(default_factory=list)
     adsorbate_symbols: list[str] = field(default_factory=list)
     adsorbate_fragment_lengths: list[int] = field(default_factory=list)
     fragment_anchor_index: int | None = None
-    fragment_bond_axis: list[int] | None = None
+    fragment_bond_axis: list[int] | tuple[int, int] | None = None
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "core_symbols",
+            "adsorbate_symbols",
+            "adsorbate_fragment_lengths",
+        ):
+            if getattr(self, field_name) is None:
+                raise SCGOValidationError(
+                    f"adsorbate_definition[{field_name!r}] cannot be None."
+                )
+        if isinstance(self.core_symbols, list):
+            object.__setattr__(self, "core_symbols", list(self.core_symbols))
+        if isinstance(self.adsorbate_symbols, list):
+            object.__setattr__(self, "adsorbate_symbols", list(self.adsorbate_symbols))
+        if isinstance(self.adsorbate_fragment_lengths, list):
+            lengths_copy = [
+                int(x) if is_int_not_bool(x) else x
+                for x in self.adsorbate_fragment_lengths
+            ]
+            object.__setattr__(self, "adsorbate_fragment_lengths", lengths_copy)
+        if is_int_not_bool(self.fragment_anchor_index):
+            object.__setattr__(
+                self, "fragment_anchor_index", int(self.fragment_anchor_index)
+            )
+        norm_axis = _validate_adsorbate_fields(
+            core_symbols=self.core_symbols,
+            adsorbate_symbols=self.adsorbate_symbols,
+            adsorbate_fragment_lengths=self.adsorbate_fragment_lengths,
+            fragment_anchor_index=self.fragment_anchor_index,
+            fragment_bond_axis=self.fragment_bond_axis,
+            check_sum=True,
+        )
+        if norm_axis is not None:
+            object.__setattr__(self, "fragment_bond_axis", norm_axis)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AdsorbateDefinition:
@@ -56,40 +176,12 @@ class AdsorbateDefinition:
         core = data.get("core_symbols")
         ads = data.get("adsorbate_symbols")
         lengths = data.get("adsorbate_fragment_lengths")
-        anchor = data.get("fragment_anchor_index")
-        bond_axis = data.get("fragment_bond_axis")
-        if core is not None and not isinstance(core, list):
-            raise SCGOValidationError(
-                "adsorbate_definition['core_symbols'] must be a list[str]."
-            )
-        if ads is not None and not isinstance(ads, list):
-            raise SCGOValidationError(
-                "adsorbate_definition['adsorbate_symbols'] must be a list[str]."
-            )
-        if lengths is not None and not (
-            isinstance(lengths, list) and all(isinstance(x, int) for x in lengths)
-        ):
-            raise SCGOValidationError(
-                "adsorbate_definition['adsorbate_fragment_lengths'] must be a list[int]."
-            )
-        if anchor is not None and not isinstance(anchor, int):
-            raise SCGOValidationError(
-                "adsorbate_definition['fragment_anchor_index'] must be int or omitted."
-            )
-        if bond_axis is not None and not (
-            isinstance(bond_axis, list)
-            and len(bond_axis) == 2
-            and all(isinstance(x, int) for x in bond_axis)
-        ):
-            raise SCGOValidationError(
-                "adsorbate_definition['fragment_bond_axis'] must be a list of two int indices."
-            )
         return cls(
-            core_symbols=[str(s) for s in (core or [])],
-            adsorbate_symbols=[str(s) for s in (ads or [])],
-            adsorbate_fragment_lengths=[int(x) for x in (lengths or [])],
-            fragment_anchor_index=anchor,
-            fragment_bond_axis=list(bond_axis) if bond_axis is not None else None,
+            core_symbols=[] if core is None else core,
+            adsorbate_symbols=[] if ads is None else ads,
+            adsorbate_fragment_lengths=[] if lengths is None else lengths,
+            fragment_anchor_index=data.get("fragment_anchor_index"),
+            fragment_bond_axis=data.get("fragment_bond_axis"),
         )
 
     @property
@@ -121,10 +213,10 @@ def as_adsorbate_definition(
         return None
     if isinstance(obj, AdsorbateDefinition):
         return obj
-    if isinstance(obj, dict):
+    if isinstance(obj, Mapping):
         return AdsorbateDefinition.from_dict(obj)
     raise SCGOValidationError(
-        f"adsorbate_definition must be a dict or AdsorbateDefinition, got "
+        f"adsorbate_definition must be a mapping/dict or AdsorbateDefinition, got "
         f"{type(obj).__name__}."
     )
 
@@ -136,13 +228,14 @@ def _reject_adsorbate_inputs_for_non_adsorbate(
     adsorbate_definition: AdsorbateDefinition | None,
     context: str,
 ) -> None:
+    prefix = validation_context_prefix(context)
     if adsorbates is not None:
         raise SCGOValidationError(
-            f"{context} does not accept adsorbates for system_type={system_type!r}."
+            f"{prefix}does not accept adsorbates for system_type={system_type!r}."
         )
     if adsorbate_definition is not None:
         raise SCGOValidationError(
-            f"{context} does not accept adsorbate_definition for "
+            f"{prefix}does not accept adsorbate_definition for "
             f"system_type={system_type!r}."
         )
 
@@ -195,6 +288,29 @@ def _strip_adsorbate_symbols(
     return remaining
 
 
+def _matches_expected_or_core_counts(
+    comp: list[str],
+    core_list: list[str],
+    ads_list: list[str],
+    *,
+    allow_empty_core_match: bool,
+) -> tuple[bool, Counter[str], Counter[str]]:
+    """Check if ``comp`` matches ``core + ads`` or ``core`` alone by element counts."""
+    expected = core_list + ads_list
+    comp_counts = get_composition_counts(comp)
+    exp_counts = get_composition_counts(expected)
+    matched = (
+        comp == expected
+        or comp_counts == exp_counts
+        or bool(
+            ads_list
+            and (allow_empty_core_match or core_list)
+            and comp_counts == get_composition_counts(core_list)
+        )
+    )
+    return matched, comp_counts, exp_counts
+
+
 def resolve_mobile_composition(
     composition: list[str],
     adsorbate_definition: AdsorbateDefinition,
@@ -209,20 +325,16 @@ def resolve_mobile_composition(
     original (unmodified) definition is returned. Callers must use the returned
     definition rather than relying on in-place mutation.
     """
-    prefix = f"{context}: " if context else ""
+    prefix = validation_context_prefix(context)
     core_list = list(adsorbate_definition.core_symbols)
     ads_list = list(adsorbate_definition.adsorbate_symbols)
     expected = core_list + ads_list
     comp = [str(s) for s in composition]
 
-    if comp == expected:
-        return expected, adsorbate_definition
-
-    comp_counts = get_composition_counts(comp)
-    exp_counts = get_composition_counts(expected)
-    if comp_counts == exp_counts or (
-        ads_list and comp_counts == get_composition_counts(core_list)
-    ):
+    matched, comp_counts, exp_counts = _matches_expected_or_core_counts(
+        comp, core_list, ads_list, allow_empty_core_match=True
+    )
+    if matched:
         return expected, adsorbate_definition
 
     if ads_list:
@@ -238,7 +350,7 @@ def resolve_mobile_composition(
 
 
 def extract_adsorbate_definition_from_params(
-    params: dict[str, Any] | None,
+    params: Mapping[str, Any] | None,
 ) -> AdsorbateDefinition | None:
     if not params:
         return None
@@ -252,6 +364,9 @@ def resolve_adsorbate_run_composition(
     adsorbates: AdsorbatesInput | None,
     preset_adsorbate_definition: AdsorbateDefinition | None,
     context: str,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> tuple[AdsorbateDefinition | None, list[Atoms] | None, list[str]]:
     """Build or reconcile mobile composition for adsorbate runs (gas or surface).
 
@@ -271,11 +386,24 @@ def resolve_adsorbate_run_composition(
         return None, None, comp
 
     if adsorbates is not None:
+        raw_axis = (
+            preset_adsorbate_definition.fragment_bond_axis
+            if preset_adsorbate_definition is not None
+            else None
+        )
+        axis_copy = list(raw_axis) if isinstance(raw_axis, (list, tuple)) else raw_axis
         return build_adsorbate_definition_from_inputs(
             system_type=system_type,
             composition=comp,
             adsorbates=adsorbates,
             context=context,
+            connectivity_factor=connectivity_factor,
+            fragment_anchor_index=(
+                preset_adsorbate_definition.fragment_anchor_index
+                if preset_adsorbate_definition is not None
+                else None
+            ),
+            fragment_bond_axis=axis_copy,
         )
 
     if preset_adsorbate_definition is not None:
@@ -295,6 +423,7 @@ def resolve_adsorbate_run_composition(
         composition=comp,
         adsorbates=None,
         context=context,
+        connectivity_factor=connectivity_factor,
     )
 
 
@@ -307,10 +436,9 @@ def validate_composition_against_adsorbate(
     """Check composition against the core/adsorbate partition; return both lists.
 
     ``composition`` may match ``core_symbols + adsorbate_symbols`` exactly, share
-    the same element counts in a different order, list only ``core_symbols``, or
-    be a full mobile formula from which ``adsorbate_symbols`` are stripped.
+    the same element counts in a different order, or list only ``core_symbols``.
     """
-    prefix = f"{context}: " if context else ""
+    prefix = validation_context_prefix(context)
     core_list = list(adsorbate_definition.core_symbols)
     ads_list = list(adsorbate_definition.adsorbate_symbols)
 
@@ -321,11 +449,18 @@ def validate_composition_against_adsorbate(
             f"{prefix}core_symbols and adsorbate_symbols cannot both be empty unless composition is also empty."
         )
 
-    _, adsorbate_definition = resolve_mobile_composition(
-        list(composition), adsorbate_definition, context=context
+    matched, comp_counts, exp_counts = _matches_expected_or_core_counts(
+        [str(s) for s in composition],
+        core_list,
+        ads_list,
+        allow_empty_core_match=False,
     )
-    return list(adsorbate_definition.core_symbols), list(
-        adsorbate_definition.adsorbate_symbols
+    if matched:
+        return core_list, ads_list
+
+    raise SCGOValidationError(
+        f"{prefix}composition must match core_symbols + adsorbate_symbols: "
+        f"got counts {dict(comp_counts)}, expected {dict(exp_counts)}."
     )
 
 
@@ -338,53 +473,44 @@ def validate_adsorbate_definition(
 ) -> None:
     """Validate explicit adsorbate role definition for high-level runners."""
     policy = get_system_policy(system_type)
+    prefix = validation_context_prefix(context)
     if not policy.has_adsorbate:
         if adsorbate_definition is not None:
             raise SCGOValidationError(
-                f"{context} received adsorbate_definition for non-adsorbate "
+                f"{prefix}received adsorbate_definition for non-adsorbate "
                 f"system_type={system_type!r}."
             )
         return
 
     if adsorbate_definition is None:
         raise SCGOValidationError(
-            f"{context} requires adsorbate_definition when system_type={system_type!r}."
+            f"{prefix}requires adsorbate_definition when system_type={system_type!r}."
         )
 
-    core_list, _ads_list = validate_composition_against_adsorbate(
-        composition, adsorbate_definition, context=context
-    )
-
-    if policy.slab_is_search_target and core_list:
+    if policy.slab_is_search_target and adsorbate_definition.core_symbols:
         raise SCGOValidationError(
-            f"{context}: system_type={system_type!r} does not support metal cores "
+            f"{prefix}system_type={system_type!r} does not support metal cores "
             "(slab top layers are the search core). Pass adsorbates only."
         )
 
-    fba = adsorbate_definition.fragment_bond_axis
-    if fba is not None and (len(fba) != 2 or not all(isinstance(x, int) for x in fba)):
+    _core_list, ads_list = validate_composition_against_adsorbate(
+        composition, adsorbate_definition, context=context
+    )
+    if not ads_list:
         raise SCGOValidationError(
-            f"adsorbate_definition['fragment_bond_axis'] must be a list of two int indices or omitted, got {fba!r}"
+            f"{prefix}adsorbate_definition['adsorbate_symbols'] must be non-empty "
+            f"when system_type={system_type!r}."
         )
 
-    ai = adsorbate_definition.fragment_anchor_index
-    if ai is not None and not isinstance(ai, int):
-        raise SCGOValidationError(
-            f"adsorbate_definition['fragment_anchor_index'] must be int or omitted, got {ai!r}"
-        )
-
-    frag_lengths = adsorbate_definition.adsorbate_fragment_lengths
-    if frag_lengths:
-        if any(int(x) <= 0 for x in frag_lengths):
-            raise SCGOValidationError(
-                "adsorbate_definition['adsorbate_fragment_lengths'] values must be positive."
-            )
-        expected_ads_len = len(composition) - len(core_list)
-        if sum(int(x) for x in frag_lengths) != expected_ads_len:
-            raise SCGOValidationError(
-                "adsorbate_definition['adsorbate_fragment_lengths'] must sum to the adsorbate "
-                f"length ({expected_ads_len}), got {sum(int(x) for x in frag_lengths)}."
-            )
+    _validate_adsorbate_fields(
+        adsorbate_symbols=ads_list,
+        adsorbate_fragment_lengths=adsorbate_definition.adsorbate_fragment_lengths,
+        fragment_anchor_index=adsorbate_definition.fragment_anchor_index,
+        fragment_bond_axis=adsorbate_definition.fragment_bond_axis,
+        prefix=prefix,
+        check_sum=True,
+        check_bounds=True,
+    )
 
 
 def resolve_adsorbate_fragments(
@@ -394,33 +520,21 @@ def resolve_adsorbate_fragments(
     context: str = "",
 ) -> list[Atoms]:
     """Normalize fragment templates and validate them against the adsorbate definition."""
-    from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
-
-    prefix = f"{context}: " if context else ""
+    prefix = validation_context_prefix(context)
     if templates is None:
         raise SCGOValidationError(
             f"{prefix}adsorbate fragment template(s) are required."
         )
-
-    fragments = (
-        [templates.copy()]
-        if isinstance(templates, Atoms)
-        else [frag.copy() for frag in templates]
-    )
-    if not fragments:
+    if not isinstance(templates, (Atoms, list, tuple)):
         raise SCGOValidationError(
-            f"{prefix}adsorbate fragment template(s) must not be empty."
+            f"{prefix}adsorbate fragment template(s) must be ase.Atoms or list[Atoms], "
+            f"got {type(templates).__name__}."
         )
+    fragments = normalize_adsorbates_input(templates, context=context)
 
-    lengths = adsorbate_definition.adsorbate_fragment_lengths
-    if not lengths:
-        parsed_lengths: list[int] = []
-    else:
-        parsed_lengths = parse_positive_fragment_lengths(lengths)
-    lengths = parsed_lengths
+    raw_lengths = adsorbate_definition.effective_fragment_lengths
+    lengths = parse_positive_fragment_lengths(raw_lengths) if raw_lengths else []
     ads_symbols = list(adsorbate_definition.adsorbate_symbols)
-    if not lengths and ads_symbols:
-        lengths = [len(ads_symbols)]
 
     if len(fragments) != len(lengths):
         if (
@@ -459,13 +573,13 @@ def resolve_adsorbate_fragments(
 def normalize_adsorbates_input(
     adsorbates: AdsorbatesInput | None, *, context: str
 ) -> list[Atoms]:
-    prefix = f"{context}: " if context else ""
+    prefix = validation_context_prefix(context)
     if adsorbates is None:
         raise SCGOValidationError(
             f"{prefix}adsorbates is required for adsorbate system types."
         )
 
-    items = adsorbates if isinstance(adsorbates, list) else [adsorbates]
+    items = list(adsorbates) if isinstance(adsorbates, (list, tuple)) else [adsorbates]
     out: list[Atoms] = []
 
     for idx, item in enumerate(items):
@@ -497,6 +611,11 @@ def build_adsorbate_definition_from_inputs(
     composition: list[str],
     adsorbates: AdsorbatesInput | None,
     context: str,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+    fragment_anchor_index: int | None = None,
+    fragment_bond_axis: list[int] | tuple[int, int] | None = None,
 ) -> tuple[AdsorbateDefinition | None, list[Atoms] | None, list[str]]:
     from scgo.cluster_adsorbate.feasibility import (
         validate_adsorbate_placement_feasibility,
@@ -516,13 +635,19 @@ def build_adsorbate_definition_from_inputs(
         return None, None, list(composition)
     core_list = [str(s) for s in composition]
     fragments = normalize_adsorbates_input(adsorbates, context=context)
-    _validate_input_adsorbate_fragments_connected(fragments, context=context)
+    _validate_input_adsorbate_fragments_connected(
+        fragments,
+        context=context,
+        connectivity_factor=connectivity_factor,
+    )
     ads_list = flatten_adsorbate_symbols(fragments)
     full_mobile_composition = list(core_list) + list(ads_list)
     ads_def = AdsorbateDefinition(
         core_symbols=core_list,
         adsorbate_symbols=ads_list,
         adsorbate_fragment_lengths=[len(frag) for frag in fragments],
+        fragment_anchor_index=fragment_anchor_index,
+        fragment_bond_axis=fragment_bond_axis,
     )
     validate_adsorbate_definition(
         system_type=system_type,
@@ -534,6 +659,7 @@ def build_adsorbate_definition_from_inputs(
         core_list,
         ads_def.adsorbate_fragment_lengths,
         fragments,
+        anchor_index=fragment_anchor_index,
         context=context,
     )
     return ads_def, fragments, full_mobile_composition

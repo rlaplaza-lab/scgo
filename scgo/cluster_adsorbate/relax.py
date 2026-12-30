@@ -8,34 +8,41 @@ from typing import Any
 
 from ase import Atoms
 from ase.calculators.calculator import Calculator
-from ase.constraints import FixAtoms
 from ase.optimize import LBFGS
 from ase.optimize.optimize import Optimizer
 from numpy.random import Generator
 
-from scgo.cluster_adsorbate.combine import (
-    combine_core_adsorbate,
-    expand_cubic_cell_to_fit,
+from scgo.cluster_adsorbate.config import (
+    ClusterAdsorbateConfig,
+    resolve_cluster_adsorbate_config,
 )
-from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.cluster_adsorbate.constraints import attach_fix_bond_lengths
+from scgo.cluster_adsorbate.constraints import (
+    attach_core_fixatoms,
+    attach_fix_bond_lengths,
+)
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
-from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.constants import DEFAULT_FMAX_THRESHOLD
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.initialization.geometry_helpers import validate_cluster_structure
 from scgo.metadata.provenance import output_json_provenance
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
+)
+from scgo.utils.combine_atoms import expand_cubic_cell_to_fit
+from scgo.utils.geometry_math import atoms_has_periodic_cell
 from scgo.utils.rng_helpers import ensure_rng_or_create
 
 
 def _validate_combined(
     combined: Atoms, config: ClusterAdsorbateConfig
 ) -> tuple[bool, str]:
-    return validate_combined_cluster_structure(
+    return validate_cluster_structure(
         combined,
-        min_distance_factor=config.structure_min_distance_factor,
-        connectivity_factor=config.structure_connectivity_factor,
+        config.effective_min_distance_factor,
+        config.structure_connectivity_factor,
         check_clashes=config.structure_check_clashes,
         check_connectivity=config.structure_check_connectivity,
+        use_mic=atoms_has_periodic_cell(combined),
     )
 
 
@@ -60,14 +67,20 @@ def relax_metal_cluster_with_adsorbate(
     ``bond_pairs`` uses fragment-local indices. Validates connectivity before and
     after relaxation when ``config.validate_combined_structure`` is True.
     """
-    if config is None:
-        config = ClusterAdsorbateConfig()
+    config = resolve_cluster_adsorbate_config(config)
 
     core_work = core.copy()
     n_core = len(core_work)
     n_frag = len(fragment_template)
     if n_frag == 0:
         raise SCGOValidationError("fragment_template must be non-empty")
+
+    for i, j in bond_pairs:
+        if not (0 <= i < n_frag and 0 <= j < n_frag):
+            raise SCGOValidationError(
+                f"Invalid fragment-local bond pair ({i}, {j}) "
+                f"for fragment with {n_frag} atoms"
+            )
 
     ref_syms = fragment_template.get_chemical_symbols()
 
@@ -92,6 +105,7 @@ def relax_metal_cluster_with_adsorbate(
             config,
             anchor_index=anchor_index,
             bond_axis=bond_axis,
+            uses_surface=atoms_has_periodic_cell(core_work),
         )
         if frag is None:
             raise SCGORuntimeError(
@@ -102,7 +116,7 @@ def relax_metal_cluster_with_adsorbate(
     combined = combine_core_adsorbate(core_work, frag)
     # Only gas-phase (non-periodic) systems get a cubic bounding box; a periodic
     # core keeps its own cell/pbc.
-    if not any(combined.pbc):
+    if not atoms_has_periodic_cell(combined):
         expand_cubic_cell_to_fit(combined, config.cell_margin)
 
     ok0, err0 = True, ""
@@ -114,17 +128,11 @@ def relax_metal_cluster_with_adsorbate(
                 + err0
             )
 
-    constraints: list = []
-    if fix_core:
-        constraints.append(FixAtoms(indices=list(range(n_core))))
-
+    if fix_core and n_core > 0:
+        attach_core_fixatoms(combined, n_slab=0, n_core=n_core)
     global_pairs = [(n_core + i, n_core + j) for i, j in bond_pairs]
     if global_pairs:
-        if fix_core:
-            combined.set_constraint(constraints)
         attach_fix_bond_lengths(combined, global_pairs)
-    elif fix_core:
-        combined.set_constraint(constraints)
 
     combined.calc = calculator
     e0 = float(combined.get_potential_energy())
@@ -137,14 +145,16 @@ def relax_metal_cluster_with_adsorbate(
     if config.validate_combined_structure:
         ok1, err1 = _validate_combined(combined, config)
         if not ok1:
-            raise SCGORuntimeError(
+            raise SCGOValidationError(
                 "Combined structure failed validation after relax: " + err1
             )
 
+    use_mic = atoms_has_periodic_cell(combined)
     bond_lengths: dict[tuple[int, int], float] = {}
     for i, j in bond_pairs:
         gi, gj = n_core + i, n_core + j
-        bond_lengths[(i, j)] = float(combined.get_distance(gi, gj))
+        key = (min(i, j), max(i, j))
+        bond_lengths[key] = float(combined.get_distance(gi, gj, mic=use_mic))
 
     info: dict[str, Any] = {
         "initial_energy": e0,
@@ -183,16 +193,4 @@ def relax_metal_cluster_with_adsorbate(
             }
         )
     )
-    sym = combined.get_chemical_symbols()
-    if (
-        n_frag == 2
-        and n_core + 1 < len(sym)
-        and sym[n_core] == "O"
-        and sym[n_core + 1] == "H"
-    ):
-        info["oh_distance"] = (
-            bond_lengths.get((0, 1))
-            if bond_pairs and {tuple(sorted(p)) for p in bond_pairs} == {(0, 1)}
-            else float(combined.get_distance(n_core, n_core + 1))
-        )
     return combined, info

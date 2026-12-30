@@ -1,33 +1,35 @@
-"""Benchmark suite for platinum clusters based on reference structures.
+#!/usr/bin/env python3
+"""Gas-phase Pt4–Pt11 recovery against reference minima.
 
-The utilities here drive SCGO against a curated Pt benchmark set and evaluate
-the recovered minima primarily through geometric agreement and, secondarily,
-relative energetic ordering. The script doubles as a pytest entry point and a
-standalone CLI for rapid regression checks while tweaking optimization knobs.
-
-Campaign outputs are written under
-``benchmark/results/<formula>_<backend>_<model>/`` (for example:
-``pt5_mace_mace_matpes_0`` or ``pt5_uma_uma-s-1p2-oc25``).
+Campaign outputs go under
+``benchmark/results/<formula>_<backend>_<model>/``.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
-from benchmark.benchmark_common import (
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from benchmark.benchmark_common import (  # noqa: E402
     DEFAULT_CLUSTERS,
     MIN_RECOVERY_RATE,
     NUM_GROUND_TRUTH,
     add_common_benchmark_cli,
+    apply_ga_benchmark_overrides,
     evaluate_cluster,
     get_benchmark_params,
     run_benchmark_suite,
 )
-from scgo.utils.logging import get_logger
+from scgo.utils.logging import get_logger  # noqa: E402
 
 BENCHMARK_SEEDS = [42, 43, 44, 45]
 MODEL_NAME: str | None = None
@@ -35,6 +37,7 @@ BENCHMARK_BACKEND = os.environ.get("SCGO_BENCHMARK_BACKEND", "mace")
 logger = get_logger(__name__)
 
 
+@pytest.mark.benchmark
 @pytest.mark.slow
 @pytest.mark.requires_cuda
 @pytest.mark.parametrize(
@@ -77,15 +80,18 @@ def main() -> None:
     add_common_benchmark_cli(parser)
     args = parser.parse_args()
 
-    params = get_benchmark_params(
+    base_params = get_benchmark_params(
         args.seed,
         model_name=args.model_name,
         backend=args.backend,
         uma_task=args.uma_task,
         upet_version=args.upet_version,
     )
-    params["optimizer_params"]["ga"]["niter"] = args.niter
-    params["optimizer_params"]["ga"]["population_size"] = args.population_size
+    params = apply_ga_benchmark_overrides(
+        base_params,
+        niter=args.niter,
+        population_size=args.population_size,
+    )
 
     t0 = time.perf_counter()
     run_benchmark_suite(

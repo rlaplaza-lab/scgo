@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from ase.db import connect
 
 from scgo.database.registry import get_registry
@@ -25,8 +26,8 @@ def test_database_registry_register_find_and_clear(tmp_path, single_atom):
     assert len(found) == 1
     assert Path(found[0]).resolve() == dbpath.resolve()
 
-    # get_all_databases should include it
-    all_db = reg.get_all_databases()
+    # Unfiltered find_databases should include it
+    all_db = reg.find_databases()
     assert any(Path(p).resolve() == dbpath.resolve() for p in all_db)
 
     # clear removes all entries
@@ -48,7 +49,7 @@ def test_setup_database_registers_registry(tmp_path, pt2_atoms):
     try:
         db_path = tmp_path / "auto_register.db"
 
-        entries = reg.get_all_databases()
+        entries = reg.find_databases()
         assert any(Path(p).resolve() == db_path.resolve() for p in entries)
     finally:
         close_data_connection(da)
@@ -77,73 +78,38 @@ def test_setup_database_registers_search_level_registry(tmp_path):
         db_path = run_dir / "ga_go.db"
 
         # No per-trial registry file when under *_searches
-        trial_entries = get_registry(run_dir).get_all_databases()
+        trial_entries = get_registry(run_dir).find_databases()
         assert trial_entries == []
 
         search_reg = get_registry(search_dir)
-        search_entries = search_reg.get_all_databases()
+        search_entries = search_reg.find_databases()
         assert any(Path(p).resolve() == db_path.resolve() for p in search_entries)
     finally:
         close_data_connection(da)
 
 
-def test_create_preparedb_registers_registry(tmp_path, pt2_atoms):
-    from tests.helpers import create_preparedb
-
-    reg = get_registry(tmp_path)
-    reg.clear()
-
-    # Create DB via PrepareDB helper (test utility)
-    create_preparedb(pt2_atoms, tmp_path / "prepared.db", population_size=5)
-    db_path = tmp_path / "prepared.db"
-
-    entries = reg.get_all_databases()
-    assert any(Path(p).resolve() == db_path.resolve() for p in entries)
-
-
-def test_register_database_best_effort_handles_bad_atoms_template(tmp_path):
-    """_register_database_best_effort tolerates a bad atoms_template (composition may be None)."""
+def test_register_database_best_effort_handles_none_atoms_template(tmp_path):
+    """_register_database_best_effort registers into parent root when atoms_template is None."""
     from scgo.database.helpers import _register_database_best_effort
 
     reg = get_registry(tmp_path)
     reg.clear()
 
-    # Create trial directory and db file path under base
     trial_dir = tmp_path / "run_1"
     trial_dir.mkdir(parents=True)
     db_path = trial_dir / "ga_go.db"
 
-    # atoms_template stub that raises when asked for chemical symbols
-    class BadAtomsTemplate:
-        def get_chemical_symbols(self):
-            raise AttributeError("simulated - missing internals")
-
-        def get_atomic_numbers(self):
-            return [78, 78]
-
-    # Call the best-effort registration helper — should not raise
-    _register_database_best_effort(
-        str(trial_dir), str(db_path), BadAtomsTemplate(), "run_1"
-    )
-
-    # ``get_all_databases`` only returns entries whose file still exists on disk,
-    # so create the (empty) db file that the registration recorded.
+    _register_database_best_effort(str(trial_dir), str(db_path), None, "run_1")
     db_path.touch()
 
-    # Trial-level registry should now contain the entry (composition may be None)
-    trial_registry = get_registry(trial_dir)
-    entries = trial_registry.get_all_databases()
-    assert any(Path(p).resolve() == db_path.resolve() for p in entries)
-
-    # Also ensure the registry under the base tmp_path did not accidentally gain it
-    base_entries = reg.get_all_databases()
-    assert all(p.resolve().name != db_path.name for p in base_entries)
+    base_entries = reg.find_databases()
+    assert any(Path(p).resolve() == db_path.resolve() for p in base_entries)
 
 
 def test_registry_eviction_and_clear(tmp_path):
     """The global registry cache is bounded and can be cleared."""
+    from scgo.database.constants import DEFAULT_REGISTRY_MAX_SIZE
     from scgo.database.registry import (
-        _REGISTRY_MAX_SIZE,
         _global_registries,
         clear_registry,
         get_registry,
@@ -154,20 +120,51 @@ def test_registry_eviction_and_clear(tmp_path):
 
     # Pin the first registry instance; it must be evicted once the cap is exceeded.
     first = get_registry(tmp_path / "oldest")
-    for i in range(_REGISTRY_MAX_SIZE):
-        get_registry(tmp_path / f"d{i}")
+    kept = [get_registry(tmp_path / f"d{i}") for i in range(DEFAULT_REGISTRY_MAX_SIZE)]
 
     # Cache stays bounded by the cap.
-    assert len(_global_registries) == _REGISTRY_MAX_SIZE
+    assert len(_global_registries) == DEFAULT_REGISTRY_MAX_SIZE
+
+    # Recently-used entries remain cached (exact same instance returned).
+    assert get_registry(tmp_path / f"d{DEFAULT_REGISTRY_MAX_SIZE - 1}") is kept[-1]
+    assert get_registry(tmp_path / "d1") is kept[1]
 
     # Oldest entry was evicted; a fresh instance is now returned for it.
     assert get_registry(tmp_path / "oldest") is not first
 
-    # Recently-used entries remain cached (same instance returned).
-    assert get_registry(tmp_path / "d0") is not None
-
     clear_registry()
     assert len(_global_registries) == 0
+
+
+def test_registry_thread_safety(tmp_path):
+    """Concurrent register_database and find_databases calls do not race."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    reg = get_registry(tmp_path)
+    reg.clear()
+
+    db_paths = []
+    for i in range(20):
+        p = tmp_path / f"run_{i:03d}" / "ga_go.db"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+        db_paths.append(p)
+
+    def _writer(idx: int) -> None:
+        reg.register_database(
+            db_paths[idx], composition=["Pt", "Pt"], run_id=f"run_{idx:03d}"
+        )
+
+    def _reader() -> int:
+        return len(reg.find_databases(composition=["Pt", "Pt"]))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_writer, i) for i in range(len(db_paths))]
+        futs.extend(pool.submit(_reader) for _ in range(20))
+        for fut in futs:
+            fut.result()
+
+    assert len(reg.find_databases(composition=["Pt", "Pt"])) == len(db_paths)
 
 
 def test_setup_database_context_manager(tmp_path, pt2_atoms):
@@ -190,8 +187,80 @@ def test_setup_database_context_manager(tmp_path, pt2_atoms):
         assert u is not None
         u.info.setdefault("key_value_pairs", {})["raw_score"] = -0.5
         da.add_relaxed_step(u)
-        assert len(da.get_all_relaxed_candidates()) >= 1
+        assert len(da.get_all_relaxed_candidates()) == 1
 
     # After exiting the context, DB should be readable and contain the relaxed row
     with get_connection(tmp_path / "cm.db") as da2:
-        assert len(da2.get_all_relaxed_candidates()) >= 1
+        assert len(da2.get_all_relaxed_candidates()) == 1
+
+
+def test_registry_root_non_searches_dir_and_bounded_ref_memory(
+    tmp_path: Path,
+) -> None:
+    """Registry hits work outside *_searches dirs; max_structures caps rows without raw_score."""
+    from ase import Atoms
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.database.connection import close_data_connection
+    from scgo.database.discovery import discover_db_files
+    from scgo.database.helpers import load_reference_structures, setup_database
+    from scgo.database.registry import clear_registry
+
+    clear_registry()
+    try:
+        run_dir = tmp_path / "run_001"
+        run_dir.mkdir()
+        tmpl = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+        da = setup_database(
+            run_dir, "ga_go.db", tmpl, initial_candidate=tmpl, run_id="run_001"
+        )
+        close_data_connection(da)
+        db_file = run_dir / "ga_go.db"
+        # Insert 10 final rows without raw_score (energy column only).
+        with connect(str(db_file)) as db:
+            for idx in range(10):
+                a = tmpl.copy()
+                a.positions[1, 0] += 0.01 * idx
+                a.calc = SinglePointCalculator(a, energy=-10.0 - idx)
+                db.write(a, relaxed=True, final_unique_minimum=True)
+
+        found = discover_db_files(tmp_path, merge_registry=True)
+        assert any(p.resolve() == db_file.resolve() for p in found)
+
+        refs = load_reference_structures(
+            "run_*/*.db",
+            composition=["Pt", "Pt"],
+            max_structures=3,
+            base_dir=tmp_path,
+        )
+        assert len(refs) == 3
+        assert [a.get_potential_energy() for a in refs] == pytest.approx(
+            [-19.0, -18.0, -17.0]
+        )
+    finally:
+        clear_registry()
+
+
+def test_registry_none_composition_does_not_match_empty_composition(
+    tmp_path: Path,
+) -> None:
+    """Entries registered with composition=None must not match composition=[]."""
+    unknown_db = tmp_path / "run_unknown" / "ga_go.db"
+    empty_db = tmp_path / "run_empty" / "ga_go.db"
+    unknown_db.parent.mkdir()
+    empty_db.parent.mkdir()
+    unknown_db.write_bytes(b"")
+    empty_db.write_bytes(b"")
+
+    reg = get_registry(tmp_path)
+    reg.clear()
+    reg.register_database(unknown_db, composition=None, run_id="run_unknown")
+    reg.register_database(empty_db, composition=[], run_id="run_empty")
+
+    assert [p.resolve() for p in reg.find_databases(composition=[])] == [
+        empty_db.resolve()
+    ]
+    assert {p.resolve() for p in reg.find_databases(composition=None)} == {
+        unknown_db.resolve(),
+        empty_db.resolve(),
+    }
