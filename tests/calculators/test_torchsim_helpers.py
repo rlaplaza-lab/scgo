@@ -457,12 +457,12 @@ def test_torchsim_vram_calibrator_scales_to_datacenter_vram_and_backs_off(
     assert scaler_80g == pytest.approx(15_100.0)
     assert scaler_80g > 4.5 * scaler_16g
 
-    # Verification OOM step-down backs off smoothly by 0.85x rather than 0.39x.
+    # Verification OOM step-down backs off smoothly by 0.80x (OOM_SCALER_BACKOFF_FACTOR).
     sim_state["oom_above_atoms"] = 13_000
     scaler_backed_off = calibrate_vram_with_meta(
         relaxer._ts, relaxer.device, relaxer.dtype, systems, _fake_model, **cal_kw
     )[0]
-    assert scaler_backed_off == pytest.approx(12_800.0)
+    assert scaler_backed_off == pytest.approx(12_000.0)
 
     # Exhausted verification OOM retries keep b_accepted at b_verified (200 atoms).
     sim_state["oom_above_atoms"] = 200

@@ -950,14 +950,48 @@ def test_neb_stage2_uniform_band_caps_sbs_gcd_and_zero_step_guard(
     )
     assert seen_caps == [None, None]
 
-    # 3) max_steps=0 raises SCGORuntimeError if static results omit forces.
+    # 3) max_steps=0 raises SCGORuntimeError if static results omit forces,
+    #    and isolates non-finite forces to only the affected band.
     monkeypatch.setattr(
-        relaxer, "_single_point_batch", lambda ats: [(0.0, a.copy()) for a in ats]
+        relaxer._ts,
+        "static",
+        lambda *, system, **_kw: [
+            {"potential_energy": torch.tensor([0.0], dtype=torch.float64)}
+            for _ in range(int(system.n_systems))
+        ],
     )
     with pytest.raises(SCGORuntimeError, match="did not return forces"):
         ts_neb.relax_neb_subset_once(
             relaxer, [band], max_steps=0, climb=False, two_stage=False, **neb_kw
         )
+
+    def _static_with_one_nan_band(*, system: Any, **_kw: Any) -> list[dict[str, Any]]:
+        out = []
+        for idx in range(int(system.n_systems)):
+            f = (
+                torch.full((2, 3), float("nan"), dtype=torch.float64)
+                if idx == 1
+                else torch.zeros((2, 3), dtype=torch.float64)
+            )
+            out.append(
+                {
+                    "potential_energy": torch.tensor([0.0], dtype=torch.float64),
+                    "forces": f,
+                }
+            )
+        return out
+
+    monkeypatch.setattr(relaxer._ts, "static", _static_with_one_nan_band)
+    zero_outs = ts_neb.relax_neb_subset_once(
+        relaxer,
+        [band, [img.copy() for img in band]],
+        max_steps=0,
+        climb=False,
+        two_stage=False,
+        **neb_kw,
+    )
+    assert zero_outs[0].failed is True
+    assert zero_outs[1].failed is False
 
     # 4) _coerce_band_steps rejects string inputs cleanly.
     from scgo.exceptions import SCGOValidationError

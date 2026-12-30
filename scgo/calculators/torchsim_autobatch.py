@@ -229,7 +229,9 @@ def batched_state_and_group_scalers(
     cutoff: float,
 ) -> tuple[Any, list[float]] | None:
     """Convert ``system_in`` to a batched ``SimState`` and compute per-group memory metrics."""
-    from torch_sim.autobatching import _group_memory_scalers  # type: ignore[attr-defined]
+    from torch_sim.autobatching import (  # type: ignore[attr-defined]
+        _group_memory_scalers,
+    )
 
     if hasattr(system_in, "n_groups") and hasattr(system_in, "n_atoms"):
         batched = system_in
