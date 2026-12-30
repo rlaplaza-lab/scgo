@@ -90,6 +90,24 @@ def ethanol_molecule() -> Atoms:
     return atoms
 
 
+def pt2oh_slab_2d(*, constrained: bool = False) -> Atoms:
+    """4-atom 2D-PBC Pt2OH slab with MIC-straddling OH bond (0.97 A)."""
+    atoms = Atoms(
+        "Pt2OH",
+        positions=[
+            [0.40, 1.00, 5.00],
+            [3.00, 3.20, 5.00],
+            [0.20, 1.80, 7.05],
+            [9.23, 1.80, 7.05],
+        ],
+        cell=[10.0, 10.0, 20.0],
+        pbc=(True, True, False),
+    )
+    if constrained:
+        atoms.set_constraint([FixAtoms(indices=[0, 1]), FixBondLengths([(2, 3)])])
+    return atoms
+
+
 def assert_relax_batch(
     relaxer: TorchSimBatchRelaxer,
     *,
@@ -287,6 +305,83 @@ def assert_gpu_run_go(
         expected_n_atoms=4,
         output_dir=output_dir,
     )
+
+
+def assert_point_group_and_alloy_go_gpu(
+    relaxer: TorchSimBatchRelaxer,
+    go_params: dict[str, Any],
+    *,
+    output_dir: Path,
+) -> None:
+    """Assert CUDA TorchSimPointGroupProjection (+ FixBondLengths) and C2v Au2Pt2 GO."""
+    from collections import Counter
+
+    from scgo.symmetry.analyze import analyze_cluster_symmetry
+    from scgo.symmetry.constraints import build_point_group_representation
+    from scgo.symmetry.policy import contains_required_point_group
+    from scgo.utils.cuda import release_gpu_memory
+
+    def _c2v_au2pt2() -> Atoms:
+        atoms = Atoms(
+            "Au2Pt2",
+            positions=[
+                [-1.50, 0.0, 0.02],
+                [1.50, 0.0, 0.0],
+                [0.0, -1.40, 1.70],
+                [0.0, 1.40, 1.70],
+            ],
+        )
+        atoms.center(vacuum=6.0)
+        atoms.pbc = False
+        return atoms
+
+    free_c2v, bonded_c2v = _c2v_au2pt2(), _c2v_au2pt2()
+    bonded_c2v.set_constraint(FixBondLengths([(0, 1)]))
+    built = build_point_group_representation(
+        list(bonded_c2v.get_atomic_numbers()),
+        bonded_c2v.get_positions(),
+        "C2v",
+        tol=0.05,
+    )
+    assert built is not None
+    snapped_d01 = float(np.linalg.norm(built[1][1] - built[1][0]))
+
+    results = relaxer.relax_batch([free_c2v.copy(), bonded_c2v.copy()], steps=10)
+    del relaxer
+    release_gpu_memory()
+
+    assert len(results) == 2
+    for idx, (init_atoms, (energy, rel)) in enumerate(
+        zip((free_c2v, bonded_c2v), results, strict=True)
+    ):
+        assert np.isfinite(energy) and np.all(np.isfinite(rel.get_positions()))
+        disp = float(np.linalg.norm(rel.get_positions() - init_atoms.get_positions()))
+        assert disp > 1e-4
+        sym = analyze_cluster_symmetry(rel, tol=1e-2)
+        assert contains_required_point_group(
+            sym.point_group, "C2v", detected_subgroups=sym.subgroups
+        )
+        if idx == 1:
+            assert float(rel.get_distance(0, 1)) == pytest.approx(snapped_d01, abs=1e-4)
+
+    go_params["target_point_group"] = "C2v"
+    go_params["symmetry_tol"] = 1e-2
+    apply_smoke_ga_budget(go_params["optimizer_params"]["ga"])
+    minima = run_go(
+        ["Au", "Au", "Pt", "Pt"],
+        params=go_params,
+        seed=42,
+        system_type="gas_cluster",
+        output_dir=output_dir,
+        verbosity=0,
+    )
+    assert_e2e_minima_list(minima, expected_n_atoms=4, output_dir=output_dir)
+    for _e, atoms in minima:
+        assert Counter(atoms.get_chemical_symbols()) == {"Au": 2, "Pt": 2}
+        sym = analyze_cluster_symmetry(atoms, tol=1e-2)
+        assert contains_required_point_group(
+            sym.point_group, "C2v", detected_subgroups=sym.subgroups
+        )
 
 
 def assert_graphite_stacking_and_defected_relaxation_gpu(

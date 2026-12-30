@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.calculator import Calculator
-from ase.constraints import FixAtoms, FixBondLengths
 
 from scgo.calculators.dispersion import MATPES_R2SCAN_MODEL
 from scgo.constants import (
@@ -25,11 +24,13 @@ from tests.integration.gpu_smoke_common import (
     assert_gpu_run_go,
     assert_graphite_stacking_and_defected_relaxation_gpu,
     assert_parallel_nebbatch_matches_serial_ase_neb,
+    assert_point_group_and_alloy_go_gpu,
     assert_pt_adatom_hop_ts_vibrations_gpu,
     assert_relax_batch,
     build_cuda_relaxer,
     build_stretched_pt3oh_fixture,
     ethanol_molecule,
+    pt2oh_slab_2d,
     pt4_cluster,
     pt4_distorted,
 )
@@ -50,7 +51,12 @@ _RELAXER_SPECS: dict[str, dict[str, Any]] = {
 
 
 def _make_relaxer(
-    backend: str, *, force_tol: float, max_steps: int, max_atoms: int
+    backend: str,
+    *,
+    force_tol: float,
+    max_steps: int,
+    max_atoms: int,
+    **extra: Any,
 ) -> Any:
     return build_cuda_relaxer(
         **_RELAXER_SPECS[backend],
@@ -58,6 +64,7 @@ def _make_relaxer(
         max_steps=max_steps,
         expected_max_atoms=max_atoms,
         max_atoms_to_try=max_atoms,
+        **extra,
     )
 
 
@@ -149,34 +156,54 @@ def test_mlip_torchsim_relax_batch_gpu(backend: str) -> None:
 def test_mlip_torchsim_relax_batch_fixatoms_and_fixbondlengths_gpu(
     backend: str,
 ) -> None:
-    """Constrained batched GPU relaxation (FixAtoms + FixBondLengths, + 2D PBC for UPET)."""
-    relaxer = _make_relaxer(
-        backend, force_tol=0.15, max_steps=12, max_atoms=30 if backend == "upet" else 24
-    )
+    """Constrained batched GPU relaxation (FixAtoms + FixBondLengths + 2D PBC)."""
+    relaxer = _make_relaxer(backend, force_tol=0.15, max_steps=12, max_atoms=30)
     assert_fixatoms_and_fixbondlengths_gpu(
         relaxer, check_restored_cell=(backend == "upet")
     )
-    if backend == "upet":
-        slab_like = Atoms(
-            "Pt2OH",
-            positions=[
-                [0.40, 1.00, 5.00],
-                [3.00, 3.20, 5.00],
-                [0.20, 1.80, 7.05],
-                [9.23, 1.80, 7.05],
-            ],
-            cell=[10.0, 10.0, 20.0],
-            pbc=(True, True, False),
-        )
-        slab_like.set_constraint([FixAtoms(indices=[0, 1]), FixBondLengths([(2, 3)])])
-        mic_oh = float(slab_like.get_distance(2, 3, mic=True))
-        assert mic_oh == pytest.approx(0.97, abs=1e-6)
-        [(e_pbc, rel_pbc)] = relaxer.relax_batch([slab_like.copy()], steps=10)
-        assert np.isfinite(e_pbc)
-        assert float(rel_pbc.cell[2, 2]) == pytest.approx(20.0, abs=1e-8)
-        assert float(rel_pbc.get_distance(2, 3, mic=True)) == pytest.approx(
-            mic_oh, abs=1e-5
-        )
+    slab_like = pt2oh_slab_2d(constrained=True)
+    mic_oh = float(slab_like.get_distance(2, 3, mic=True))
+    assert mic_oh == pytest.approx(0.97, abs=1e-6)
+    [(e_pbc, rel_pbc)] = relaxer.relax_batch([slab_like.copy()], steps=10)
+    assert np.isfinite(e_pbc)
+    np.testing.assert_allclose(
+        rel_pbc.get_positions()[:2], slab_like.get_positions()[:2], atol=1e-6
+    )
+    assert float(rel_pbc.cell[2, 2]) == pytest.approx(20.0, abs=1e-8)
+    assert float(rel_pbc.get_distance(2, 3, mic=True)) == pytest.approx(
+        mic_oh, abs=1e-5
+    )
+
+
+@pytest.mark.gpu_smoke
+@pytest.mark.slow
+@pytest.mark.integration
+@pytest.mark.requires_cuda
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("mace", marks=pytest.mark.requires_mace),
+        pytest.param("uma", marks=pytest.mark.requires_uma),
+        pytest.param("upet", marks=pytest.mark.requires_upet),
+    ],
+)
+def test_mlip_point_group_projection_and_alloy_go_gpu(
+    backend: str, tmp_path: Path
+) -> None:
+    """CUDA TorchSimPointGroupProjection (+ FixBondLengths) and C2v Au2Pt2 alloy GO."""
+    params, _ = _low_effort_go_params(backend)
+    assert_point_group_and_alloy_go_gpu(
+        _make_relaxer(
+            backend,
+            force_tol=0.1,
+            max_steps=15,
+            max_atoms=20,
+            target_point_group="C2v",
+            symmetry_tol=0.05,
+        ),
+        params,
+        output_dir=tmp_path / f"{backend}_pg_alloy_go",
+    )
 
 
 @pytest.mark.gpu_smoke
@@ -356,6 +383,7 @@ def test_uma_latest_models_and_torchsim_parity_gpu() -> None:
     ethanol_triplet.info.update({"charge": 0, "spin": 3})
     for model_name, task_name, sample in (
         ("uma-s-1p2p1", "oc25", pt4_cluster(0)),
+        ("uma-s-1p2p1", "oc25", pt2oh_slab_2d()),
         ("uma-s-1p2p1-ft-d4rev", "omol", ethanol_molecule()),
         ("uma-s-1p2p1-ft-d4rev", "omol", ethanol_triplet),
         ("uma-s-1p2p1-ft-r2scan", "omat", pt4_cluster(1)),
