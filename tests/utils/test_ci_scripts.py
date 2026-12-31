@@ -611,21 +611,20 @@ def test_kaggle_runner_conda_exe_bundle_stamp_and_rendering(
     (nested_root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
     assert kgr._resolve_dataset_dir() == nested_root
 
-    # _resolve_python prefers an isolated venv when conda is unavailable.
-    fake_venv = tmp_path / "venv"
-    fake_py = fake_venv / "bin" / "python"
+    # _resolve_python uninstalls conflicting torch extras when falling back to system Python.
+    seen_cmds: list[list[str]] = []
 
-    def _fake_venv_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-        if cmd[1:3] == ["-m", "venv"]:
-            fake_py.parent.mkdir(parents=True, exist_ok=True)
-            fake_py.write_text("", encoding="utf-8")
+    def _record_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0)
 
     with monkeypatch.context() as mp:
         mp.setattr(kgr, "_conda_exe", lambda: None)
-        mp.setattr(kgr, "VENV_DIR", fake_venv)
-        mp.setattr(kgr.subprocess, "run", _fake_venv_run)
-        assert kgr._resolve_python() == [str(fake_py)]
+        mp.setattr(kgr.subprocess, "run", _record_run)
+        assert kgr._resolve_python() == [sys.executable]
+    assert seen_cmds == [
+        [sys.executable, "-m", "pip", "uninstall", "-y", "torchvision", "torchaudio"]
+    ]
 
     # Template renders cleanly with repr() even when marker contains quotes.
     template = (_SCRIPTS_DIR / "kaggle_gpu_runner.template.py").read_text(
