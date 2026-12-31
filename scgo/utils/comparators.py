@@ -750,7 +750,8 @@ def validate_block_weights_have_active_pairs(
     positive_blocks = [b for b in blocks.blocks if role_weight(b.role) > 0.0]
     if not positive_blocks:
         raise SCGOValidationError(
-            "Comparator block weights must assign weight > 0 to at least one block."
+            "Comparator block weights yield zero weighted distance pairs: "
+            "at least one block must have weight > 0."
         )
     total_atoms = sum(len(b.indices) for b in blocks.blocks)
     if total_atoms < 2:

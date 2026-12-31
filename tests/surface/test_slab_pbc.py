@@ -433,8 +433,8 @@ def test_surface_config_effective_vacuum_warning_and_relax_top_layer_incompatibi
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Effective vacuum warning fires for both adsorption_height_max and min-only; fix_all rejects n_relax_top."""
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=4.0)
-    # cell_height ~ 8.0 Å (>= 6 Å raw), but subtracting 3.0 Å leaves 5.0 Å (< 6 Å).
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=7.0)
+    # 7.0 Å per side (>= 6 Å raw), but subtracting 3.0 Å leaves 4.0 Å (< 6 Å).
     with caplog.at_level(logging.WARNING, logger="scgo.surface.config"):
         SurfaceSystemConfig(slab=slab, adsorption_height_max=3.0)
     assert any("adsorption_height_max=3.00" in rec.message for rec in caplog.records)

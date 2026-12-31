@@ -2036,5 +2036,5 @@ def test_resolve_default_model_validation_guards() -> None:
         SCGOValidationError, match="upet_model_name|upet_checkpoint_path"
     ):
         resolve_default_model(SimpleNamespace(**{**base, "model_kind": "upet"}))
-    with pytest.raises(SCGOValidationError, match="Unsupported TorchSim model_kind"):
+    with pytest.raises(SCGOValidationError, match="Unknown model_kind"):
         resolve_default_model(SimpleNamespace(**{**base, "model_kind": "unknown_mlip"}))

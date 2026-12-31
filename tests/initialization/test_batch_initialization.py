@@ -423,7 +423,7 @@ def test_plan_batch_initialization_smart_respects_template_weights(
         a.info["template_type"] = ttype
         return a
 
-    # 6 templates with n_structures=6 -> 1 template slot drawn per plan.
+    # 6 templates with n_structures=4 -> 1 template slot drawn per plan.
     pool = [_mk_tpl("heavy_tpl", 2.5)] + [
         _mk_tpl("light_tpl", 2.6 + 0.05 * i) for i in range(5)
     ]
@@ -440,7 +440,7 @@ def test_plan_batch_initialization_smart_respects_template_weights(
     for seed in range(30):
         plan = plan_batch_initialization(
             ["Pt"] * 6,
-            n_structures=6,
+            n_structures=4,
             rng=np.random.default_rng(seed),
             mode="smart",
             previous_search_glob="/nonexistent/*.db",

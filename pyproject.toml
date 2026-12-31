@@ -173,6 +173,7 @@ ignore_names = [
     "min_inputs",
     "optimizer_params",
     "pytest_collection_modifyitems",
+    "pytest_report_header",
     "pytest_runtest_setup",
     "pytestmark",
 ]

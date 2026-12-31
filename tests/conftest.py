@@ -48,26 +48,35 @@ def _require_or_skip_module(mod_name: str) -> None:
         pytest.importorskip(mod_name)
 
 
+def _torchsim_available() -> bool:
+    try:
+        importlib.import_module("torch_sim")
+        return True
+    except ImportError:
+        return False
+
+
+def pytest_report_header(config: pytest.Config) -> str | None:  # noqa: ARG001
+    if not _torchsim_available():
+        return (
+            "WARNING: torch_sim is not installed; 4 TorchSim test modules "
+            f"({', '.join(_TORCHSIM_TEST_FILES)}) will collect 0 tests."
+        )
+    return None
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
-    require_ts = os.environ.get("SCGO_CI_REQUIRE_TORCHSIM") == "1"
-    try:
-        importlib.import_module("torch_sim")
-        has_ts = True
-    except ImportError:
-        has_ts = False
-    if not has_ts:
-        msg = (
-            "torch_sim is not installed; 4 TorchSim test modules "
-            f"({', '.join(_TORCHSIM_TEST_FILES)}) collected 0 tests."
-        )
-        if require_ts:
-            raise pytest.UsageError(msg)
-        warnings.warn(msg, UserWarning, stacklevel=1)
+    if os.environ.get("SCGO_CI_REQUIRE_TORCHSIM") != "1":
         return
-    if require_ts and any(str(a).rstrip("/") == "tests" for a in config.args):
+    if not _torchsim_available():
+        raise pytest.UsageError(
+            "SCGO_CI_REQUIRE_TORCHSIM=1: torch_sim is not installed; "
+            f"{list(_TORCHSIM_TEST_FILES)} collected 0 tests."
+        )
+    if any(str(a).rstrip("/") == "tests" for a in config.args):
         collected = {item.path.name for item in items}
         missing = [f for f in _TORCHSIM_TEST_FILES if f not in collected]
         if missing:

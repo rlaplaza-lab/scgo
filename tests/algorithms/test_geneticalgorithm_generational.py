@@ -1725,7 +1725,10 @@ def test_write_relaxed_candidate_skips_bond_pairs_on_non_finite_positions(
             called = True
             raise AssertionError("must not compute bond pairs on non-finite positions")
 
-        monkeypatch.setattr(ga_mod, "compute_adsorbate_internal_bond_pairs", _boom)
+        monkeypatch.setattr(
+            "scgo.cluster_adsorbate.constraints.compute_adsorbate_internal_bond_pairs",
+            _boom,
+        )
         ads_def = AdsorbateDefinition(
             core_symbols=["Pt", "Pt"],
             adsorbate_symbols=["H", "H", "O"],

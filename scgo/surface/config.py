@@ -229,7 +229,7 @@ class SurfaceSystemConfig:
         effective_side_clearance = per_side_vacuum - ads_h
         if per_side_vacuum < _MIN_RECOMMENDED_VACUUM_GAP_A:
             logger.warning(
-                "Slab per-side vacuum along axis %d (%.2f Å per side / %.2f Å total; "
+                "Slab per-side vacuum gap along axis %d (%.2f Å per side / %.2f Å total; "
                 "cell=%.2f Å, slab=%.2f Å) might be too small to prevent periodic "
                 "interaction across the gap",
                 self.surface_normal_axis,

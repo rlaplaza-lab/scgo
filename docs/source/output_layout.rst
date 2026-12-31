@@ -150,7 +150,7 @@ search yields zero valid minima, existing campaign exports under
 ``clean=True`` starts a fresh campaign export: stale files under
 ``final_unique_minima/`` are pruned and ``final_unique_minimum`` tags on
 matching-composition prior ``run_*`` databases in ``output_dir`` are cleared so
-downstream loaders (such as :func:`~scgo.run_ts_search`) stay synchronized.
+downstream loaders (such as :func:`~scgo.runner_api.run_ts_search`) stay synchronized.
 :func:`~scgo.metadata.run_dir.get_run_directories`
 lists only datetime-pattern ``run_*`` dirs; custom IDs work at runtime but are
 omitted by that helper.

@@ -469,9 +469,10 @@ def test_rotational_and_mirror_mutate_tagged_gas_phase_core(
     displacement = out.get_positions() - atoms.get_positions()
     assert not np.allclose(displacement - displacement[0], 0.0, atol=1e-6)
     if check_ads_unchanged:
-        assert np.allclose(
-            out.get_positions()[4:], atoms.get_positions()[4:], atol=1e-8
-        )
+        # Gas centering rigidly shifts the whole cluster; relative adsorbate geometry is preserved.
+        ads_out = out.get_positions()[4:]
+        ads_ref = atoms.get_positions()[4:]
+        assert np.allclose(ads_out - ads_out[0], ads_ref - ads_ref[0], atol=1e-8)
 
 
 def test_mirror_mutation_skips_whole_gas_phase_cluster(rng: Generator) -> None:

@@ -105,8 +105,14 @@ def test_mirror_target_tags_only_mutates_core() -> None:
     )
     out = op.mutate(combined)
     assert out is not None
-    assert not np.allclose(out.get_positions()[:2], core_pos_before)
-    assert np.allclose(out.get_positions()[2:], ads_pos_before)
+    # Gas centering shifts the cluster rigidly; compare internal vectors relative to adsorbate anchor.
+    core_rel_before = core_pos_before - ads_pos_before[0]
+    core_rel_after = out.get_positions()[:2] - out.get_positions()[2]
+    assert not np.allclose(core_rel_after, core_rel_before)
+    assert np.allclose(
+        out.get_positions()[2:] - out.get_positions()[2],
+        ads_pos_before - ads_pos_before[0],
+    )
 
 
 def _slab_core_oh() -> tuple[Atoms, Atoms, int, AdsorbateDefinition]:
