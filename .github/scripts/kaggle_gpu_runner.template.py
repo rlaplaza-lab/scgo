@@ -21,6 +21,7 @@ TIMEOUT_SECONDS = "__TIMEOUT_SECONDS__"
 CONDA_ENV = "scgo-gpu"
 # Use /tmp so pytest/pip artifacts are not saved as Kaggle kernel output.
 WORKDIR = Path("/tmp/scgo")
+VENV_DIR = Path("/tmp/scgo-venv")
 # Kaggle mounts datasets at /kaggle/input/<slug> or /kaggle/input/datasets/<owner>/<slug>.
 DATASET_OWNER = "rlaplaza"
 DATASET_SLUG = "scgocisrc"
@@ -102,12 +103,31 @@ def _conda_python(conda: str) -> list[str]:
     return [conda, "run", "--no-capture-output", "-n", CONDA_ENV, "python"]
 
 
+def _venv_python() -> list[str] | None:
+    """Create an isolated venv under /tmp so preinstalled Kaggle packages cannot conflict."""
+    if VENV_DIR.exists():
+        shutil.rmtree(VENV_DIR)
+    proc = subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)])
+    venv_py = VENV_DIR / "bin" / "python"
+    if proc.returncode == 0 and venv_py.is_file():
+        log(f"Using isolated venv interpreter {venv_py}")
+        return [str(venv_py)]
+    return None
+
+
 def _resolve_python() -> list[str]:
-    """Prefer a fresh Python 3.12 conda env; fall back to the system interpreter."""
+    """Prefer a fresh conda env, then an isolated venv, then system Python."""
     conda = _conda_exe()
     if conda is not None:
         return _conda_python(conda)
-    log(f"conda not found; using system interpreter {sys.executable}")
+    venv_py = _venv_python()
+    if venv_py is not None:
+        return venv_py
+    log(f"conda and venv unavailable; using system interpreter {sys.executable}")
+    subprocess.run(
+        [sys.executable, "-m", "pip", "uninstall", "-y", "torchvision", "torchaudio"],
+        check=False,
+    )
     return [sys.executable]
 
 
