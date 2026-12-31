@@ -149,6 +149,9 @@ def _resolve_dataset_dir() -> Path | None:
     for cand in _candidate_dataset_dirs():
         if (cand / "pyproject.toml").is_file():
             return cand
+        for sub in sorted(cand.iterdir()):
+            if sub.is_dir() and (sub / "pyproject.toml").is_file():
+                return sub
     return None
 
 

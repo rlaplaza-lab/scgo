@@ -601,6 +601,16 @@ def test_kaggle_runner_conda_exe_bundle_stamp_and_rendering(
     )
     kgr._verify_bundle_stamp()
 
+    # _resolve_dataset_dir finds both top-level and archive-stem-nested unpacked trees.
+    nested_root = tmp_path / "dataset_mount"
+    nested_src = nested_root / "scgo-src"
+    nested_src.mkdir(parents=True)
+    (nested_src / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    monkeypatch.setattr(kgr, "_candidate_dataset_dirs", lambda: [nested_root])
+    assert kgr._resolve_dataset_dir() == nested_src
+    (nested_root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    assert kgr._resolve_dataset_dir() == nested_root
+
     # Template renders cleanly with repr() even when marker contains quotes.
     template = (_SCRIPTS_DIR / "kaggle_gpu_runner.template.py").read_text(
         encoding="utf-8"
