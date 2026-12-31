@@ -67,8 +67,9 @@
     `dispersion_xc="r2scan"`, single shared `D3DispersionModel`);
     `MaceUrls.mace_mp_small` aligns with upstream MP-0 small. Default UMA is
     `uma-s-1p2p1` (`oc25`); default UPET is `pet-mad-s` `v1.6.0`.
-  - Upgraded `torch-sim-atomistic` to `0.7.0` and `fairchem-core>=2.27.0`
-    (dropping the FairChem mixed-PBC monkey-patch shim; also
+  - Upgraded `torch-sim-atomistic` to `0.7.0` (with an explicit
+    `ensure_torchsim_version` runtime gate) and `fairchem-core>=2.27.0`
+    (dropping the FairChem mixed-PBC monkey-patch shim; also `ase-ga>=0.1.0,<2`,
     `metatomic-ase>=0.1.4`, `metatomic-torchsim>=0.1.7`, `mace-torch==0.3.17`,
     `upet>=0.3.1`, `libmolsymm>=3.3.0`, `packaging>=23.0`).
   - Consolidated MLIP GA presets onto generalized, declarative builders
@@ -132,7 +133,12 @@
   - Fixed rigid-moiety preservation across all mutation and crossover
     operators, `RattleMutation` periodic slab seating, `CutAndSplicePairing`
     multi-atom overlap checks, `last_attempt_count` reset on early-`None`
-    paths, weighted template allocation in `smart` mode, tight-window template
+    paths, weighted template allocation in `smart` mode, smooth monotone
+    strategy allocation in `allocate_strategy_slots`,
+    `Population(..., use_extinct=True)` extinct-candidate filtering,
+    `MirrorMutation` gas centering, per-atom array
+    (`initial_magmoms`/`initial_charges`) preservation across GA mutation and
+    crossover operators, tight-window template
     validation, neighbor-bin energy deduplication in
     `deduplicate_seed_candidates`, contiguous leading-run batching in
     `grow_template_via_facets`, and out-of-range template `allocation` index
@@ -168,13 +174,15 @@
     rollback/savepoint failure, prevented inconclusive read-only WAL probes
     from dropping DBs in `discover_db_files`, rejected conflicting
     `pattern` + `merge_registry=True`, preserved row-owned `run_id` tags,
-    scoped `clear_db_paths` per run, and added directory `fsync` to
+    scoped `clear_db_paths` per run, enabled JSON expression indexes by
+    default across GA/BH/`simple_go`, and added directory `fsync` to
     `atomic_json`.
 - **Transition-state search & NEB**:
   - Fixed frozen-core NEB adsorbate matching before FIRE polish, `pin_core`
     snap tolerance, planar adsorbate MGS rigidity in IDPP, GO→TS explicit
     structural-validity override inheritance and default divergence logging,
-    NEB checkpoint resume band-definition verification, consistent `n_slab` MIC
+    NEB checkpoint resume band-definition and `calculator_identity`
+    verification, upfront `neb_tangent_method` validation, consistent `n_slab` MIC
     unwrapping between ASE and TorchSim NEB, frozen-core product polish
     convergence checks, all-pairs-failed summary artifact persistence before
     re-raising, discrete surface symmetry and rigid-fragment Slerp alignment,

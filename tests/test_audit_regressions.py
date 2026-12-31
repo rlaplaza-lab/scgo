@@ -1072,3 +1072,56 @@ def test_neb_resume_calculator_identity_and_misc_utils_and_surface(
     assert mut is not None
     assert np.allclose(mut.positions[: len(slab_x)], slab_x.positions)
     assert float(np.min(mut.positions[len(slab_x) :, 0])) > x_top
+
+
+def test_cutandsplice_preserves_parent_slab_per_atom_arrays() -> None:
+    """CutAndSplicePairing preserves slab and mobile initial_magmoms from parent_full."""
+    from ase import Atoms
+    from ase.build import fcc111
+
+    from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    z_top = float(np.max(slab.positions[:, 2]))
+    cx, cy = np.mean(slab.positions[:, :2], axis=0)
+    mob1 = Atoms(
+        "Pt4",
+        positions=[
+            [cx - 1.3, cy - 1.3, z_top + 2.4],
+            [cx + 1.3, cy - 1.3, z_top + 2.4],
+            [cx - 1.3, cy + 1.3, z_top + 2.4],
+            [cx + 1.3, cy + 1.3, z_top + 2.4],
+        ],
+        cell=slab.cell,
+        pbc=slab.pbc,
+    )
+    mob2 = Atoms(
+        "Pt4",
+        positions=[
+            [cx - 1.3, cy, z_top + 2.4],
+            [cx + 1.3, cy, z_top + 2.4],
+            [cx, cy - 1.3, z_top + 4.4],
+            [cx, cy + 1.3, z_top + 4.4],
+        ],
+        cell=slab.cell,
+        pbc=slab.pbc,
+    )
+    p1 = slab + mob1
+    p2 = slab + mob2
+    slab_mag = np.full(len(slab), 1.25)
+    mob_mag = np.full(len(mob1), 0.5)
+    expected_mag = np.concatenate([slab_mag, mob_mag])
+    p1.set_initial_magnetic_moments(expected_mag)
+    p2.set_initial_magnetic_moments(expected_mag)
+
+    pairing = CutAndSplicePairing(
+        slab=slab,
+        n_top=len(mob1),
+        blmin=build_blmin_from_zs([78], ratio=0.7),
+        system_type="surface_cluster",
+        rng=np.random.default_rng(7),
+    )
+    child = pairing.cross(p1, p2)
+    assert child is not None
+    assert np.allclose(child.get_initial_magnetic_moments(), expected_mag)

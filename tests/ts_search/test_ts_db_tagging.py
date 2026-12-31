@@ -308,6 +308,86 @@ def test_ts_network_supersedes_worse_ts_and_fails_closed_on_read_error(
     assert summary == 0
 
 
+def test_ts_network_skips_insert_when_existing_canonical_lacks_row_id_or_energy(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """Missing row_id or energy on an existing canonical row fails closed without inserting."""
+    import logging
+
+    from ase.db import connect
+
+    import scgo.ts_search.ts_network as tsn
+    from scgo.database.connection import close_data_connection
+    from scgo.database.helpers import setup_database
+
+    run_dir = tmp_path / "run_001"
+    run_dir.mkdir()
+    tmpl = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    da = setup_database(run_dir, "ga_go.db", tmpl, initial_candidate=tmpl)
+    close_data_connection(da)
+    db_file = run_dir / "ga_go.db"
+
+    m0, m1 = tmpl.copy(), tmpl.copy()
+    for m in (m0, m1):
+        set_tags(
+            m,
+            run_id="run_001",
+            source_db="ga_go.db",
+            source_db_relpath="run_001/ga_go.db",
+        )
+    minima = [(-1.6, m0), (-1.6, m1)]
+    item = {
+        "pair_id": "0_1",
+        "ts_energy": -1.4,
+        "barrier_height": 0.2,
+        "minima_indices": [0, 1],
+        "connected_edges": [
+            {"pair_id": "0_1", "minima_indices": [0, 1], "barrier_height": 0.2}
+        ],
+        "n_imaginary_modes": 1,
+        "_atoms_obj": Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]]),
+    }
+    pair_key = ("pair_id", "0_1")
+
+    for prior_row, expected_msg in (
+        (
+            tsn._CanonicalTsRow(
+                row_id=None,
+                energy=-1.0,
+                keys_by_kind={"pair_id": pair_key},
+                run_id="run_001",
+            ),
+            "missing row_id",
+        ),
+        (
+            tsn._CanonicalTsRow(
+                row_id=1,
+                energy=None,
+                keys_by_kind={"pair_id": pair_key},
+                run_id="run_001",
+            ),
+            "missing energy",
+        ),
+    ):
+        monkeypatch.setattr(
+            tsn,
+            "_existing_canonical_ts_entries",
+            lambda *_a, row=prior_row, **_kw: {pair_key: [row]},
+        )
+        with caplog.at_level(logging.WARNING, logger="scgo.ts_search.ts_network"):
+            caplog.clear()
+            written = tag_unique_ts_in_databases([item], minima, base_dir=str(tmp_path))
+        assert written == 0
+        assert expected_msg in caplog.text
+        with connect(str(db_file)) as db:
+            canonical = [
+                r
+                for r in db.select()
+                if r.key_value_pairs.get("final_unique_ts") is True
+            ]
+        assert canonical == []
+
+
 def test_legacy_pair_id_only_canonical_row_superseded_atomically(tmp_path) -> None:
     """A legacy pair_id-only canonical row is demoted when a better TS with endpoint IDs arrives."""
     import pytest
