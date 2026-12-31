@@ -50,20 +50,6 @@ def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
         mod: Any = importlib.import_module(mod_name)
     except ImportError:
         return
-    calc_cls = getattr(mod, "AllNeighborsCalculator", None)
-    if getattr(mod, "__file__", None) is not None and (
-        (
-            mod_name.startswith("metatomic_ase")
-            and package_version_at_least("metatomic-ase", "0.1.5") is True
-        )
-        or (
-            mod_name.startswith("metatomic_torchsim")
-            and package_version_at_least("metatomic-torchsim", "0.1.9") is True
-        )
-    ):
-        if calc_cls is not None:
-            calc_cls._scgo_mixed_pbc_compat = True
-        return
 
     compute_nvalchemi = getattr(mod, "_compute_requested_neighbors_nvalchemi", None)
     orig_nl = getattr(mod, "nvalchemi_neighbor_list", None)
@@ -88,7 +74,8 @@ def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
             pass
 
         # Calling .contiguous() on already-contiguous tensors is an O(1) no-op,
-        # so wrap unconditionally without per-call Signature.bind overhead.
+        # so wrap unconditionally without per-call Signature.bind overhead;
+        # metatomic-torchsim 0.1.9 still passes non-contiguous transposed cells to Warp.
         @functools.wraps(orig_nl)
         def _contiguous_nvalchemi_nl(*args: Any, **kwargs: Any) -> Any:
             args_list = list(args)
@@ -102,6 +89,21 @@ def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
 
         mod.__dict__["nvalchemi_neighbor_list"] = _contiguous_nvalchemi_nl
         mod.__dict__["_scgo_contiguous_nvalchemi_compat"] = True
+
+    calc_cls = getattr(mod, "AllNeighborsCalculator", None)
+    if getattr(mod, "__file__", None) is not None and (
+        (
+            mod_name.startswith("metatomic_ase")
+            and package_version_at_least("metatomic-ase", "0.1.5") is True
+        )
+        or (
+            mod_name.startswith("metatomic_torchsim")
+            and package_version_at_least("metatomic-torchsim", "0.1.9") is True
+        )
+    ):
+        if calc_cls is not None:
+            calc_cls._scgo_mixed_pbc_compat = True
+        return
 
     if calc_cls is None or getattr(calc_cls, "_scgo_mixed_pbc_compat", False):
         return

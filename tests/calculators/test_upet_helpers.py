@@ -443,21 +443,56 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(
         (None, [True, True, False]),
     ]
 
-    # Version-gated self-disable: when metatomic-torchsim >= 0.1.9 is reported, patch skips.
+    # Version-gated self-disable: when metatomic-torchsim >= 0.1.9 is reported,
+    # 2D PBC shim and mixed-PBC compute patch skip, while contiguous Warp cell wrap stays active.
     class _UpstreamUpdatedModel:
         def forward(self, state: Any) -> bool:
             return bool(state.pbc.ndim == 1)
 
+    class _UpstreamNeighborsCalc:
+        def compute(self, systems: Any) -> Any:
+            return systems
+
     orig_forward = _UpstreamUpdatedModel.forward
+    orig_compute = _UpstreamNeighborsCalc.compute
+    seen_cell_contig: list[bool] = []
+
+    def _fake_nl(positions: Any, cutoff: float, cell: Any, pbc: Any) -> None:
+        _ = (positions, cutoff, pbc)
+        seen_cell_contig.append(bool(cell.is_contiguous()))
+
     model_mod.__file__ = "/fake/metatomic_torchsim/_model.py"
     model_mod.MetatomicModel = _UpstreamUpdatedModel
-    monkeypatch.setattr(
-        "scgo.calculators.upet_helpers.package_version_at_least",
-        lambda pkg, _ver: pkg == "metatomic-torchsim",
-    )
-    ensure_metatomic_torchsim_compat()
-    assert _UpstreamUpdatedModel.forward is orig_forward
-    assert getattr(_UpstreamUpdatedModel, "_scgo_pbc_compat", False) is True
+    with pytest.MonkeyPatch.context() as mp_up:
+        nb_mods = patch_module_tree(
+            mp_up,
+            {
+                "metatomic_torchsim._neighbors": {
+                    "__file__": "/fake/metatomic_torchsim/_neighbors.py",
+                    "AllNeighborsCalculator": _UpstreamNeighborsCalc,
+                    "_compute_requested_neighbors_nvalchemi": lambda **kw: kw,
+                    "nvalchemi_neighbor_list": _fake_nl,
+                }
+            },
+        )
+        mp_up.setattr(
+            "scgo.calculators.upet_helpers.package_version_at_least",
+            lambda pkg, _ver: pkg == "metatomic-torchsim",
+        )
+        ensure_metatomic_torchsim_compat()
+        assert _UpstreamUpdatedModel.forward is orig_forward
+        assert getattr(_UpstreamUpdatedModel, "_scgo_pbc_compat", False) is True
+        assert _UpstreamNeighborsCalc.compute is orig_compute
+        assert getattr(_UpstreamNeighborsCalc, "_scgo_mixed_pbc_compat", False) is True
+        non_contig_cell = torch.eye(3).unsqueeze(0).transpose(-2, -1)
+        assert not non_contig_cell.is_contiguous()
+        nb_mods["metatomic_torchsim._neighbors"].nvalchemi_neighbor_list(
+            torch.zeros((2, 3)),
+            5.0,
+            non_contig_cell,
+            torch.ones((1, 3), dtype=torch.bool),
+        )
+    assert seen_cell_contig == [True]
 
 
 def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(
