@@ -1,7 +1,9 @@
 """Shared pytest fixtures for the SCGO test suite."""
 
 import contextlib
+import importlib
 import logging
+import os
 import warnings
 from collections.abc import Iterator
 from typing import Any, cast
@@ -25,28 +27,80 @@ from tests.helpers import (
     gas_fixture_atoms,
 )
 
+_TORCHSIM_TEST_FILES: tuple[str, ...] = (
+    "test_torchsim_calculator_regressions.py",
+    "test_torchsim_fixatoms_mapping.py",
+    "test_torchsim_point_group.py",
+    "test_ts_all_system_types.py",
+)
+
+
+def _require_or_skip_module(mod_name: str) -> None:
+    if os.environ.get("SCGO_CI_NO_MLIP_SKIPS") == "1":
+        try:
+            importlib.import_module(mod_name)
+        except Exception as exc:
+            pytest.fail(
+                f"Required MLIP dependency {mod_name!r} failed to import under "
+                f"SCGO_CI_NO_MLIP_SKIPS=1: {exc}"
+            )
+    else:
+        pytest.importorskip(mod_name)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    require_ts = os.environ.get("SCGO_CI_REQUIRE_TORCHSIM") == "1"
+    try:
+        importlib.import_module("torch_sim")
+        has_ts = True
+    except ImportError:
+        has_ts = False
+    if not has_ts:
+        msg = (
+            "torch_sim is not installed; 4 TorchSim test modules "
+            f"({', '.join(_TORCHSIM_TEST_FILES)}) collected 0 tests."
+        )
+        if require_ts:
+            raise pytest.UsageError(msg)
+        warnings.warn(msg, UserWarning, stacklevel=1)
+        return
+    if require_ts and any(str(a).rstrip("/") == "tests" for a in config.args):
+        collected = {item.path.name for item in items}
+        missing = [f for f in _TORCHSIM_TEST_FILES if f not in collected]
+        if missing:
+            raise pytest.UsageError(
+                f"SCGO_CI_REQUIRE_TORCHSIM=1: expected tests from {missing}, got 0."
+            )
+
 
 def pytest_runtest_setup(item):
     if item.get_closest_marker("requires_cuda"):
         try:
             import torch
         except ImportError:
+            if os.environ.get("SCGO_CI_NO_MLIP_SKIPS") == "1":
+                pytest.fail("PyTorch not installed under SCGO_CI_NO_MLIP_SKIPS=1")
             pytest.skip("PyTorch not installed")
 
         if not torch.cuda.is_available():
+            if os.environ.get("SCGO_CI_NO_MLIP_SKIPS") == "1":
+                pytest.fail("CUDA not available under SCGO_CI_NO_MLIP_SKIPS=1")
             pytest.skip("CUDA not available")
     if item.get_closest_marker("requires_multicore") and _available_cpu_count() < 2:
         pytest.skip("Requires >=2 CPUs")
     if item.get_closest_marker("requires_mace"):
-        pytest.importorskip("mace")
-        pytest.importorskip("torch_sim")
+        _require_or_skip_module("mace")
+        _require_or_skip_module("torch_sim")
     if item.get_closest_marker("requires_upet"):
-        pytest.importorskip("upet")
-        pytest.importorskip("metatomic_torchsim")
-        pytest.importorskip("torch_sim")
+        _require_or_skip_module("upet")
+        _require_or_skip_module("metatomic_torchsim")
+        _require_or_skip_module("torch_sim")
     if item.get_closest_marker("requires_uma"):
-        pytest.importorskip("fairchem.core")
-        pytest.importorskip("torch_sim")
+        _require_or_skip_module("fairchem.core")
+        _require_or_skip_module("torch_sim")
 
 
 _TRACKED_LOGGERS: tuple[str, ...] = (*_THIRD_PARTY_LOGGERS, "filelock", "py.warnings")

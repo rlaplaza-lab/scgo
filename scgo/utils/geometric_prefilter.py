@@ -32,7 +32,12 @@ _BLMIN_THRESH_CACHE: BoundedLRUCache[
 def _blmin_threshold_matrix(
     atomic_numbers: np.ndarray, blmin: dict
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Map atomic numbers to a dense Z-pair clash-threshold matrix and sorted Z array."""
+    """Map atomic numbers to a dense Z-pair clash-threshold matrix and sorted Z array.
+
+    Lenient policy: pairs absent from ``blmin`` receive ``0.0`` (unconstrained
+    in the fast prefilter), unlike ``atomic_radii._blmin_lookup`` which raises
+    ``KeyError`` on missing pairs.
+    """
     unique_z = tuple(sorted(int(z) for z in np.unique(atomic_numbers)))
     present_pairs = tuple(
         (zi, zj)

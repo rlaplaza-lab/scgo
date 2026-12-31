@@ -60,9 +60,9 @@ SQLite DB stamp
 SCGO uses the pure ASE SQLite layout plus an explicit ``scgo_metadata`` schema
 stamp (``schema_version`` = 2, distinct from the output-JSON header version).
 :func:`~scgo.metadata.db_stamp.is_scgo_db` requires **both**
-``created_by == 'scgo'`` and an explicit integer ``schema_version`` (in
-``1..2``) in ``scgo_metadata``; databases missing ``schema_version`` or
-carrying a non-integer / out-of-range value are rejected.
+``created_by == 'scgo'`` and ``schema_version == 2``
+(``CURRENT_DB_SCHEMA_VERSION``) in ``scgo_metadata``; databases missing
+``schema_version`` or carrying a non-integer or mismatched version are rejected.
 
 .. automodule:: scgo.metadata.db_stamp
    :members:

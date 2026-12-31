@@ -271,6 +271,15 @@ def test_load_previous_run_results_multi_run_integration(tmp_path):
     assert all(
         isinstance(e, float) and hasattr(a, "get_chemical_symbols") for e, a in minima
     )
+    from scgo.metadata.atoms import get_tag
+
+    filtered = helpers.load_previous_run_results(
+        base_output_dir=tmp_path,
+        composition=["Pt", "Pt"],
+        current_run_id="run_003",
+    )
+    assert len(filtered) == 9
+    assert all(get_tag(a, "run_id") != "run_003" for _, a in filtered)
 
 
 def test_load_reference_structures_edge_cases_and_early_exit(tmp_path):

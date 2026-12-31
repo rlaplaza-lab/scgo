@@ -107,19 +107,23 @@ class TestMaceHelpers:
     @pytest.mark.requires_mace
     @pytest.mark.slow
     def test_mace_calculator_initialization(self) -> None:
+        import os
         import urllib.error
 
         from scgo.calculators.mace_helpers import MACE
 
         try:
             calc = MACE(model_name="mace_mp_small")
+        except urllib.error.HTTPError:
+            raise
         except (
-            FileNotFoundError,
             ConnectionError,
             TimeoutError,
             urllib.error.URLError,
         ) as e:
-            pytest.skip(f"MACE weights unavailable in this environment: {e}")
+            if os.environ.get("CI"):
+                raise
+            pytest.skip(f"MACE weights unavailable offline: {e}")
         assert calc.model_name == "mace_mp_small"
         assert calc.default_dtype == "float64"
         assert calc.dispersion_xc is None

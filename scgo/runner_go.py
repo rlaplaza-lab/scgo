@@ -68,6 +68,8 @@ def _run_go_trials(
     output_dir: str | Path | None = None,
     calculator_for_global_optimization: Calculator | None = None,
     *,
+    fail_fast: bool = False,
+    _failed_keys: list[str] | None = None,
     _user_params: Mapping[str, Any] | None = None,
     _has_user_params: bool = False,
     _params_prepared: bool = False,
@@ -208,6 +210,8 @@ def _run_go_campaign_compositions(
     composition_adsorbate: Sequence[tuple[AdsorbateDefinition | None, Any]]
     | None = None,
     *,
+    fail_fast: bool = False,
+    _failed_keys: list[str] | None = None,
     _user_params: Mapping[str, Any] | None = None,
     _has_user_params: bool = False,
     _params_prepared: bool = False,
@@ -376,6 +380,8 @@ def _run_go_campaign_compositions(
             verbosity=verbosity,
             campaign_logger=logger,
             error_detail_fn=_error_detail_fn,
+            fail_fast=fail_fast,
+            failed_keys=_failed_keys,
         )
     finally:
         # Drop local/closure reference before release_gpu_memory() triggers gc.collect().

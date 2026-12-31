@@ -590,13 +590,14 @@ class CutAndSplicePairing(OffspringCreator):
         newcell: np.ndarray,
         cell_arr: np.ndarray,
     ) -> Atoms:
-        cand = Atoms(
-            numbers=prepared.numbers,
-            positions=pos,
-            pbc=prepared.pbc,
-            cell=cell_arr,
-            tags=prepared.orig_tags,
-        )
+        cand = parent_full[len(self.slab) :].copy()
+        cand.calc = None
+        cand.set_constraint()
+        cand.arrays.pop("forces", None)
+        cand.set_positions(pos, apply_constraint=False)
+        cand.set_cell(cell_arr, scale_atoms=False)
+        cand.set_pbc(prepared.pbc)
+        cand.set_tags(prepared.orig_tags)
         out_child = self.slab + cand
         assert_offspring_integrity(out_child, parent_full)
         out_child.set_cell(newcell, scale_atoms=False)

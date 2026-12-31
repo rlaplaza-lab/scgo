@@ -146,8 +146,11 @@ UTC-based):
 Repeat ``run_go`` to add sibling ``run_*`` epochs; SCGO merges prior minima
 via database discovery and deduplication. When a subsequent ``clean=False``
 search yields zero valid minima, existing campaign exports under
-``final_unique_minima/`` and prior DB tags are preserved (pass ``clean=True``
-to start fresh and prune stale campaign exports).
+``final_unique_minima/`` and prior DB tags are preserved. Passing
+``clean=True`` starts a fresh campaign export: stale files under
+``final_unique_minima/`` are pruned and ``final_unique_minimum`` tags on
+matching-composition prior ``run_*`` databases in ``output_dir`` are cleared so
+downstream loaders (such as :func:`~scgo.run_ts_search`) stay synchronized.
 :func:`~scgo.metadata.run_dir.get_run_directories`
 lists only datetime-pattern ``run_*`` dirs; custom IDs work at runtime but are
 omitted by that helper.
@@ -170,8 +173,12 @@ NEB pair metadata
 ~~~~~~~~~~~~~~~~~
 
 Each ``neb_{pair_id}_metadata.json`` records barrier fields (``status``,
-``ts_energy``, ``barrier_*``, ``neb_converged``, …) plus saddle-verification,
-mechanism, and surface-band fields written at finalize:
+``ts_energy``, ``barrier_forward = ts_energy - reactant_energy``,
+``barrier_reverse = ts_energy - product_energy``,
+``barrier_height = ts_energy - min(reactant_energy, product_energy)`` — i.e.,
+the barrier measured from the lower-energy / more stable endpoint —
+``neb_converged``, …) plus saddle-verification, mechanism, and surface-band
+fields written at finalize:
 
 .. list-table::
    :widths: 32 68

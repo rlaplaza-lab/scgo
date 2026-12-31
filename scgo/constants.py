@@ -133,6 +133,11 @@ Pass ``method=`` / ``neb_tangent_method=`` explicitly whenever constructing
 an ASE ``NEB`` so newer ASE versions do not warn about the old default.
 """
 
+VALID_NEB_TANGENT_METHODS: frozenset[str] = frozenset(
+    {"aseneb", "eb", "improvedtangent", "spline", "string"}
+)
+"""Valid ASE NEB tangent methods accepted by ``neb_tangent_method``."""
+
 DEFAULT_NEB_SPRING_CONSTANT: float = 0.1
 """Default NEB elastic spring constant (eV/Å²) when not auto-scaled."""
 

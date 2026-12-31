@@ -360,11 +360,14 @@ def run_go_ts_campaign(
     system_type: SystemType | None = None,
     adsorbates: AdsorbatesInput | None = None,
     log_summary: bool = True,
+    fail_fast: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Run GO+TS for multiple compositions.
 
     Each composition gets a reproducible sub-seed derived from ``seed`` /
-    resolved workflow seed (same pattern as ``run_go_campaign``).
+    resolved workflow seed (same pattern as ``run_go_campaign``). Recoverable
+    per-composition failures are logged and mapped to an empty dict unless
+    ``fail_fast=True``.
     """
     with _runner_boundary(verbosity):
         prepared = _prepare_ts_workflow_preamble(
@@ -441,6 +444,7 @@ def run_go_ts_campaign(
             )
 
         t0 = perf_counter()
+        failed_keys: list[str] = []
         out: dict[str, dict[str, Any]] = _run_campaign_loop(
             campaign_items,
             key_fn=lambda _i, item: item[3],
@@ -449,6 +453,8 @@ def run_go_ts_campaign(
             campaign_name="run_go_ts_campaign",
             verbosity=verbosity,
             campaign_logger=logger,
+            fail_fast=fail_fast,
+            failed_keys=failed_keys,
         )
         if log_summary:
             total = sum(int(s.get("ts_total_count") or 0) for s in out.values())
@@ -459,6 +465,7 @@ def run_go_ts_campaign(
                 details=format_completion_details(
                     compositions=len(out),
                     successful_nebs=(ok, total),
+                    failed=len(failed_keys),
                     output_dir=campaign_root,
                 ),
             )
@@ -541,12 +548,15 @@ def run_ts_campaign(
     system_type: SystemType | None = None,
     adsorbates: AdsorbatesInput | None = None,
     log_summary: bool = True,
+    fail_fast: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Run transition-state search across multiple compositions in sequence.
 
     Loads minima from ``{output_dir}/{path_key}_searches/`` (or under the
     current working directory when ``output_dir`` is ``None``) and writes
     transition-state artifacts to sibling ``{path_key}_ts_results/`` directories.
+    Recoverable per-composition failures are logged and mapped to an empty list
+    unless ``fail_fast=True``.
     """
     with _runner_boundary(verbosity):
         prepared = _prepare_ts_workflow_preamble(
@@ -614,6 +624,7 @@ def run_ts_campaign(
             )
 
         t0 = perf_counter()
+        failed_keys: list[str] = []
         campaign: dict[str, list[dict[str, Any]]] = _run_campaign_loop(
             campaign_items,
             key_fn=lambda _i, item: item[3],
@@ -622,6 +633,8 @@ def run_ts_campaign(
             campaign_name="run_ts_campaign",
             verbosity=verbosity,
             campaign_logger=logger,
+            fail_fast=fail_fast,
+            failed_keys=failed_keys,
         )
         if log_summary:
             total = sum(len(v) for v in campaign.values())
@@ -637,6 +650,7 @@ def run_ts_campaign(
                 details=format_completion_details(
                     compositions=len(campaign),
                     successful_nebs=(ok, total),
+                    failed=len(failed_keys),
                     output_dir=out_path,
                 ),
             )

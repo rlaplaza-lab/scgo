@@ -333,6 +333,9 @@ class TorchSimBatchRelaxer:
     adsorbate_definition: Any = None
 
     def __post_init__(self) -> None:
+        from scgo.utils.mlip_extras import ensure_torchsim_version
+
+        ensure_torchsim_version()
         import torch_sim as ts  # type: ignore
         from torch_sim.optimizers import OPTIM_REGISTRY  # type: ignore
 
@@ -669,6 +672,7 @@ class TorchSimBatchRelaxer:
                     dtype=dt,
                     n_slab=int(self.n_slab),
                     adsorbate_definition=self.adsorbate_definition,
+                    snap_in_place=True,
                 )
             if has_bond_constraints:
                 fixed_indices = (

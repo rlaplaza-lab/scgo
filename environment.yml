@@ -6,4 +6,4 @@ dependencies:
   - sqlite
   - pip
   - pip:
-      - -e ".[mace,dev]"
+      - -e .[mace,dev]

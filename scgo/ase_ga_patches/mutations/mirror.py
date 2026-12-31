@@ -110,8 +110,8 @@ class MirrorMutation(MutationOperator):
                 trial_pos, already_gathered=already_gathered
             )
             if not has_clash and ctx.preserves_connectivity_pos(trial_pos):
-                mutant = Atoms(num, positions=trial_pos, cell=cell, pbc=pbc, tags=tags)
-                return ctx.assemble_offspring(mutant)
+                mutant = ctx.build_mobile(trial_pos, tags=tags)
+                return ctx.assemble_offspring(mutant, center_gas=True)
             failed_trials.append((has_clash, trial_pos))
             return None
 
@@ -185,6 +185,6 @@ class MirrorMutation(MutationOperator):
                 already_gathered=already_gathered,
             )
             if rescued is not None:
-                return ctx.assemble_offspring(rescued)
+                return ctx.assemble_offspring(rescued, center_gas=True)
 
         return None

@@ -27,7 +27,7 @@ _CELL_DET_TOL: float = 1e-10
 _DET_G_TOL: float = 1e-16
 _SHIFT_TOL_SQ: float = 1e-16
 _ORTHO_REL_TOL: float = 1e-10
-_WRAP_EPS: float = 1e-7
+WRAP_EPS: float = 1e-7
 _PRIM_PY_MAX_N: int = 40
 
 DEGENERATE_AXIS: np.ndarray = np.array([0.0, 0.0, 1.0])
@@ -169,6 +169,72 @@ def _normalize_cell_pbc(cell: Any, pbc: Any) -> tuple[np.ndarray, np.ndarray]:
     return cell_arr, pbc_arr
 
 
+def _make_1d_mic_cell(vec: np.ndarray, empty: np.ndarray) -> _ReducedMicCell:
+    l_sq = float(np.dot(vec, vec))
+    if l_sq <= _ZERO_VEC_TOL_SQ:
+        return _ReducedMicCell(
+            False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+        )
+    l_min = math.sqrt(l_sq)
+    basis = vec.reshape(1, 3).copy()
+    proj_inv = (vec / l_sq).reshape(3, 1).copy()
+    return _ReducedMicCell(
+        True, 1, False, True, basis, proj_inv, empty, l_min, 0.25 * l_sq
+    )
+
+
+def _make_2d_mic_cell(vecs_2d: np.ndarray, empty: np.ndarray) -> _ReducedMicCell:
+    b_red, is_ortho, shifts, min_s_sq = _build_2d_reduced_stencil(vecs_2d)
+    gram = b_red @ b_red.T
+    det_g = float(gram[0, 0] * gram[1, 1] - gram[0, 1] * gram[1, 0])
+    if det_g <= _DET_G_TOL:
+        # Collinear periodic basis: reduce to the shortest non-zero generator.
+        norms_sq = np.einsum("ij,ij->i", b_red, b_red)
+        nonzero = [i for i in range(2) if float(norms_sq[i]) > _ZERO_VEC_TOL_SQ]
+        if not nonzero:
+            return _ReducedMicCell(
+                False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+            )
+        best_i = min(nonzero, key=lambda i: float(norms_sq[i]))
+        return _make_1d_mic_cell(b_red[best_i], empty)
+    proj_inv = b_red.T @ np.linalg.inv(gram)
+    return _ReducedMicCell(
+        True,
+        2,
+        False,
+        is_ortho,
+        b_red.copy(),
+        proj_inv,
+        shifts,
+        math.sqrt(min_s_sq),
+        0.25 * min_s_sq,
+    )
+
+
+def _make_degenerate_3d_mic_cell(
+    cell_arr: np.ndarray, empty: np.ndarray
+) -> _ReducedMicCell:
+    """Reduce a rank-deficient 3D periodic cell to its linearly independent sub-basis."""
+    best_pair: tuple[int, int] | None = None
+    best_area_sq = _DET_G_TOL
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        cross = np.cross(cell_arr[i], cell_arr[j])
+        area_sq = float(np.dot(cross, cross))
+        if area_sq > best_area_sq:
+            best_area_sq = area_sq
+            best_pair = (i, j)
+    if best_pair is not None:
+        return _make_2d_mic_cell(cell_arr[list(best_pair)], empty)
+    norms_sq = np.einsum("ij,ij->i", cell_arr, cell_arr)
+    nonzero = [i for i in range(3) if float(norms_sq[i]) > _ZERO_VEC_TOL_SQ]
+    if not nonzero:
+        return _ReducedMicCell(
+            False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+        )
+    best_i = min(nonzero, key=lambda i: float(norms_sq[i]))
+    return _make_1d_mic_cell(cell_arr[best_i], empty)
+
+
 def _get_reduced_mic_cell(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> _ReducedMicCell:
     """Return cached reduced periodic basis for exact minimum-image evaluation."""
     if cell_arr.shape != (3, 3) or pbc_arr.size != 3:
@@ -193,51 +259,19 @@ def _get_reduced_mic_cell(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> _Reduced
             False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
         )
     elif n_pbc == 1:
-        v = cell_arr[pbc_axes[0]]
-        l_sq = float(np.dot(v, v))
-        l_min = math.sqrt(l_sq)
-        basis = v.reshape(1, 3).copy()
-        proj_inv = (v / l_sq).reshape(3, 1).copy()
-        entry = _ReducedMicCell(
-            True, 1, False, True, basis, proj_inv, empty, l_min, 0.25 * l_sq
-        )
+        entry = _make_1d_mic_cell(cell_arr[pbc_axes[0]], empty)
     elif n_pbc == 2:
-        b_red, is_ortho, shifts, min_s_sq = _build_2d_reduced_stencil(
-            cell_arr[pbc_axes]
-        )
-        gram = b_red @ b_red.T
-        det_g = float(gram[0, 0] * gram[1, 1] - gram[0, 1] * gram[1, 0])
-        if det_g <= _DET_G_TOL:
-            entry = _ReducedMicCell(
-                True, 2, True, False, empty, empty.T, empty, 0.0, 0.0
-            )
-        else:
-            proj_inv = b_red.T @ np.linalg.inv(gram)
-            entry = _ReducedMicCell(
-                True,
-                2,
-                False,
-                is_ortho,
-                b_red.copy(),
-                proj_inv,
-                shifts,
-                math.sqrt(min_s_sq),
-                0.25 * min_s_sq,
-            )
+        entry = _make_2d_mic_cell(cell_arr[pbc_axes], empty)
     else:
         if abs(float(np.linalg.det(cell_arr))) <= _CELL_DET_TOL:
-            entry = _ReducedMicCell(
-                True, 3, True, False, empty, empty.T, empty, 0.0, 0.0
-            )
+            entry = _make_degenerate_3d_mic_cell(cell_arr, empty)
         else:
             try:
                 rcell, _ = minkowski_reduce(cell_arr, eff_pbc)
                 rcell = np.asarray(rcell, dtype=np.float64)
                 rcell_inv = np.linalg.inv(rcell)
             except (np.linalg.LinAlgError, ValueError, RuntimeError):
-                entry = _ReducedMicCell(
-                    True, 3, True, False, empty, empty.T, empty, 0.0, 0.0
-                )
+                entry = _make_degenerate_3d_mic_cell(cell_arr, empty)
             else:
                 gram = rcell @ rcell.T
                 diag = np.sqrt(np.maximum(np.diag(gram), _ZERO_VEC_TOL_SQ))
@@ -383,8 +417,10 @@ def find_mic_fast(
     """Exact minimum-image vectors and lengths using a cached reduced periodic basis.
 
     Accepts a ``(N, 3)`` array (or single ``(3,)`` vector, returned as ``(1, 3)``
-    and ``(1,)``) and matches ``ase.geometry.find_mic`` to floating-point
-    precision while avoiding repeated Minkowski/Gauss reductions and linear solves.
+    and ``(1,)``) and computes the exact orthogonal-projection minimum image on
+    the periodic sub-basis. Matches ``ase.geometry.find_mic`` when non-periodic
+    cell vectors are orthogonal to periodic axes, and yields strictly shorter
+    exact periodic images when a non-periodic vector is tilted.
     """
     vecs = np.asarray(vectors, dtype=np.float64)
     if vecs.ndim == 1:
@@ -765,12 +801,34 @@ def in_plane_mic_distance_sq(
 
     if cell is not None and pbc is not None:
         cell_arr, pbc_arr = _normalize_cell_pbc(cell, pbc)
-        cell_2d = (
-            cell_arr[np.ix_(in_plane, in_plane)]
-            if cell_arr.shape == (3, 3)
-            else cell_arr
-        )
         pbc_2d = pbc_arr[in_plane] if pbc_arr.size == 3 else pbc_arr
+        if (
+            cell_arr.shape == (3, 3)
+            and a_arr.shape[1] == 3
+            and b_arr.shape[1] == 3
+            and np.any(np.abs(cell_arr[in_plane, axis]) > ZERO_VECTOR_TOL)
+        ):
+            # Tilted slab plane: project 3D coordinates and periodic lattice
+            # vectors onto an orthonormal 2D basis spanning cell[in_plane].
+            v0, v1 = cell_arr[in_plane[0]], cell_arr[in_plane[1]]
+            n0 = float(np.linalg.norm(v0))
+            if n0 > ZERO_VECTOR_TOL:
+                e0 = v0 / n0
+                u1 = v1 - float(np.dot(v1, e0)) * e0
+                n1 = float(np.linalg.norm(u1))
+                e1 = u1 / n1 if n1 > ZERO_VECTOR_TOL else perpendicular_unit(e0)
+                q_mat = np.vstack([e0, e1])
+                a_2d = a_arr @ q_mat.T
+                b_2d = b_arr @ q_mat.T
+                cell_2d = cell_arr[in_plane] @ q_mat.T
+            else:
+                cell_2d = cell_arr[np.ix_(in_plane, in_plane)]
+        else:
+            cell_2d = (
+                cell_arr[np.ix_(in_plane, in_plane)]
+                if cell_arr.shape == (3, 3)
+                else cell_arr
+            )
         if cell_2d.shape == (2, 2) and pbc_2d.size == 2:
             eff_pbc = pbc_2d & (np.linalg.norm(cell_2d, axis=1) > ZERO_VECTOR_TOL)
             n_pbc = int(np.count_nonzero(eff_pbc))
@@ -933,6 +991,13 @@ def _cached_wrap_inv(cell_bytes: bytes) -> np.ndarray | None:
     return _WRAP_INV_CACHE.put(cell_bytes, inv)
 
 
+def wrap_fractional_coords(frac: np.ndarray, *, tol: float = WRAP_EPS) -> np.ndarray:
+    """Fold fractional coordinates into ``[0, 1)``, snapping values within ``tol`` of 0."""
+    wrapped = frac - np.floor(frac + tol)
+    wrapped[np.abs(wrapped) <= tol] = 0.0
+    return wrapped
+
+
 def wrap_periodic_positions(
     positions: np.ndarray,
     cell_arr: np.ndarray,
@@ -958,7 +1023,7 @@ def wrap_periodic_positions(
     def _wrap_block(pts: np.ndarray) -> np.ndarray:
         if cell_inv is None:
             return np.asarray(wrap_positions(pts, c_arr, pbc=pbc_mask), dtype=float)
-        shifts = np.floor(pts @ cell_inv + _WRAP_EPS)
+        shifts = np.floor(pts @ cell_inv + WRAP_EPS)
         shifts[:, ~pbc_mask] = 0.0
         return pts - shifts @ c_arr
 
@@ -1276,6 +1341,7 @@ def dense_mst_from_condensed(
 __all__ = [
     "DEGENERATE_AXIS",
     "ROTATION_AXIS_TOLERANCE",
+    "WRAP_EPS",
     "ZERO_VECTOR_TOL",
     "append_unique_unit_vector",
     "atoms_has_periodic_cell",
@@ -1289,6 +1355,7 @@ __all__ = [
     "get_reduced_2d_cell",
     "in_plane_mic_distance_sq",
     "in_plane_pbc_mask",
+    "kabsch_proper_and_improper",
     "kabsch_rotation",
     "mic_displacement",
     "normalize_or",
@@ -1305,5 +1372,6 @@ __all__ = [
     "triu_indices_cached",
     "unwrap_connected_pbc",
     "unwrap_fragment_positions",
+    "wrap_fractional_coords",
     "wrap_periodic_positions",
 ]

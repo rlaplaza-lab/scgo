@@ -119,6 +119,8 @@ SEED_PREFACTOR = (
 )
 # Minimum fraction of the init budget reserved for seed / exact / random.
 NON_TEMPLATE_MIN_FRACTION = 0.25
+# Minimum fraction of batch init budget reserved for de novo random exploration.
+RANDOM_MIN_FRACTION = 0.20
 
 # Internal caching and selection
 _FIND_SMALLER_CANDIDATES_CACHE_VERSION = 4
@@ -165,7 +167,7 @@ PACKING_EFFICIENCY_FCC_HCP = 0.74  # FCC/HCP packing efficiency
 KDTREE_THRESHOLD = 50  # Use KDTree for clusters with >= 50 atoms
 
 # Exact magic atom-count tables for ASE Octahedron (length=1..7, cutoff=0..(length-1)//2)
-# and Icosahedron (noshells=1..7), used by polyhedral template generation.
+# and Icosahedron (noshells=1..5), used by polyhedral template generation.
 OCTA_SIZE_TO_PARAMS: dict[int, tuple[int, int]] = {
     1: (1, 0),
     6: (2, 0),
@@ -190,6 +192,4 @@ ICO_SIZE_TO_SHELLS: dict[int, int] = {
     55: 3,
     147: 4,
     309: 5,
-    561: 6,
-    923: 7,
 }

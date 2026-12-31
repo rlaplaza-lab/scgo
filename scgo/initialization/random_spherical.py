@@ -635,9 +635,8 @@ def random_spherical(
         )
         return validated_atoms
 
-    # Should never reach here; raise to indicate placement failure
-    raise SCGOValidationError(
-        "Failed to place atoms into a connected cluster within allowed attempts"
+    raise AssertionError(  # pragma: no cover
+        "unreachable: retry loop must return or raise on final attempt"
     )
 
 

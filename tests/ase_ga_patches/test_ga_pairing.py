@@ -1137,6 +1137,21 @@ def test_cut_and_splice_empty_blmin_target_tags_validation_and_wide_group_cache(
     with pytest.raises(SCGOValidationError, match="different tags"):
         op_tags.cross(p1, p2)
 
+    # All remaining CutAndSplicePairing.cross input guards raise SCGOValidationError.
+    p_short = p1[:3].copy()
+    with pytest.raises(SCGOValidationError, match="Wrong size of structure"):
+        op_tags.cross(p_short, p_short.copy())
+    with pytest.raises(SCGOValidationError, match="do not have the same length"):
+        op_tags.cross(p1, p_short)
+    p_stoich = p1.copy()
+    p_stoich.set_chemical_symbols(["Au", "Pt", "Pt", "Pt"])
+    with pytest.raises(SCGOValidationError, match="different stoichiometry"):
+        op_tags.cross(p1, p_stoich)
+    p_cell = p1.copy()
+    p_cell.set_cell(np.asarray(p1.cell) * 1.2, scale_atoms=False)
+    with pytest.raises(SCGOValidationError, match="Parent cells are not the same"):
+        op_tags.cross(p1, p_cell)
+
     # Empty blmin short-circuits _positions_clash -> False.
     assert (
         op_tags._positions_clash(

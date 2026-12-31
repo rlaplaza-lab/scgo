@@ -39,14 +39,14 @@ class TestTemplateTargetCap:
         targets = _calculate_target_allocations(
             n_templates=5, n_seed_combinations=0, n_structures=100
         )
-        assert targets["template"] <= 5
+        assert targets["template"] == 5
 
     def test_target_allocation_scales_below_cap(self) -> None:
-        """Small structure budgets are still limited by n_structures."""
+        """Small structure budgets are limited by _max_template_slots."""
         targets = _calculate_target_allocations(
             n_templates=5, n_seed_combinations=0, n_structures=2
         )
-        assert targets["template"] <= 2
+        assert targets["template"] <= _max_template_slots(2, 5) == 1
 
     def test_target_allocation_respects_non_template_floor(self) -> None:
         """Log targets leave room for the non-template reserve."""
@@ -118,7 +118,8 @@ class TestAllocateInitializationStrategies:
         )
 
         template_count = sum(1 for s, _ in allocations if s == "template")
-        assert template_count <= 10
+        assert 1 <= template_count <= _max_template_slots(3, 10)
+        assert 3 - template_count >= _non_template_reserve(3)
         assert len(allocations) == 3
 
     def test_exact_reserved_when_many_templates(self, rng: Generator) -> None:
@@ -202,7 +203,31 @@ class TestAllocateInitializationStrategies:
         counts = Counter(s for s, _ in allocations)
         assert len(allocations) == 5
         assert counts["exact"] >= 1
-        assert counts["seed+growth"] == 4
+        assert counts["seed+growth"] >= 1
+        assert counts["random_spherical"] >= 1
+
+    @pytest.mark.parametrize("n_structures", [2, 4, 5, 10, 20])
+    def test_strategy_allocation_monotone_in_seed_maturity(
+        self, n_structures: int
+    ) -> None:
+        """More available seed combinations must never decrease allocated seed slots."""
+        prev = 0
+        for n_combos in range(31):
+            alloc = _allocate_initialization_strategies(
+                n_structures=n_structures,
+                templates=[],
+                n_seed_formulas=min(n_combos, 5),
+                n_seed_combinations=n_combos,
+                rng=np.random.default_rng(0),
+                n_atoms=6,
+            )
+            counts = Counter(s for s, _ in alloc)
+            assert len(alloc) == n_structures
+            assert counts["seed+growth"] >= prev
+            assert counts["random_spherical"] >= 1
+            if n_combos > 0:
+                assert counts["seed+growth"] >= 1
+            prev = counts["seed+growth"]
 
     def test_single_structure_allocates_templates_and_scales_monotonically(
         self,

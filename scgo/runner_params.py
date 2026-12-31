@@ -525,6 +525,8 @@ def _run_campaign_loop[T, R](
     verbosity: int,
     campaign_logger: logging.Logger,
     error_detail_fn: Callable[[int, T, str, Exception], str] | None = None,
+    fail_fast: bool = False,
+    failed_keys: list[str] | None = None,
 ) -> dict[str, R]:
     """Run per-composition campaign steps with uniform recoverable error isolation."""
     keys = [key_fn(i, item) for i, item in enumerate(items)]
@@ -536,6 +538,10 @@ def _run_campaign_loop[T, R](
         try:
             results[key] = step_fn(i, item, key)
         except CAMPAIGN_RECOVERABLE_ERRORS as exc:
+            if fail_fast:
+                raise
+            if failed_keys is not None:
+                failed_keys.append(key)
             if error_detail_fn is not None:
                 campaign_logger.error(
                     "%s",
@@ -607,12 +613,13 @@ def format_completion_details(
     compositions: int | None = None,
     minima: int | None = None,
     successful_nebs: tuple[int, int] | None = None,
+    failed: int | None = None,
     output_dir: str | Path | None = None,
 ) -> str:
     """Build a uniform ``details=`` string for ``_log_completion``.
 
     Fields are always rendered in the same order (``compositions``, ``minima``,
-    ``successful_nebs``, ``output_dir``) and omitted when not applicable.
+    ``successful_nebs``, ``failed``, ``output_dir``) and omitted when not applicable.
     """
     parts: list[str] = []
     if compositions is not None:
@@ -622,6 +629,8 @@ def format_completion_details(
     if successful_nebs is not None:
         ok, total = successful_nebs
         parts.append(f"successful_nebs={format_count_of(ok, total)}")
+    if failed:
+        parts.append(f"failed={failed}")
     if output_dir is not None:
         parts.append(f"output_dir={output_dir}")
     return " ".join(parts)

@@ -117,6 +117,7 @@ class Population:
         logfile: str | None = None,
         rng: Any = None,
         run_id: str | None = None,
+        use_extinct: bool = True,
     ) -> None:
         self.dc = data_connection
         self.population_size = population_size
@@ -128,6 +129,7 @@ class Population:
         self.logfile = logfile
         self.rng = ensure_rng_or_create(rng)
         self.run_id = run_id
+        self.use_extinct = bool(use_extinct)
         self.pop: list[Any] = []
         self.pairs: set[Any] = set()
         self._pair_prob_cache: dict[
@@ -173,9 +175,15 @@ class Population:
             )
         return kept
 
+    def _filter_candidates_by_extinct(self, candidates):
+        if not self.use_extinct:
+            return candidates
+        return [c for c in candidates if not bool(get_tag(c, "extinct", default=0))]
+
     def _get_all_relaxed_candidates(self, *, only_new=False):
         candidates = self.dc.get_all_relaxed_candidates(only_new=only_new)
         candidates = self._filter_candidates_by_run_id(candidates)
+        candidates = self._filter_candidates_by_extinct(candidates)
         return self._filter_candidates_by_ga_eligibility(candidates)
 
     def _candidate_rank_score(self, atoms: Atoms) -> float:
@@ -283,6 +291,7 @@ class Population:
             new_cand = self._get_all_relaxed_candidates(only_new=True)
         else:
             new_cand = self._filter_candidates_by_run_id(new_cand)
+            new_cand = self._filter_candidates_by_extinct(new_cand)
             new_cand = self._filter_candidates_by_ga_eligibility(new_cand)
             mark_already_returned = True
 

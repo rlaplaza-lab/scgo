@@ -170,6 +170,12 @@ def resolve_surface_search_partition(
 
     eff_cfg = surface_config
     n_mobile_slab = 0
+    if eff_cfg is not None and n_slab > 0 and int(n_slab) != len(eff_cfg.slab):
+        raise SCGOValidationError(
+            f"n_slab={int(n_slab)} does not match len(surface_config.slab)="
+            f"{len(eff_cfg.slab)} for system_type={system_type!r}; omit n_slab "
+            "or pass len(surface_config.slab)."
+        )
     if policy.slab_is_search_target:
         if eff_cfg is None:
             raise SCGOValidationError(
@@ -490,7 +496,7 @@ def _restore_frozen_core_frame(
         shift = np.mean(reference_core_positions, axis=0) - np.mean(pos[i0:i1], axis=0)
         pos += shift
     pos[i0:i1] = reference_core_positions
-    atoms.set_positions(pos)
+    atoms.set_positions(pos, apply_constraint=False)
 
 
 def _extract_cached_forces(
@@ -686,6 +692,107 @@ def build_comparator_and_diversity(
         )
 
     return comparator, DiversityScorer(reference_structures, comparator)
+
+
+def precompute_static_constraint_lists(
+    *,
+    surface_mode: bool,
+    surface_config: SurfaceSystemConfig | None,
+    n_slab: int,
+    freeze_core_geometry: bool,
+    freeze_adsorbate_internal_geometry: bool,
+    adsorbate_definition: AdsorbateDefinition | None,
+    adsorbate_fragment_templates: typing.Any = None,
+) -> tuple[list[int], list[list[int]] | None]:
+    """Precompute run-invariant FixAtoms indices and static FixBondLengths pairs."""
+    from scgo.algorithms.partition_metadata import (
+        normalize_adsorbate_fragment_templates,
+    )
+    from scgo.cluster_adsorbate.constraints import (
+        independent_distance_pairs_for_fragment,
+    )
+    from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
+    from scgo.surface.constraints import attach_slab_constraints_from_surface_config
+    from scgo.utils.validation import extract_fixatoms_indices
+
+    eff_n_slab = int(n_slab) if surface_mode else 0
+    fixed_set: set[int] = set()
+    if (
+        surface_mode
+        and surface_config is not None
+        and eff_n_slab > 0
+        and len(surface_config.slab) == eff_n_slab
+    ):
+        slab_probe = surface_config.slab.copy()
+        attach_slab_constraints_from_surface_config(slab_probe, surface_config)
+        fixed_set.update(extract_fixatoms_indices(slab_probe))
+    if freeze_core_geometry and adsorbate_definition is not None:
+        n_core = len(adsorbate_definition.core_symbols)
+        fixed_set.update(range(eff_n_slab, eff_n_slab + n_core))
+    static_fix_atoms = sorted(fixed_set)
+
+    if not freeze_adsorbate_internal_geometry or adsorbate_definition is None:
+        return static_fix_atoms, []
+
+    raw_lengths = adsorbate_definition.effective_fragment_lengths
+    if not raw_lengths:
+        return static_fix_atoms, []
+    fragment_lengths = parse_positive_fragment_lengths(raw_lengths)
+    templates = normalize_adsorbate_fragment_templates(
+        adsorbate_fragment_templates, copy=False
+    )
+
+    pairs: list[list[int]] = []
+    cursor = eff_n_slab + len(adsorbate_definition.core_symbols)
+    for frag_idx, frag_len in enumerate(fragment_lengths):
+        if frag_len == 2:
+            pairs.append([cursor, cursor + 1])
+        elif frag_len >= 3:
+            if (
+                templates is None
+                or len(templates) != len(fragment_lengths)
+                or len(templates[frag_idx]) != frag_len
+            ):
+                return static_fix_atoms, None
+            for a, b in independent_distance_pairs_for_fragment(
+                templates[frag_idx].get_positions(), cursor
+            ):
+                pairs.append([int(min(a, b)), int(max(a, b))])
+        cursor += frag_len
+    return static_fix_atoms, pairs
+
+
+def resolve_stored_constraint_lists(
+    atoms: Atoms,
+    *,
+    static_fix_atoms_indices: list[int],
+    static_fix_bond_lengths_pairs: list[list[int]] | None,
+    freeze_adsorbate_internal_geometry: bool,
+    surface_mode: bool,
+    n_slab: int,
+    adsorbate_definition: AdsorbateDefinition | None,
+    allow_dynamic_bond_fallback: bool = True,
+) -> tuple[list[int], list[list[int]]]:
+    """Extract persisted FixAtoms/FixBondLengths lists with static run fallbacks."""
+    from scgo.algorithms.partition_metadata import extract_constraint_index_lists
+    from scgo.cluster_adsorbate.constraints import compute_adsorbate_internal_bond_pairs
+
+    lists = extract_constraint_index_lists(atoms)
+    fix_atoms = lists["fix_atoms_indices"] or static_fix_atoms_indices
+    fix_bonds = lists["fix_bond_lengths_pairs"]
+    if not fix_bonds:
+        if static_fix_bond_lengths_pairs is not None:
+            fix_bonds = static_fix_bond_lengths_pairs
+        elif freeze_adsorbate_internal_geometry and allow_dynamic_bond_fallback:
+            fix_bonds = [
+                [int(min(a, b)), int(max(a, b))]
+                for a, b in compute_adsorbate_internal_bond_pairs(
+                    atoms,
+                    n_slab=(n_slab if surface_mode else 0),
+                    adsorbate_definition=adsorbate_definition,
+                )
+            ]
+    return [int(i) for i in fix_atoms], [[int(a), int(b)] for a, b in fix_bonds]
 
 
 def sort_minima_by_fitness(

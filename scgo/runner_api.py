@@ -134,6 +134,7 @@ def run_go_campaign(
     system_type: SystemType | None = None,
     adsorbates: AdsorbatesInput | None = None,
     log_summary: bool = True,
+    fail_fast: bool = False,
 ) -> dict[str, list[tuple[float, Atoms]]]:
     """Run global optimization for multiple compositions.
 
@@ -142,7 +143,8 @@ def run_go_campaign(
     reproducible sub-seed derived from ``seed`` / ``params["seed"]``. If a
     composition fails (``ValueError``, ``RuntimeError``, ``SCGOValidationError``,
     I/O, or database errors), the error is logged, that path key maps to an empty
-    list, and remaining compositions continue.
+    list, and remaining compositions continue (set ``fail_fast=True`` to re-raise
+    immediately instead).
 
     A pre-warmed ``calculator_for_global_optimization`` (e.g. a loaded MLIP) is
     reused for every composition, avoiding an MLIP reload per campaign. When
@@ -167,6 +169,7 @@ def run_go_campaign(
             adsorbates=adsorbates,
         )
         t0 = perf_counter()
+        failed_keys: list[str] = []
         campaign = runner_go._run_go_campaign_compositions(
             context.compositions,
             context.system_type,
@@ -178,6 +181,8 @@ def run_go_campaign(
             output_dir=context.output_dir,
             calculator_for_global_optimization=context.calculator_for_global_optimization,
             composition_adsorbate=context.composition_adsorbate,
+            fail_fast=fail_fast,
+            _failed_keys=failed_keys,
             _user_params=context.user_params,
             _has_user_params=True,
             _params_prepared=True,
@@ -189,6 +194,7 @@ def run_go_campaign(
                 details=format_completion_details(
                     compositions=len(campaign),
                     minima=sum(len(v) for v in campaign.values()),
+                    failed=len(failed_keys),
                     output_dir=context.output_summary_dir,
                 ),
             )

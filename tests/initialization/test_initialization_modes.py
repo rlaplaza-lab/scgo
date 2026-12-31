@@ -100,7 +100,7 @@ class TestInitializationModesParameterSensitivity:
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     def test_mode_placement_radius_scaling_parameter(self, mode, rng):
-        """Test that placement_radius_scaling parameter works for all modes."""
+        """Test that placement_radius_scaling works for all modes and scales random spacing."""
         comp = ["Pt"] * 6
         for prs in [0.5, 0.7, 1.0]:
             atoms = create_initial_cluster(
@@ -111,6 +111,27 @@ class TestInitializationModesParameterSensitivity:
             )
             assert len(atoms) == 6
             assert_cluster_valid(atoms, comp)
+        if mode == "random_spherical":
+            compact = create_initial_cluster(
+                ["Pt", "Pt"],
+                placement_radius_scaling=0.8,
+                mode="random_spherical",
+                rng=np.random.default_rng(7),
+            )
+            expanded = create_initial_cluster(
+                ["Pt", "Pt"],
+                placement_radius_scaling=1.15,
+                mode="random_spherical",
+                rng=np.random.default_rng(7),
+            )
+            assert expanded.get_distance(0, 1) > compact.get_distance(0, 1) + 0.3
+            with pytest.raises(SCGOValidationError):
+                create_initial_cluster(
+                    ["Pt", "Pt"],
+                    placement_radius_scaling=0.0,
+                    mode="random_spherical",
+                    rng=np.random.default_rng(7),
+                )
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     def test_mode_vacuum_parameter(self, mode, rng):

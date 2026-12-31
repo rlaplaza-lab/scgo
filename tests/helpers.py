@@ -703,6 +703,7 @@ def assert_ts_result_valid(
     n_core_mobile: int | None = None,
     adsorbates: list[Atoms] | None = None,
     freeze_adsorbate_internal_geometry: bool = False,
+    max_fmax: float | None = None,
 ) -> None:
     """Assert a NEB/TS result satisfies transition-state physics invariants."""
     from scgo.initialization.geometry_helpers import validate_cluster_structure
@@ -752,6 +753,7 @@ def assert_ts_result_valid(
                         f"Expected positive {key} for interior TS, got {val}"
                     )
 
+    fmax_limit = _tc.TS_FMAX_CONVERGED if max_fmax is None else float(max_fmax)
     if require_interior_ts:
         assert result.get("status") == "success", (
             f"Expected successful interior TS, got status={result.get('status')!r} "
@@ -765,8 +767,8 @@ def assert_ts_result_valid(
         assert final_fmax is not None and np.isfinite(float(final_fmax)), (
             f"Missing/non-finite final_fmax on converged TS: {final_fmax!r}"
         )
-        assert float(final_fmax) < _tc.TS_FMAX_CONVERGED, (
-            f"final_fmax {final_fmax} >= {_tc.TS_FMAX_CONVERGED} despite neb_converged"
+        assert float(final_fmax) < fmax_limit, (
+            f"final_fmax {final_fmax} >= {fmax_limit} despite neb_converged"
         )
         ts_idx = result.get("ts_image_index")
         n_images = result.get("n_images")
@@ -782,7 +784,7 @@ def assert_ts_result_valid(
     elif result.get("neb_converged"):
         final_fmax = result.get("final_fmax")
         assert final_fmax is not None
-        assert float(final_fmax) < _tc.TS_FMAX_CONVERGED, (
+        assert float(final_fmax) < fmax_limit, (
             f"final_fmax {final_fmax} >= {_tc.TS_FMAX_CONVERGED} despite neb_converged"
         )
 
@@ -1351,29 +1353,28 @@ def assert_e2e_go_ts_summary(
 
     assert "ts_total_count" in summary
     assert isinstance(summary["ts_total_count"], int)
-    if require_ts_candidates:
-        degraded = [
-            (result.get("pair_id"), reason, result.get("error"))
-            for result in ts_results
-            if (reason := ts_result_degraded_reason(result)) is not None
-        ]
-        assert not degraded, (
-            f"TS stage silently degraded (OOM / band never ran): {degraded}"
-        )
-        if require_ts_success:
-            assert summary["ts_total_count"] >= 1
-            assert ts_results, "Expected TS result dicts"
-            if not summary["ts_success_count"] >= 1:
-                barrierless = allow_barrierless_only and all(
-                    ts_band_is_barrierless_endpoint(r) for r in ts_results
-                )
-                assert barrierless, (
-                    "Expected at least one successful transition state, got "
-                    f"{summary['ts_success_count']} of "
-                    f"{summary['ts_total_count']} pairs; "
-                    f"statuses={[r.get('status') for r in ts_results]}, "
-                    f"errors={[r.get('error') for r in ts_results]}"
-                )
+    degraded = [
+        (result.get("pair_id"), reason, result.get("error"))
+        for result in ts_results
+        if (reason := ts_result_degraded_reason(result)) is not None
+    ]
+    assert not degraded, (
+        f"TS stage silently degraded (OOM / band never ran): {degraded}"
+    )
+    if require_ts_candidates and require_ts_success:
+        assert summary["ts_total_count"] >= 1
+        assert ts_results, "Expected TS result dicts"
+        if not summary["ts_success_count"] >= 1:
+            barrierless = allow_barrierless_only and all(
+                ts_band_is_barrierless_endpoint(r) for r in ts_results
+            )
+            assert barrierless, (
+                "Expected at least one successful transition state, got "
+                f"{summary['ts_success_count']} of "
+                f"{summary['ts_total_count']} pairs; "
+                f"statuses={[r.get('status') for r in ts_results]}, "
+                f"errors={[r.get('error') for r in ts_results]}"
+            )
 
     for result in ts_results:
         assert isinstance(result, dict)

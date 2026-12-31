@@ -438,10 +438,18 @@ def extract_minima_from_database_file(
             ]
 
             if require_final and not out:
-                logger.debug(
-                    "No final_unique_minimum-tagged rows in %s (require_final=True)",
-                    db_path_str,
-                )
+                has_relaxed = da.c.count("relaxed=1") > 0
+                if has_relaxed:
+                    logger.warning(
+                        "Database %s has relaxed rows but none tagged "
+                        "final_unique_minimum=True (require_final=True)",
+                        db_path_str,
+                    )
+                else:
+                    logger.debug(
+                        "No final_unique_minimum-tagged rows in %s (require_final=True)",
+                        db_path_str,
+                    )
 
             base_tags: dict[str, str] = {
                 "source_db": os.path.basename(db_path_str),
@@ -477,7 +485,10 @@ def load_previous_run_results(
 ) -> list[tuple[float, Atoms]]:
     """Load minima from previous runs for a composition.
 
-    Pass ``discovered_entries`` from ``list_discovered_db_paths_with_run`` to
+    When ``prefer_final_unique=True`` (default), strictly requires rows tagged
+    ``final_unique_minimum=True`` with no silent fallback to untagged rows
+    (pass ``prefer_final_unique=False`` to include all relaxed rows). Pass
+    ``discovered_entries`` from ``list_discovered_db_paths_with_run`` to
     skip a second discovery scan.
     """
     all_db_files: list[tuple[str, str]] = []

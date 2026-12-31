@@ -197,7 +197,12 @@ def _blmin_lookup(
     *,
     symmetric: bool,
 ) -> tuple[dict[int, int], dict[int, int], np.ndarray]:
-    """Return ``(row_map, col_map, dense_table)`` cached by immutable pair thresholds."""
+    """Return ``(row_map, col_map, dense_table)`` cached by immutable pair thresholds.
+
+    Strict policy: raises ``KeyError`` if any requested ``(Z_a, Z_b)`` pair is
+    absent from ``blmin`` (unlike ``geometric_prefilter._blmin_threshold_matrix``,
+    which encodes absent pairs as ``0.0`` to skip unconstrained prefilter pairs).
+    """
     n_a = len(unique_a)
     n_b = len(unique_b)
     if symmetric:

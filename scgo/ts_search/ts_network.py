@@ -661,8 +661,9 @@ def tag_unique_ts_in_databases(
                             missing_row_ids = sum(1 for r in prior if r.row_id is None)
                             if missing_row_ids:
                                 logger.warning(
-                                    "Skipping supersession of canonical TS %s in %s: "
-                                    "%d existing canonical row(s) missing row_id",
+                                    "Skipping canonical TS %s insert/supersession in %s: "
+                                    "%d existing canonical row(s) missing row_id "
+                                    "(preserving existing canonical row to prevent duplicates)",
                                     pid,
                                     db_candidate,
                                     missing_row_ids,
@@ -682,8 +683,9 @@ def tag_unique_ts_in_databases(
                             )
                         elif best_existing is None:
                             logger.warning(
-                                "Skipping supersession of canonical TS %s in %s: "
-                                "%d existing canonical row(s) missing energy",
+                                "Skipping canonical TS %s insert/supersession in %s: "
+                                "%d existing canonical row(s) missing energy "
+                                "(preserving existing canonical row to prevent duplicates)",
                                 pid,
                                 db_candidate,
                                 len(prior),

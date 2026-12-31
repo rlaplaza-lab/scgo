@@ -273,7 +273,7 @@ class BreathingMutation(MutationOperator):
                 new_pos, already_gathered=already_gathered
             )
             if not has_clash and ctx.preserves_connectivity_pos(new_pos):
-                cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
+                cand = ctx.build_mobile(new_pos, tags=tags)
                 return ctx.assemble_offspring(cand, center_gas=True)
             failed_trials.append((has_clash, new_pos))
 

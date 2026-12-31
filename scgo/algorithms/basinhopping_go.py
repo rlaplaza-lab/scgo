@@ -33,9 +33,11 @@ from scgo.algorithms.search_context import (
     is_failed_relaxation,
     kill_candidate_if_present,
     open_search_db,
+    precompute_static_constraint_lists,
     resolve_auto_search_budgets,
     resolve_exact_point_group,
     resolve_frozen_core_template,
+    resolve_stored_constraint_lists,
     resolve_surface_search_partition,
     sort_minima_by_fitness,
     validate_and_resolve_run_context,
@@ -173,6 +175,9 @@ def _move_atoms(
     strip_parent_db_tags(atoms_new)
     rng = ensure_rng_or_create(rng)
 
+    # Standalone default contract when movable_indices is inferred (None):
+    # auto-disable COM recentering over FixAtoms so fixed atoms stay put.
+    # bh_go always passes explicit movable_indices and recenter_com directly.
     if movable_indices is None:
         fixed_indices = extract_fixatoms_indices(atoms_new)
         movable_indices = [i for i in range(len(atoms_new)) if i not in fixed_indices]
@@ -350,6 +355,8 @@ class _BHState:
     dr_bounds: tuple[float, float]
     temp_is_auto: bool
     static_run_metadata: dict[str, Any]
+    static_fix_atoms_indices: list[int]
+    static_fix_bond_lengths_pairs: list[list[int]] | None
     run_id: str | None
     verbosity: int
     rng: np.random.Generator
@@ -724,13 +731,23 @@ def _store_bh_relaxed(
     st: _BHState, structure: Atoms, energy: float, *, ga_eligible: bool
 ) -> tuple[float, float]:
     """Tag, score, and persist a relaxed BH structure; return ``(fitness, write_s)``."""
-    constraints = extract_constraint_index_lists(structure)
+    fix_atoms, fix_bonds = resolve_stored_constraint_lists(
+        structure,
+        static_fix_atoms_indices=st.static_fix_atoms_indices,
+        static_fix_bond_lengths_pairs=st.static_fix_bond_lengths_pairs,
+        freeze_adsorbate_internal_geometry=st.freeze_adsorbate_internal_geometry,
+        surface_mode=bool(st.policy.uses_surface),
+        n_slab=st.n_slab,
+        adsorbate_definition=st.adsorbate_definition,
+        allow_dynamic_bond_fallback=ga_eligible,
+    )
     set_tags(
         structure,
+        extinct=0,
         ga_eligible=ga_eligible,
         **st.static_run_metadata,
-        fix_atoms_indices_json=constraints["fix_atoms_indices"],
-        fix_bond_lengths_pairs_json=constraints["fix_bond_lengths_pairs"],
+        fix_atoms_indices_json=fix_atoms,
+        fix_bond_lengths_pairs_json=fix_bonds,
         **({"run_id": st.run_id} if st.run_id is not None else {}),
     )
     fitness = calculate_fitness(
@@ -944,7 +961,7 @@ def bh_go(
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
-    db_enable_expression_indexes: bool = False,
+    db_enable_expression_indexes: bool = True,
     *,
     rng: np.random.Generator,
 ) -> list[tuple[float, Atoms]]:
@@ -1092,6 +1109,15 @@ def bh_go(
             if n_frozen_prefix > 0 and len(mob_nums) > 0
             else None
         )
+        static_fix_atoms, static_fix_bonds = precompute_static_constraint_lists(
+            surface_mode=bool(policy.uses_surface),
+            surface_config=surface_config,
+            n_slab=n_slab,
+            freeze_core_geometry=freeze_core_geometry,
+            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            adsorbate_definition=adsorbate_definition,
+            adsorbate_fragment_templates=adsorbate_fragment_template,
+        )
         st = _BHState(
             da=da,
             calculator=calculator,
@@ -1142,6 +1168,8 @@ def bh_go(
                 part_plan.deposit_composition,
                 adsorbate_definition=adsorbate_definition,
             ),
+            static_fix_atoms_indices=static_fix_atoms,
+            static_fix_bond_lengths_pairs=static_fix_bonds,
             run_id=run_id,
             verbosity=verbosity,
             rng=rng,

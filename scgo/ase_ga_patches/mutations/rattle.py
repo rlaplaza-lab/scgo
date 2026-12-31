@@ -188,7 +188,7 @@ class _RattleBase(MutationOperator):
 
         def _finish(cand: np.ndarray) -> Atoms:
             return ctx.assemble_offspring(
-                Atoms(num, positions=cand, cell=cell, pbc=pbc, tags=orig_tags),
+                ctx.build_mobile(cand, tags=orig_tags),
                 center_gas=True,
             )
 

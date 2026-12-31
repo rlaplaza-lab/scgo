@@ -358,6 +358,7 @@ def build_n_doped_graphite_slab(
         symbols[i] = "N"
     out = slab.copy()
     out.set_chemical_symbols(symbols)
+    out.info["dopant_atom_indices"] = sorted(int(i) for i in doped)
     return out
 
 

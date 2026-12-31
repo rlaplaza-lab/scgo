@@ -42,6 +42,7 @@ from scgo.ts_search.neb_interpolation import (
     _forces_from_relaxer,
     _image_has_cached_forces,
     _image_potential_energy,
+    band_uses_mic,
 )
 from scgo.ts_search.neb_surface import (
     _central_band_tangent,
@@ -213,7 +214,10 @@ def _compute_ts_mode_and_overlay_metrics(
         if arr.shape == (n_total, 3) and np.all(np.isfinite(arr)):
             mode_vec = arr
     if mode_vec is None and 0 < k < len(images) - 1:
-        tau = _central_band_tangent(images, k, use_mic=use_mic, n_slab=n_slab).copy()
+        tangent_mic = band_uses_mic(use_mic, images[-1])
+        tau = _central_band_tangent(
+            images, k, use_mic=tangent_mic, n_slab=n_slab
+        ).copy()
         fixed_mask = _fixed_atom_mask(images[k])
         if n_slab > 0:
             fixed_mask[: min(n_slab, n_total)] = True
@@ -623,7 +627,11 @@ def _finalize_neb_result(
     """Populate ``result`` with TS / endpoint geometry, energies, and barriers.
 
     Mutates ``result`` in place. Computes barriers consistently from the band
-    endpoint energies ``band_energies[0]`` and ``band_energies[-1]`` when finite.
+    endpoint energies ``band_energies[0]`` and ``band_energies[-1]`` when finite:
+    ``barrier_forward = ts_energy - reactant_energy``,
+    ``barrier_reverse = ts_energy - product_energy``, and
+    ``barrier_height = ts_energy - min(reactant_energy, product_energy) = max(barrier_forward, barrier_reverse)``
+    (barrier measured from the lower-energy / more stable endpoint).
     Bands with non-finite energies, endpoint maxima, or barriers above
     :data:`MAX_SPURIOUS_NEB_BARRIER_EV` are marked failed.
 

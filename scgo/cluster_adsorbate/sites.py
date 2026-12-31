@@ -26,10 +26,12 @@ from scgo.system_types.connectivity_factor import (
 )
 from scgo.utils.cache import BoundedLRUCache, atoms_geometry_cache_key
 from scgo.utils.geometry_math import (
+    WRAP_EPS,
     atoms_has_periodic_cell,
     get_reduced_2d_cell,
     normalize_or,
     perpendicular_unit,
+    wrap_fractional_coords,
 )
 from scgo.utils.logging import get_logger
 from scgo.utils.validation import validate_surface_normal_axis
@@ -48,7 +50,6 @@ class SurfaceSiteCandidate:
 
 
 _SITE_CACHE_MAX = 64
-_PERIODIC_WRAP_TOL = 1e-7
 _HOLLOW_MIN_NN_FRACTION = 0.5
 _BRIDGE_NN_QUERY_SCALE = 1.28
 _VORONOI_RIDGE_MIN_FRACTION = 0.15
@@ -482,12 +483,6 @@ def compute_surface_site_candidates(
     return out
 
 
-def _wrap_fractional_2d(frac: np.ndarray) -> np.ndarray:
-    wrapped = frac - np.floor(frac + _PERIODIC_WRAP_TOL)
-    wrapped[np.abs(wrapped) <= _PERIODIC_WRAP_TOL] = 0.0
-    return wrapped
-
-
 def _periodic_frac_dedup_key(
     frac: np.ndarray, decimals: int = 6
 ) -> tuple[float, float]:
@@ -521,11 +516,9 @@ class _PlanarPeriodicSetup:
     def wrap_2d(self, pt: np.ndarray) -> np.ndarray:
         """Wrap 2D point(s) into the original in-plane cell/strip."""
         if self.periodic_dim == 2 and self.orig_inv is not None:
-            return _wrap_fractional_2d(pt @ self.orig_inv) @ self.orig_in_plane_cell
+            return wrap_fractional_coords(pt @ self.orig_inv) @ self.orig_in_plane_cell
         if self.periodic_dim == 1 and self.periodic_1d_vec is not None:
-            t_shift = np.floor(
-                (pt @ self.periodic_1d_vec) / self.v_1d_lsq + _PERIODIC_WRAP_TOL
-            )
+            t_shift = np.floor((pt @ self.periodic_1d_vec) / self.v_1d_lsq + WRAP_EPS)
             delta = (
                 t_shift[..., None] * self.periodic_1d_vec
                 if pt.ndim > 1
@@ -586,11 +579,8 @@ class _PlanarPeriodicSetup:
         """Return ``(vertices, vertices_query, kept_frac)`` inside the primary cell/hull."""
         if self.periodic_dim == 2 and self.inv is not None:
             frac = vor.vertices @ self.inv
-            keep = np.all(
-                (frac >= -_PERIODIC_WRAP_TOL) & (frac < 1.0 + _PERIODIC_WRAP_TOL),
-                axis=1,
-            )
-            kept_frac = _wrap_fractional_2d(frac[keep])
+            keep = np.all((frac >= -WRAP_EPS) & (frac < 1.0 + WRAP_EPS), axis=1)
+            kept_frac = wrap_fractional_coords(frac[keep])
             vq = kept_frac @ self.in_plane_cell
             return self.wrap_2d(vq), vq, kept_frac
         if (
@@ -600,9 +590,7 @@ class _PlanarPeriodicSetup:
         ):
             inside = Delaunay(self.tiled).find_simplex(vor.vertices) >= 0
             t_vals = (vor.vertices @ self.periodic_1d_vec) / self.v_1d_lsq
-            in_strip = (t_vals >= -_PERIODIC_WRAP_TOL) & (
-                t_vals < 1.0 + _PERIODIC_WRAP_TOL
-            )
+            in_strip = (t_vals >= -WRAP_EPS) & (t_vals < 1.0 + WRAP_EPS)
             raw_v = vor.vertices[inside & in_strip]
             verts = self.wrap_2d(raw_v) if len(raw_v) > 0 else raw_v
             return verts, verts, None
@@ -628,7 +616,7 @@ def _planar_periodic_setup(
     )
     if eff_pbc_in[0] and eff_pbc_in[1] and abs(float(np.linalg.det(orig_cell))) > 1e-8:
         red_cell, inv, _is_ortho, _shifts, _safe_r_sq = get_reduced_2d_cell(orig_cell)
-        wrapped = _wrap_fractional_2d(proj @ inv) @ red_cell
+        wrapped = wrap_fractional_coords(proj @ inv) @ red_cell
         tiled = np.vstack([wrapped + s @ red_cell for s in _PERIODIC_SHIFTS_2D])
         tree = cKDTree(tiled)
         nn_dists, _ = tree.query(wrapped, k=2)
@@ -650,9 +638,7 @@ def _planar_periodic_setup(
         v_1d = orig_cell[0 if eff_pbc_in[0] else 1].copy()
         l_sq = float(np.dot(v_1d, v_1d))
         unit_perp = np.array([-v_1d[1], v_1d[0]], dtype=float) / float(np.sqrt(l_sq))
-        wrapped = (
-            proj - np.floor((proj @ v_1d) / l_sq + _PERIODIC_WRAP_TOL)[:, None] * v_1d
-        )
+        wrapped = proj - np.floor((proj @ v_1d) / l_sq + WRAP_EPS)[:, None] * v_1d
         tiled = np.vstack([wrapped + s * v_1d for s in (-1.0, 0.0, 1.0)])
         tree = cKDTree(tiled)
         nn_dists, _ = tree.query(wrapped, k=2)

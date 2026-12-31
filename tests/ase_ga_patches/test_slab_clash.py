@@ -406,9 +406,30 @@ def test_unary_failure_falls_back_to_crossover(
                     "current_mutation_probability": 0.0,
                 }
             )
-            assert result["failure_reason"] != "unary_failed"
+            assert result["failure_reason"] != "mutation_failed"
+            assert result["pairing_attempt_count"] > 0
             if result["child"] is not None:
                 children.append(result)
+        monkeypatch.setattr(
+            "scgo.algorithms.geneticalgorithm_go_torchsim.draw_successful_mutation",
+            lambda *_args, **_kwargs: (None, ["rattle"]),
+        )
+        forced = _build_offspring_worker(
+            {
+                "index": 0,
+                "a1": p1,
+                "a2": p2,
+                "mobile_only": False,
+                "mutation_only": True,
+                "forced_mutation_only": True,
+                "task_seed": 3,
+                "operators_epoch": 1,
+                "adaptive_config": adaptive_config,
+                "current_mutation_probability": 0.0,
+            }
+        )
+        assert forced["child"] is None
+        assert forced["failure_reason"] == "mutation_failed"
     finally:
         _OFFSPRING_WORKER_STATE.clear()
     assert children and all(child["mutation_applied"] is False for child in children)

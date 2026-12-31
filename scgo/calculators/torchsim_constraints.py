@@ -313,10 +313,13 @@ class TorchSimFixBondLengths(SystemConstraint):
         self.bond_lengths = _as_tensor(
             bond_lengths, dtype=lengths_dtype, device=target_device
         )
-        if self.bond_lengths.shape[0] != self.pairs.shape[0]:
+        if (
+            self.bond_lengths.ndim != 1
+            or self.bond_lengths.shape[0] != self.pairs.shape[0]
+        ):
             raise SCGOValidationError(
-                "FixBondLengths bond_lengths must have one entry per pair "
-                f"({self.pairs.shape[0]}), got {self.bond_lengths.shape[0]}"
+                "FixBondLengths bond_lengths must have shape "
+                f"({self.pairs.shape[0]},), got {tuple(self.bond_lengths.shape)}"
             )
         if system_idx is None:
             sys_t = torch.zeros(
@@ -1832,8 +1835,13 @@ def build_torchsim_point_group_from_ase_batch(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
+    snap_in_place: bool = False,
 ) -> TorchSimPointGroupProjection | None:
-    """Build a batch point-group projection from ASE structures (core slice)."""
+    """Build a batch point-group projection from ASE structures (core slice).
+
+    When ``snap_in_place`` is True, each supported structure's core coordinates
+    are snapped in place onto the symmetrized positions before returning.
+    """
     from scgo.symmetry.analyze import resolve_core_bounds
     from scgo.symmetry.constraints import build_point_group_representation
     from scgo.symmetry.policy import normalize_point_group
@@ -1877,9 +1885,10 @@ def build_torchsim_point_group_from_ase_batch(
             batch_offset += n_atoms_sys
             continue
         cpu_rep, sym_pos = built
-        pos = atoms.get_positions()
-        pos[start:end] = sym_pos
-        atoms.set_positions(pos, apply_constraint=False)
+        if snap_in_place:
+            pos = atoms.get_positions()
+            pos[start:end] = sym_pos
+            atoms.set_positions(pos, apply_constraint=False)
         zs_all.append(core_zs)
         offsets.append(batch_offset + start)
         local_offsets.append(start)

@@ -63,6 +63,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+          pip check
 
       - name: Run ruff check
         run: |
@@ -191,6 +192,30 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[${{ matrix.pip-extras }}]"
+          pip check
+
+      - name: Verify installed requirements match pyproject.toml
+        env:
+          SCGO_SUITE: ${{ matrix.suite }}
+        run: |
+          python - <<'PY'
+          import importlib.metadata, os, tomllib
+          from pathlib import Path
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          suite = os.environ["SCGO_SUITE"]
+          specs = [*data["project"]["dependencies"], *data["project"]["optional-dependencies"][suite]]
+          for raw in specs:
+              req = Requirement(raw)
+              if req.marker and not req.marker.evaluate():
+                  continue
+              ver = importlib.metadata.version(req.name)
+              if not req.specifier.contains(Version(ver), prereleases=True):
+                  raise SystemExit(f"{req.name}=={ver} violates {raw!r}")
+          print(f"Verified {len(specs)} requirements for suite={suite}")
+          PY
 
       - name: Check SQLite JSON1 extension
         run: |
@@ -212,6 +237,8 @@ jobs:
           PY
 
       - name: Run fast tests
+        env:
+          SCGO_CI_REQUIRE_TORCHSIM: "1"
         run: |
           pytest tests/ -n 2 --dist loadgroup --timeout=300 -m "${{ matrix.fast_marker }}" -v --cov=scgo --cov-report=xml --cov-report=term
 
@@ -219,6 +246,7 @@ jobs:
         if: matrix.run_slow == 'true'
         env:
           SCGO_BATCH_TEST_SAMPLES: "15"
+          SCGO_CI_REQUIRE_TORCHSIM: "1"
         run: |
           pytest tests/ -m "${{ matrix.slow_marker }}" -n 2 --dist loadgroup --timeout=600 -v --cov=scgo --cov-report=xml --cov-report=term --cov-append
 

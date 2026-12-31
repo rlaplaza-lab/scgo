@@ -152,7 +152,7 @@ class ShellSwapMutation(MutationOperator):
             )
 
         can_local_relax = ctx.is_projectable(check_connectivity=False)
-        already_gathered = self.use_tags
+        already_gathered = bool(self.use_tags and np.any(pbc))
 
         for pair_idx in pair_order:
             self.last_attempt_count += 1

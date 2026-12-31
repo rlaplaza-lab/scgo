@@ -88,6 +88,7 @@ from scgo.utils.timing_report import (
 from scgo.utils.torchsim_policy import resolve_ts_torchsim_flags
 from scgo.utils.ts_runner_kwargs import (
     NebRunConfig,
+    calculator_identity_from_params,
     resolve_hessian_max_mobile,
     resolve_ts_neb_knobs,
 )
@@ -213,7 +214,12 @@ def _reposition_hop_bucket(
     n_c: int,
     n_a: int,
 ) -> int:
-    """Return 0 for short/in-range adsorbate hops, 1 for long hops."""
+    """Return 0 for in-range adsorbate hops, 1 for out-of-range hops.
+
+    For ``surface_adsorbate``, in-range means within ``[min, max] * d_ref``
+    (sub-threshold tiny hops and long hops both return 1). For other modes,
+    in-range means ``centroid_hop <= cap``.
+    """
     is_reposition = eff_target == "adsorbate_repositioning"
     is_surf_ads = neb_cfg.system_type == "surface_adsorbate"
     is_cluster_ads_any = eff_target == "any" and n_c > 0 and n_a > 0
@@ -1477,6 +1483,9 @@ def run_transition_state_search(
         neb_spring_constant=eff_spring_k,
         neb_interpolation_mic=eff_mic,
         neb_surface_cell_remap=eff_cell_remap,
+        calculator_identity=calculator_identity_from_params(
+            calculator_name, calculator_kwargs, torchsim_params
+        ),
     )
     run_context = neb_cfg.to_run_context(
         calculator_name=calculator_name,

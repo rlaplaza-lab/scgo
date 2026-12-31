@@ -950,11 +950,19 @@ def test_torchsim_native_autobatching_on_gpu() -> None:
     assert isinstance(relaxer._static_batcher, ts.BinningAutoBatcher)
     assert relaxer._optimize_batcher.max_memory_scaler is None
 
-    tiny = [bulk("Cu", "fcc", a=3.61, cubic=True).repeat((2, 2, 2))]
-    out = relaxer.relax_batch(tiny, steps=3)
-    assert len(out) == 1
-    energy, atoms = out[0]
-    assert math.isfinite(energy) and len(atoms) == len(tiny[0])
+    cell_a = bulk("Cu", "fcc", a=3.61, cubic=True).repeat((2, 2, 2))
+    cell_b = cell_a.copy()
+    cell_b.positions[0, 0] += 0.05
+    batch = [cell_a, cell_b]
+    out = relaxer.relax_batch(batch, steps=3)
+    assert len(out) == 2
+    assert relaxer._runner_kwargs["autobatcher"] is relaxer._optimize_batcher
+    assert (
+        relaxer._optimize_batcher.max_memory_scaler is not None
+        and relaxer._optimize_batcher.max_memory_scaler > 0
+    )
+    for energy, atoms in out:
+        assert math.isfinite(energy) and len(atoms) == len(cell_a)
 
 
 @pytest.mark.parametrize("steps", [10, 0])
@@ -1997,3 +2005,36 @@ def test_autobatch_oom_bisection_warning_filters_and_mace_reload_warning(
     res = ab.call_torchsim_quiet(_noisy, on_complete=captured_lines.extend)
     assert res == "quiet_ok"
     assert any(ab.MODEL_MEMORY_ESTIMATION in line for line in captured_lines)
+
+
+def test_resolve_default_model_validation_guards() -> None:
+    """resolve_default_model rejects missing fairchem/upet model names and unknown kinds."""
+    from types import SimpleNamespace
+
+    pytest.importorskip("torch")
+    from scgo.calculators.torchsim_models import resolve_default_model
+    from scgo.exceptions import SCGOValidationError
+
+    base: dict[str, Any] = {
+        "model": None,
+        "model_kind": "fairchem",
+        "device": "cpu",
+        "dtype": None,
+        "mace_model_name": "mace_mp_small",
+        "dispersion_xc": None,
+        "fairchem_model_name": None,
+        "fairchem_task_name": "omat",
+        "upet_model_name": None,
+        "upet_version": None,
+        "upet_checkpoint_path": None,
+        "upet_length_unit": "angstrom",
+        "upet_cutoff": None,
+    }
+    with pytest.raises(SCGOValidationError, match="fairchem_model_name"):
+        resolve_default_model(SimpleNamespace(**base))
+    with pytest.raises(
+        SCGOValidationError, match="upet_model_name|upet_checkpoint_path"
+    ):
+        resolve_default_model(SimpleNamespace(**{**base, "model_kind": "upet"}))
+    with pytest.raises(SCGOValidationError, match="Unsupported TorchSim model_kind"):
+        resolve_default_model(SimpleNamespace(**{**base, "model_kind": "unknown_mlip"}))

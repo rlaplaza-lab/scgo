@@ -109,9 +109,10 @@ def test_pairwise_distances_mic_policy() -> None:
         left, cell=cell, pbc=no_pbc, use_mic=True, require_any_pbc=True
     )
     assert np.allclose(cartesian[0, 1], 9.0)
-    # Without the prefilter guard, use_mic still calls ASE even if pbc is false.
+    # Even without require_any_pbc, pbc=False returns Euclidean distances.
     forced = pairwise_distances(left, cell=cell, pbc=no_pbc, use_mic=True)
-    assert forced.shape == (2, 2)
+    assert np.allclose(forced, cartesian)
+    assert forced[0, 1] == pytest.approx(9.0)
 
 
 def test_in_plane_mic_distance_sq_exact_on_skewed_2d_cells() -> None:

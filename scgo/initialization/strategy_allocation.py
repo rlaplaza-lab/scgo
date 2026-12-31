@@ -21,6 +21,7 @@ from .initialization_config import (
     EXACT_PREFACTOR,
     MULTI_ELEMENT_TEMPLATE_PENALTY,
     NON_TEMPLATE_MIN_FRACTION,
+    RANDOM_MIN_FRACTION,
     SEED_BASE_PCT,
     SEED_PREFACTOR,
     SYMMETRY_TEMPLATE_BASE_WEIGHT,
@@ -131,39 +132,25 @@ def _calculate_target_allocations(
     n_structures: int,
     n_exact: int = 0,
 ) -> dict[str, int]:
-    """Calculate target counts for each strategy based on logarithmic scaling."""
-    targets = {"template": 0, "seed": 0, "exact": 0}
-
-    if n_templates > 0:
-        template_scaling = TEMPLATE_BASE_PCT * np.log(
-            1 + n_templates * TEMPLATE_PREFACTOR
-        )
-        target_template_raw = int(n_structures * template_scaling)
-        targets["template"] = min(
-            target_template_raw,
+    """Calculate integer target counts for each strategy based on logarithmic scaling."""
+    w = _strategy_log_weights(n_templates, n_seed_combinations, n_exact)
+    return {
+        "template": min(
+            int(n_structures * w["template"]),
             n_structures,
             _max_template_slots(n_structures, n_templates),
         )
-
-    if n_seed_combinations > 0:
-        seed_scaling = SEED_BASE_PCT * np.log(1 + n_seed_combinations * SEED_PREFACTOR)
-        target_seed_raw = int(n_structures * seed_scaling)
-        targets["seed"] = min(
-            target_seed_raw,
-            2 * n_seed_combinations,
-            n_structures,
+        if n_templates > 0
+        else 0,
+        "seed": min(
+            int(n_structures * w["seed"]), 2 * n_seed_combinations, n_structures
         )
-
-    if n_exact > 0:
-        exact_scaling = EXACT_BASE_PCT * np.log(1 + n_exact * EXACT_PREFACTOR)
-        target_exact_raw = int(n_structures * exact_scaling)
-        targets["exact"] = min(
-            target_exact_raw,
-            2 * n_exact,
-            n_structures,
-        )
-
-    return targets
+        if n_seed_combinations > 0
+        else 0,
+        "exact": min(int(n_structures * w["exact"]), 2 * n_exact, n_structures)
+        if n_exact > 0
+        else 0,
+    }
 
 
 def _apportion_bounded_targets(
@@ -196,6 +183,34 @@ def _apportion_bounded_targets(
     return {k: clamped_floors[k] + added[k] for k in keys}
 
 
+def _strategy_log_weights(
+    n_templates: int,
+    n_seed_combinations: int,
+    n_exact: int = 0,
+) -> dict[str, float]:
+    """Continuous, monotone logarithmic target fractions for each structured pool."""
+    return {
+        "template": (
+            min(
+                1.0 - NON_TEMPLATE_MIN_FRACTION,
+                TEMPLATE_BASE_PCT * math.log(1.0 + n_templates * TEMPLATE_PREFACTOR),
+            )
+            if n_templates > 0
+            else 0.0
+        ),
+        "seed": (
+            SEED_BASE_PCT * math.log(1.0 + n_seed_combinations * SEED_PREFACTOR)
+            if n_seed_combinations > 0
+            else 0.0
+        ),
+        "exact": (
+            EXACT_BASE_PCT * math.log(1.0 + n_exact * EXACT_PREFACTOR)
+            if n_exact > 0
+            else 0.0
+        ),
+    }
+
+
 def _apply_guarantees(
     targets: dict[str, int],
     n_templates: int,
@@ -203,43 +218,57 @@ def _apply_guarantees(
     n_structures: int,
     n_exact: int = 0,
 ) -> dict[str, int]:
-    """Apply minimum guarantees and bound total slots via Hamilton apportionment."""
-    max_template = _max_template_slots(n_structures, n_templates)
+    """Apply monotone floors/caps and Hamilton apportionment with a random reserve."""
+    if n_structures <= 0:
+        return {"template": 0, "seed": 0, "exact": 0}
+    random_reserve = (
+        max(1, math.floor(n_structures * RANDOM_MIN_FRACTION))
+        if n_structures >= 2
+        else 0
+    )
+    structured_budget = max(0, n_structures - random_reserve)
+    max_template = min(
+        _max_template_slots(n_structures, n_templates), structured_budget
+    )
     caps = {
         "template": max_template,
-        "seed": min(2 * max(0, n_seed_combinations), max(0, n_structures)),
-        "exact": min(2 * max(0, n_exact), max(0, n_structures)),
+        "seed": min(2 * max(0, n_seed_combinations), structured_budget),
+        "exact": min(2 * max(0, n_exact), structured_budget),
     }
     floors = {
-        "template": 0,
-        "seed": 0,
-        "exact": 1 if (n_exact > 0 and n_structures > 0) else 0,
+        "template": 1 if (n_templates > 0 and max_template > 0) else 0,
+        "seed": 1 if (n_seed_combinations > 0 and caps["seed"] > 0) else 0,
+        "exact": 1 if (n_exact > 0 and caps["exact"] > 0) else 0,
     }
+    if sum(floors.values()) > structured_budget:
+        # Tiny budgets (e.g., n_structures <= 3): keep floors in priority order.
+        rem = structured_budget
+        for k in ("exact", "template", "seed"):
+            take = min(floors[k], rem)
+            floors[k] = take
+            rem -= take
 
-    full_coverage_fits = (
-        n_templates > 0
-        and n_templates <= max_template
-        and n_templates <= n_structures // 2
-        and n_structures >= n_templates + n_seed_combinations + n_exact
-    )
-    if full_coverage_fits:
-        floors["template"] = n_templates
-        floors["seed"] = n_seed_combinations
-        floors["exact"] = max(floors["exact"], n_exact)
-    else:
-        non_template_budget = n_structures - min(targets["template"], max_template)
-        seed_budget = max(0, non_template_budget - floors["exact"])
-        if n_seed_combinations > 0 and non_template_budget >= n_seed_combinations:
-            floors["seed"] = min(n_seed_combinations, seed_budget)
-
+    weights = _strategy_log_weights(n_templates, n_seed_combinations, n_exact)
     desired = {
         "template": float(
-            max(min(targets["template"], max_template), floors["template"])
+            max(
+                targets.get("template", 0),
+                n_structures * weights["template"],
+                floors["template"],
+            )
         ),
-        "seed": float(max(targets["seed"], floors["seed"])),
-        "exact": float(max(targets["exact"], floors["exact"])),
+        "seed": float(
+            max(targets.get("seed", 0), n_structures * weights["seed"], floors["seed"])
+        ),
+        "exact": float(
+            max(
+                targets.get("exact", 0),
+                n_structures * weights["exact"],
+                floors["exact"],
+            )
+        ),
     }
-    return _apportion_bounded_targets(desired, floors, caps, n_structures)
+    return _apportion_bounded_targets(desired, floors, caps, structured_budget)
 
 
 def _allocate_single_structure(
@@ -257,19 +286,14 @@ def _allocate_single_structure(
     random exploration.
     """
     n_templates = len(templates)
+    log_w = _strategy_log_weights(n_templates, n_seed_combinations, n_exact)
     weighted: list[tuple[str, float]] = []
     if n_templates > 0:
-        w_template = min(
-            1.0 - NON_TEMPLATE_MIN_FRACTION,
-            TEMPLATE_BASE_PCT * math.log(1.0 + n_templates * TEMPLATE_PREFACTOR),
-        )
-        weighted.append(("template", w_template))
+        weighted.append(("template", log_w["template"]))
     if n_seed_combinations > 0:
-        w_seed = SEED_BASE_PCT * math.log(1.0 + n_seed_combinations * SEED_PREFACTOR)
-        weighted.append(("seed+growth", w_seed))
+        weighted.append(("seed+growth", log_w["seed"]))
     if n_exact > 0:
-        w_exact = EXACT_BASE_PCT * math.log(1.0 + n_exact * EXACT_PREFACTOR)
-        weighted.append(("exact", w_exact))
+        weighted.append(("exact", log_w["exact"]))
 
     non_random_total = sum(w for _, w in weighted)
     max_non_random = 1.0 - NON_TEMPLATE_MIN_FRACTION

@@ -367,6 +367,7 @@ def find_transition_state(
         )
         if polished_prod_e is not None:
             product_energy = float(polished_prod_e)
+            result["polished_product_energy"] = product_energy
             result["product_energy"] = product_energy
         energy_already_verified = bool(
             images and images[-1].info.get("scgo_band_energy_verified")
@@ -562,10 +563,13 @@ def find_transition_state(
         if result["status"] == "success":
             log_debug_v(
                 logger,
-                "Transition state found at image %s (E=%.6f eV, barrier=%.6f eV)",
+                "Transition state found at image %s (E=%.6f eV, barrier=%.6f eV "
+                "[from lower endpoint; fwd=%.6f, rev=%.6f])",
                 format_count_of(result["ts_image_index"], len(final_images) - 1),
                 result["ts_energy"],
                 result["barrier_height"],
+                result["barrier_forward"],
+                result["barrier_reverse"],
                 verbosity=verbosity,
             )
 

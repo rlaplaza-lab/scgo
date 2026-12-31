@@ -459,7 +459,7 @@ def _trilaterate_facet_cap(
 
 
 def compute_bond_distance_params(
-    max_existing_radius: float,
+    existing_radius: float,
     avg_new_radius: float,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     min_distance_factor: float,
@@ -476,7 +476,8 @@ def compute_bond_distance_params(
     batch placement (_add_atoms_batch_mode).
 
     Args:
-        max_existing_radius: Max covalent radius among existing atoms.
+        existing_radius: Representative covalent radius for existing atoms
+            (single-atom or mean radius).
         avg_new_radius: Mean covalent radius of atoms to add.
         connectivity_factor: Connectivity threshold factor (float or dict).
         min_distance_factor: Factor for minimum separation.
@@ -488,10 +489,10 @@ def compute_bond_distance_params(
         (bond_distance, min_connectivity_dist, max_connectivity_dist)
     """
     cf = normalize_connectivity_factor(connectivity_factor)
-    base = max_existing_radius + avg_new_radius
+    base = existing_radius + avg_new_radius
     if existing_symbol is not None and new_symbol is not None:
         max_conn = pair_bond_threshold(
-            max_existing_radius,
+            existing_radius,
             avg_new_radius,
             existing_symbol,
             new_symbol,

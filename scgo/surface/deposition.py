@@ -745,19 +745,26 @@ def _compute_intrinsic_top_site_weights(
     cn = np.sum(bonded, axis=1).astype(float)
     median_cn = float(np.median(cn))
 
-    # Majority chemical element on top layer; only mark minority species as
-    # dopants when one host element holds a strict >60% majority (preventing
-    # arbitrary tie-break bias on 50/50 binaries such as h-BN, MgO, ZnO, SiC).
-    counts: dict[str, int] = {}
-    for s in top_syms:
-        counts[s] = counts.get(s, 0) + 1
-    majority_sym = max(counts, key=lambda k: counts[k])
-    if counts[majority_sym] / len(top_syms) > _DOPANT_MAJORITY_FRACTION:
+    # Explicit dopant indices (e.g., from N-doped graphite presets) work at any
+    # coverage; otherwise fall back to strict >60% majority-host detection so
+    # 50/50 binaries (h-BN, MgO, ZnO, SiC) stay unbiased.
+    explicit_dopants = slab.info.get("dopant_atom_indices")
+    if explicit_dopants is not None:
+        dopant_set = {int(i) for i in explicit_dopants}
         is_dopant = np.array(
-            [1.0 if s != majority_sym else 0.0 for s in top_syms], dtype=float
+            [1.0 if int(i) in dopant_set else 0.0 for i in top_idx], dtype=float
         )
     else:
-        is_dopant = np.zeros(n_top, dtype=float)
+        counts: dict[str, int] = {}
+        for s in top_syms:
+            counts[s] = counts.get(s, 0) + 1
+        majority_sym = max(counts, key=lambda k: counts[k])
+        if counts[majority_sym] / len(top_syms) > _DOPANT_MAJORITY_FRACTION:
+            is_dopant = np.array(
+                [1.0 if s != majority_sym else 0.0 for s in top_syms], dtype=float
+            )
+        else:
+            is_dopant = np.zeros(n_top, dtype=float)
     under_coord = np.maximum(0.0, median_cn - cn)
     return 1.0 + _UNDER_COORD_WEIGHT * under_coord + _DOPANT_WEIGHT * is_dopant
 

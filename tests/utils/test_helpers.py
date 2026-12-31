@@ -950,7 +950,8 @@ def test_perform_local_relaxation_stamps_converged_true_and_steps() -> None:
     assert np.isfinite(energy)
     assert get_tag(atoms, "relax_converged") is True
     steps = get_tag(atoms, "relaxation_steps")
-    assert isinstance(steps, int) and steps >= 0
+    assert isinstance(steps, int) and not isinstance(steps, bool) and 1 <= steps <= 30
+    assert float(get_tag(atoms, "final_fmax")) < 0.05
 
 
 def test_utils_gaps_site_counts_validation_cache_output_paths_and_dedup(

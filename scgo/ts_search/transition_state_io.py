@@ -109,7 +109,11 @@ def load_minima_by_composition(
     composition: list[str] | None = None,
     prefer_final_unique: bool = True,
 ) -> dict[str, list[tuple[float, Atoms]]]:
-    """Load minima from ``run_*/`` DBs under ``base_dir``, grouped by formula and sorted by energy."""
+    """Load minima from ``run_*/`` DBs under ``base_dir``, grouped by formula and sorted by energy.
+
+    When ``prefer_final_unique=True`` (default), strictly requires rows tagged
+    ``final_unique_minimum=True`` with no silent fallback to untagged rows.
+    """
     if not os.path.exists(base_dir):
         logger.warning("Output directory does not exist: %s", base_dir)
         return {}

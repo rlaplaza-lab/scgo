@@ -1160,7 +1160,13 @@ def _tag_final_minima_in_scoped_dbs(
     clean: bool,
     prior_db_paths: list[Path] | None = None,
 ) -> None:
-    """Tag final minima and clear superseded ``final_unique_minimum`` flags."""
+    """Tag final minima and clear superseded ``final_unique_minimum`` flags.
+
+    When ``clean=True``, only ``current_dbs`` are eligible to receive new
+    ``final_unique_minimum`` tags, while matching-composition prior DBs in
+    ``output_dir`` are still cleared so campaign-wide DB loaders (e.g.
+    ``run_ts_search``) stay synchronized with ``final_unique_minima/``.
+    """
     if prior_db_paths is not None and not clean:
         current_dbs = discover_db_files(
             output_dir,
@@ -1316,7 +1322,9 @@ def _validate_candidates_with_hessian(
         for energy, atoms in unique_candidates
     ]
     n_workers = (
-        resolve_n_jobs_for_tasks(validation_n_jobs, len(payloads))
+        resolve_n_jobs_for_tasks(
+            validation_n_jobs, len(payloads), name="validation_n_jobs"
+        )
         if check_hessian
         else 1
     )

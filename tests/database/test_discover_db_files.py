@@ -422,8 +422,6 @@ def test_readonly_wal_db_without_shm_logs_warning_on_discovery(
     import os
     import sqlite3
 
-    from scgo.database import discovery as discovery_mod
-
     if os.geteuid() == 0:
         pytest.skip("root bypasses POSIX directory write-permission checks")
 
@@ -449,11 +447,18 @@ def test_readonly_wal_db_without_shm_logs_warning_on_discovery(
 
     os.chmod(ro_dir, 0o555)
     try:
-        from scgo.metadata.db_stamp import _read_db_stamp
+        from scgo.metadata.db_stamp import clear_db_stamp_cache
 
+        clear_db_stamp_cache()
         with caplog.at_level(logging.WARNING):
-            _read_db_stamp(db_file.resolve())
-            discovery_mod._probe_db_stoichiometry_ro(db_file)
+            found = discover_db_files(
+                ro_dir,
+                pattern="*.db",
+                composition=["Pt", "Pt"],
+                require_scgo=True,
+                merge_registry=False,
+            )
+            assert found == []
     finally:
         os.chmod(ro_dir, 0o755)
 

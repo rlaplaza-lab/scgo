@@ -894,10 +894,13 @@ def test_neb_run_config_from_resolved_knobs_preserves_saddle_default_and_rejects
     assert cfg.neb_tangent_method == knobs["neb_tangent_method"]
 
     cfg_false = NebRunConfig.from_resolved_knobs(
-        knobs, require_first_order_saddle=False, neb_tangent_method="itangent"
+        knobs, require_first_order_saddle=False, neb_tangent_method="eb"
     )
     assert cfg_false.require_first_order_saddle is False
-    assert cfg_false.neb_tangent_method == "itangent"
+    assert cfg_false.neb_tangent_method == "eb"
+
+    with pytest.raises(SCGOValidationError, match="neb_tangent_method"):
+        NebRunConfig.from_resolved_knobs(knobs, neb_tangent_method="itangent")
 
     with pytest.raises(SCGOValidationError, match="Unknown NebRunConfig override"):
         NebRunConfig.from_resolved_knobs(knobs, parallel_neb_max_bands=4)

@@ -939,3 +939,102 @@ def test_get_two_candidates_exclude_pairs_honors_exclusions_and_returns_none_on_
     # Excluding all 3 unordered pairs returns None rather than defeating exclude_pairs.
     all_excl = {(10, 20), (10, 30), (20, 30)}
     assert pop.get_two_candidates(copy=False, exclude_pairs=all_excl) is None
+
+
+def test_population_real_db_pairing_history_and_extinct_filtering(
+    tmp_path: Path,
+) -> None:
+    """Real DataConnection persists pairing=1/parents so history penalty & pair dedup fire, and extinct rows are excluded."""
+    from types import SimpleNamespace
+
+    from ase.db import connect
+
+    from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
+    from scgo.database.helpers import close_data_connection, setup_database
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+    from scgo.metadata.atoms import set_tags
+
+    p0 = Atoms(
+        "Pt3",
+        positions=[[5, 5, 5], [7.6, 5, 5], [6.3, 7.2, 5]],
+        cell=[14, 14, 14],
+        pbc=False,
+    )
+    da = setup_database(tmp_path, "pair_hist.db", p0, initial_candidate=None)
+    try:
+        stored: list[Atoms] = []
+        for idx, shift in enumerate((0.0, 0.35, 0.70)):
+            cand = p0.copy()
+            cand.positions[2, 2] += shift
+            set_tags(cand, raw_score=-10.0 - 0.1 * idx, ga_eligible=True, run_id="r1")
+            da.add_unrelaxed_candidate(cand, description="init:seed")
+            da.add_relaxed_step(cand)
+            stored.append(cand)
+
+        c1, c2, c3 = stored[0], stored[1], stored[2]
+        blmin = build_blmin_from_zs([78], ratio=0.5)
+        pairing = CutAndSplicePairing(
+            Atoms(cell=p0.cell, pbc=False),
+            n_top=3,
+            blmin=blmin,
+            system_type="gas_cluster",
+            rng=np.random.default_rng(0),
+        )
+        child, desc = pairing.get_new_individual([c1, c2])
+        assert child is not None and desc.startswith("pairing:")
+        da.add_unrelaxed_candidate(child, description=desc)
+
+        pop = Population(
+            data_connection=da,
+            population_size=5,
+            comparator=SimpleNamespace(looks_like=lambda _a, _b: False),
+            rng=np.random.default_rng(0),
+            run_id="r1",
+        )
+        by_cid = {int(a.info["confid"]): a for a in pop.pop}
+        assert len(by_cid) == 3
+        assert by_cid[c1.info["confid"]].info["n_paired"] == 1
+        assert by_cid[c2.info["confid"]].info["n_paired"] == 1
+        assert by_cid[c3.info["confid"]].info["n_paired"] == 0
+        expected_pair = tuple(sorted([c1.info["confid"], c2.info["confid"]]))
+        assert expected_pair in pop.pairs
+
+        indices = list(range(len(pop.pop)))
+        fit_no_hist = pop.get_fitness(indices, with_history=False)
+        fit_with_hist = pop.get_fitness(indices, with_history=True)
+        for i, a in enumerate(pop.pop):
+            expected_factor = 1.0 / np.sqrt(1.0 + a.info["n_paired"])
+            assert fit_with_hist[i] == pytest.approx(fit_no_hist[i] * expected_factor)
+
+        # Killing c3 sets extinct=1; Population(use_extinct=True) must drop c3
+        # while keeping c1/c2 even though they lack an explicit extinct=0 tag.
+        da.kill_candidate(int(c3.info["confid"]))
+        pop_ext = Population(
+            data_connection=da,
+            population_size=5,
+            comparator=SimpleNamespace(looks_like=lambda _a, _b: False),
+            rng=np.random.default_rng(0),
+            run_id="r1",
+            use_extinct=True,
+        )
+        assert {int(a.info["confid"]) for a in pop_ext.pop} == {
+            int(c1.info["confid"]),
+            int(c2.info["confid"]),
+        }
+        with connect(tmp_path / "pair_hist.db") as raw_db:
+            assert raw_db.count("pairing=1") == 1
+    finally:
+        close_data_connection(da)
+
+
+def test_normalized_rank_quantiles_ties_and_edges() -> None:
+    """_normalized_rank_quantiles averages ties and handles empty/singleton/constant arrays."""
+    from scgo.ase_ga_patches.population import _normalized_rank_quantiles
+
+    assert _normalized_rank_quantiles([]) == []
+    assert np.allclose(_normalized_rank_quantiles([42.0]), [1.0])
+    assert np.allclose(_normalized_rank_quantiles([3.0, 3.0, 3.0]), [1.0, 1.0, 1.0])
+    assert np.allclose(
+        _normalized_rank_quantiles([1.0, 2.0, 2.0, 5.0]), [0.0, 0.5, 0.5, 1.0]
+    )
+    assert np.allclose(_normalized_rank_quantiles([1.0, 1.0, 5.0]), [0.0, 0.0, 1.0])

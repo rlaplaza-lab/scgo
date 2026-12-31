@@ -315,7 +315,7 @@ def test_initialize_ts_params_none_preserves_inherited_freeze_core() -> None:
     assert merged["ts_target_mode"] == "any"
 
 
-def test_prepare_algorithm_kwargs_preserves_niter_for_simple() -> None:
+def test_prepare_algorithm_kwargs_strips_niter_for_simple() -> None:
     from scgo.utils.run_helpers import prepare_algorithm_kwargs
 
     params = initialize_params({"calculator": "EMT"})
@@ -326,7 +326,7 @@ def test_prepare_algorithm_kwargs_preserves_niter_for_simple() -> None:
         "simple",
         system_type="gas_cluster",
     )
-    assert kw["niter"] == 3
+    assert "niter" not in kw
 
 
 # ---------------------------------------------------------------------------
@@ -420,7 +420,7 @@ def test_resolve_auto_params_uses_mobile_slab_composition_for_local_relaxation()
         n_relax_top_slab_layers=1,
     )
     mobile_slab = resolve_slab_search_partition(cfg).mobile_slab_symbols
-    assert len(mobile_slab) > 0
+    assert len(mobile_slab) == 4
 
     resolved = resolve_auto_params(
         {"niter": "auto", "population_size": "auto", "niter_local_relaxation": "auto"},
@@ -429,10 +429,8 @@ def test_resolve_auto_params_uses_mobile_slab_composition_for_local_relaxation()
         system_type="surface",
         surface_config=cfg,
     )
-    assert resolved["niter_local_relaxation"] == auto_niter_local_relaxation(
-        list(mobile_slab),
-        system_type="surface",
-    )
+    expected = auto_niter_local_relaxation(list(mobile_slab), system_type="surface")
+    assert resolved["niter_local_relaxation"] == expected == 400
     assert resolved["niter_local_relaxation"] != auto_niter_local_relaxation([])
 
 

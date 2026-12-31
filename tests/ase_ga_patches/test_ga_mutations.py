@@ -2026,8 +2026,8 @@ def test_mirror_rescue_reanchors_to_slab(
     )
     probe = MirrorMutation(**mut_kwargs)
     assert probe.mutate(full.copy()) is None
-    # Both main and rescue phases are capped to max_tries and counted.
-    assert probe.last_attempt_count <= 2 * mut_kwargs["max_tries"]
+    # Main loop is strictly capped to max_tries (rescue does not increment last_attempt_count).
+    assert probe.last_attempt_count == mut_kwargs["max_tries"]
 
     import scgo.ase_ga_patches.mutations._context as ctx_mod
 

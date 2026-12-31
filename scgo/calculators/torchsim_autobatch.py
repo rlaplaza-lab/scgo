@@ -14,6 +14,7 @@ import numpy as np
 from ase import Atoms
 
 from scgo.calculators.torch_device import as_torch_device, torch
+from scgo.exceptions import SCGOConfigurationError
 from scgo.utils.cuda import clear_oom_traceback, is_cuda_oom_error, release_gpu_memory
 from scgo.utils.logging import (
     drain_inductor_filelock_summary,
@@ -206,9 +207,10 @@ def evict_batcher_cached_states(*batchers: Any) -> None:
         for attr in ("_batched", "_first_batch", "states_iterator"):
             if hasattr(batcher, attr):
                 setattr(batcher, attr, None)
-        pending = getattr(batcher, "_pending", None)
-        if pending is not None and hasattr(pending, "clear"):
-            pending.clear()
+        for attr in ("_pending", "batched_states"):
+            buf = getattr(batcher, attr, None)
+            if buf is not None and hasattr(buf, "clear"):
+                buf.clear()
 
 
 def count_incoming_groups(system_in: Any) -> int:
@@ -229,9 +231,17 @@ def batched_state_and_group_scalers(
     cutoff: float,
 ) -> tuple[Any, list[float]] | None:
     """Convert ``system_in`` to a batched ``SimState`` and compute per-group memory metrics."""
-    from torch_sim.autobatching import (  # type: ignore[attr-defined]
-        _group_memory_scalers,
-    )
+    from scgo.utils.mlip_extras import TORCHSIM_MIN_VERSION
+
+    try:
+        from torch_sim.autobatching import (  # type: ignore[attr-defined]
+            _group_memory_scalers,
+        )
+    except ImportError as exc:
+        raise SCGOConfigurationError(
+            "TorchSim autobatching requires torch-sim-atomistic>="
+            f"{TORCHSIM_MIN_VERSION} (missing _group_memory_scalers)."
+        ) from exc
 
     if hasattr(system_in, "n_groups") and hasattr(system_in, "n_atoms"):
         batched = system_in
@@ -326,10 +336,18 @@ def calibrate_vram_with_meta(
     target_vram_fraction: float,
 ) -> tuple[float | None, int | None, float | None]:
     """Return ``(calibrated_scaler, input_clamped_groups, max_single_group_scaler)``."""
-    from torch_sim.autobatching import (  # type: ignore[attr-defined]
-        _group_system_offsets,
-        _systems_of_groups,
-    )
+    from scgo.utils.mlip_extras import TORCHSIM_MIN_VERSION
+
+    try:
+        from torch_sim.autobatching import (  # type: ignore[attr-defined]
+            _group_system_offsets,
+            _systems_of_groups,
+        )
+    except ImportError as exc:
+        raise SCGOConfigurationError(
+            "TorchSim VRAM calibration requires torch-sim-atomistic>="
+            f"{TORCHSIM_MIN_VERSION} (missing _group_system_offsets/_systems_of_groups)."
+        ) from exc
 
     resolved = batched_state_and_group_scalers(
         ts_mod,

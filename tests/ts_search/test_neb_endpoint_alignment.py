@@ -809,11 +809,23 @@ def test_idpp_priority_and_two_stage_climb_heuristics() -> None:
         is False
     )
     assert (
-        neb_uses_two_stage_climb(True, 100, initial_energies=[0.0, 0.4, 0.9, 0.2])
+        neb_uses_two_stage_climb(True, 100, initial_energies=[0.0, 0.1, 0.2, 0.05])
         is False
     )
     assert (
-        neb_uses_two_stage_climb(True, 100, initial_energies=[0.0, 0.5, 1.2, 0.2])
+        neb_uses_two_stage_climb(True, 100, initial_energies=[0.0, 0.4, 0.5, 0.2])
+        is True
+    )
+    assert (
+        neb_uses_two_stage_climb(
+            True, 100, initial_energies=[0.0, 0.4, 0.9, 0.2], min_interior_barrier=1.0
+        )
+        is False
+    )
+    assert (
+        neb_uses_two_stage_climb(
+            True, 100, initial_energies=[0.0, 0.5, 1.2, 0.2], min_interior_barrier=1.0
+        )
         is True
     )
 
@@ -1191,12 +1203,18 @@ def test_neb_interpolation_mic_boundary_wrap_and_recording(
 
 @pytest.mark.slow
 def test_find_transition_state_slab_emt_runs_with_mic(tmp_path: Path) -> None:
+    from ase.constraints import FixAtoms
+    from ase.optimize import BFGS
+
     slab, n_slab, z_top = pt_slab(size=(2, 2, 1), vacuum=6.0)
     slab.pbc = True
-    z0 = z_top + 2.3
-    a = slab.copy() + Atoms("Pt", positions=[[1.0, 1.0, z0]])
-    b = slab.copy() + Atoms("Pt", positions=[[2.0, 2.0, z0]])
-    a.calc, b.calc = EMT(), EMT()
+    z0 = z_top + 2.1
+    a = slab.copy() + Atoms("Pt", positions=[[0.0, 1.5, z0]])
+    b = slab.copy() + Atoms("Pt", positions=[[1.4, 0.8, z0]])
+    for ep in (a, b):
+        ep.set_constraint(FixAtoms(indices=list(range(n_slab))))
+        ep.calc = EMT()
+        BFGS(ep, logfile=None).run(fmax=0.05, steps=40)
     out = tmp_path / "neb_slab"
     out.mkdir(parents=True, exist_ok=True)
     res = find_transition_state(
@@ -1206,18 +1224,25 @@ def test_find_transition_state_slab_emt_runs_with_mic(tmp_path: Path) -> None:
         output_dir=str(out),
         pair_id="slab_pt",
         n_images=3,
-        fmax=0.3,
-        neb_steps=30,
+        fmax=0.2,
+        neb_steps=40,
         verbosity=0,
         neb_interpolation_mic=True,
+        align_endpoints=False,
         n_slab=n_slab,
         min_saddle_prominence=None,
-        climb=False,
+        require_first_order_saddle=False,
+        climb=True,
     )
     assert res["neb_interpolation_mic"] is True and res["n_images"] == 3
     assert res["steps_taken"] and np.isfinite(res["final_fmax"])
-    assert res["barrier_height"] is not None and res["barrier_height"] >= -1e-8
-    assert (res["status"] == "success") == bool(res["neb_converged"])
+    assert res["status"] == "success" and res["neb_converged"] is True
+    assert float(res["final_fmax"]) < 0.2
+    assert 0 < int(res["ts_image_index"]) < 4
+    assert res["barrier_height"] is not None and float(res["barrier_height"]) > 0.0
+    ts_atoms = res["transition_state"]
+    assert ts_atoms is not None and len(ts_atoms) == len(a)
+    assert np.allclose(ts_atoms.positions[:n_slab], a.positions[:n_slab], atol=1e-6)
 
 
 @pytest.mark.parametrize(

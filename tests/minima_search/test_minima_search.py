@@ -1118,14 +1118,17 @@ def test_bh_surface_gates_accept_conforming_trials(
         niter_local_relaxation=3,
         system_type="surface",
         surface_config=cfg,
-        n_slab=n_fixed,
         verbosity=0,
         rng=rng,
     )
     assert len(minima) >= 1
     ref_fixed_pos = cfg.slab.get_positions()[:n_fixed]
     for energy, st in minima:
-        assert np.isfinite(energy) and abs(energy) < 1e5
+        probe = st.copy()
+        probe.calc = EMT()
+        assert np.isfinite(energy) and energy == pytest.approx(
+            float(probe.get_potential_energy()), abs=1e-3
+        )
         assert len(st) == len(cfg.slab)
         assert np.allclose(st.get_positions()[:n_fixed], ref_fixed_pos, atol=1e-6)
 

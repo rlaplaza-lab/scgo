@@ -362,6 +362,8 @@ def make_ts_result_from_config(
     )
     res["ts_target_mode"] = neb_cfg.ts_target_mode
     res["freeze_core_geometry"] = bool(neb_cfg.freeze_core_geometry)
+    if neb_cfg.calculator_identity is not None:
+        res["calculator_identity"] = dict(neb_cfg.calculator_identity)
     return res
 
 
@@ -407,6 +409,7 @@ _PROVENANCE_KEYS = (
     "system_type",
     "ts_target_mode",
     "freeze_core_geometry",
+    "calculator_identity",
     "use_parallel_neb",
     "climb",
     "align_endpoints",
@@ -424,6 +427,7 @@ _LOAD_PROVENANCE_KEYS = (
     "system_type",
     "ts_target_mode",
     "freeze_core_geometry",
+    "calculator_identity",
     "minima_indices",
     "minima_provenance",
 )
@@ -686,6 +690,11 @@ def save_neb_result(
     """
     pair_id = _validate_safe_id(pair_id, "pair_id")
     os.makedirs(output_dir, exist_ok=True)
+    metadata_path = os.path.join(output_dir, f"neb_{pair_id}_metadata.json")
+    # Invalidate any prior metadata before overwriting XYZ geometries so an
+    # interrupted write can never pair new XYZs with stale metadata on resume.
+    with contextlib.suppress(FileNotFoundError, OSError):
+        os.unlink(metadata_path)
 
     is_success = result["status"] == "success"
     for prefix, key in (
@@ -721,7 +730,6 @@ def save_neb_result(
         }
     )
 
-    metadata_path = os.path.join(output_dir, f"neb_{pair_id}_metadata.json")
     atomic_write_json(metadata_path, metadata, tmp_prefix=".tmp_neb_")
 
     log_debug_v(
@@ -832,6 +840,7 @@ def resume_completed_pair(
     neb_climb: bool | None | _Unset = _UNSET,
     neb_tangent_method: str | None | _Unset = _UNSET,
     neb_backend: str | None = None,
+    calculator_identity: dict[str, Any] | None | _Unset = _UNSET,
 ) -> dict[str, Any] | None:
     """Load a completed pair result (or ``None``) and stamp ``system_type`` / traceability."""
     eff_system_type = (
@@ -865,6 +874,7 @@ def resume_completed_pair(
         )
     )
     eff_fmax = _pick(neb_fmax, "neb_fmax")
+    eff_calc_identity = _pick(calculator_identity, "calculator_identity")
 
     resumed = load_completed_neb_result(pair_dir, pair_id)
     if resumed is None:
@@ -872,6 +882,14 @@ def resume_completed_pair(
     saved_system_type = resumed.get("system_type")
     if saved_system_type is None or str(saved_system_type) != str(eff_system_type):
         return None
+    if eff_calc_identity is not None:
+        saved_calc_id = resumed.get("calculator_identity")
+        if saved_calc_id != eff_calc_identity:
+            logger.debug(
+                "Ignoring cached NEB result for pair %s due to calculator/model identity mismatch",
+                pair_id,
+            )
+            return None
     if eff_fmax is not None:
         saved_fmax = _finite_float_or_none(resumed.get("fmax"))
         if (

@@ -7,6 +7,8 @@ CPU slow job selects ``slow and not benchmark`` (and therefore these tests).
 
 from __future__ import annotations
 
+import math
+
 import pytest
 from ase.calculators.emt import EMT
 
@@ -32,7 +34,13 @@ def test_algorithm_database_integration(tmp_path, pt3_atoms, rng):
         rng=rng,
     )
     assert len(bh_minima) >= 1
-    assert all(len(a) == 3 and abs(e) < 1e5 for e, a in bh_minima)
+    for e, a in bh_minima:
+        probe = a.copy()
+        probe.calc = EMT()
+        assert len(a) == 3
+        assert math.isfinite(e) and e == pytest.approx(
+            float(probe.get_potential_energy()), abs=1e-3
+        )
     db_bh = tmp_path / "bh_test" / "bh_go.db"
     assert db_bh.exists()
 
@@ -51,7 +59,13 @@ def test_algorithm_database_integration(tmp_path, pt3_atoms, rng):
         rng=rng,
     )
     assert len(ga_minima) >= 1
-    assert all(len(a) == 3 and abs(e) < 1e5 for e, a in ga_minima)
+    for e, a in ga_minima:
+        probe = a.copy()
+        probe.calc = EMT()
+        assert len(a) == 3
+        assert math.isfinite(e) and e == pytest.approx(
+            float(probe.get_potential_energy()), abs=1e-3
+        )
     db_ga = tmp_path / "ga_test" / "ga_go.db"
     assert db_ga.exists()
 

@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "ase>=3.30.0",
-    "ase-ga>=0.1.0",
+    "ase-ga>=0.1.0,<2",
     "libmolsymm>=3.3.0",
     "numpy>=2.2,<2.5",
     "packaging>=23.0",
@@ -172,6 +172,7 @@ ignore_names = [
     "mace_off_small",
     "min_inputs",
     "optimizer_params",
+    "pytest_collection_modifyitems",
     "pytest_runtest_setup",
     "pytestmark",
 ]

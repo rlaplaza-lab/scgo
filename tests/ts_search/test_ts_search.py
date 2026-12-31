@@ -1327,10 +1327,17 @@ def test_find_ts_mace_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         use_torchsim=False,
         verbosity=0,
     )
+    from tests.constants import MLIP_BARRIER_EV
+    from tests.helpers import assert_ts_result_valid
+
     assert result["use_torchsim"] is False
-    assert result["status"] == "success"
-    assert result["n_imaginary_modes"] == 1
-    assert result["neb_converged"] is True
+    assert_ts_result_valid(
+        result,
+        barrier_range=MLIP_BARRIER_EV,
+        require_saddle_verified=True,
+        expected_n_atoms=4,
+        max_fmax=0.1,
+    )
 
 
 @pytest.mark.slow
@@ -1373,11 +1380,16 @@ def test_find_ts_mace_gpu_torchsim(tmp_path: Path) -> None:
         relaxer=relaxer,
         verbosity=0,
     )
+    from tests.constants import MLIP_BARRIER_EV
+    from tests.helpers import assert_ts_result_valid
+
     assert result["use_torchsim"] is True
-    assert result["status"] == "success"
-    assert result["neb_converged"] is True
-    assert result["barrier_height"] is not None and np.isfinite(
-        result["barrier_height"]
+    assert_ts_result_valid(
+        result,
+        barrier_range=MLIP_BARRIER_EV,
+        require_saddle_verified=True,
+        expected_n_atoms=4,
+        max_fmax=0.2,
     )
     assert result.get("force_calls", 0) > 0
 
@@ -3108,11 +3120,7 @@ def test_find_transition_state_system_type_none_preserves_mechanism_classificati
         neb_max_spurious_barrier=None,
     )
     assert seen_system_types == [None]
-    assert res["ts_mechanism"] in {
-        "adsorbate_repositioning",
-        "core_rearrangement",
-        "coupled",
-    }
+    assert res["ts_mechanism"] == "adsorbate_repositioning"
 
 
 def test_find_transition_state_direct_freeze_core_polishes_and_handles_force_errors(

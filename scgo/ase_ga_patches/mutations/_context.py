@@ -73,6 +73,7 @@ class _MutationContext:
     parent_pos: np.ndarray = field(
         default_factory=lambda: np.empty((0, 3), dtype=float)
     )
+    parent_mobile_template: Atoms | None = None
     _parent_connected: bool | None = None
     _projectable_cache: dict[bool, bool] = field(default_factory=dict)
     _req_matrix_cache: np.ndarray | None = None
@@ -96,6 +97,10 @@ class _MutationContext:
         )
         blmin = operator.blmin
         test_slab = bool(operator.test_dist_to_slab)
+        tmpl = parent_mobile.copy()
+        tmpl.calc = None
+        tmpl.set_constraint()
+        tmpl.arrays.pop("forces", None)
         return cls(
             operator=operator,
             slab=slab,
@@ -117,6 +122,27 @@ class _MutationContext:
             cell=parent_mobile.get_cell(),
             pbc=parent_mobile.get_pbc(),
             parent_pos=parent_mobile.get_positions(),
+            parent_mobile_template=tmpl,
+        )
+
+    def build_mobile(self, pos: np.ndarray, *, tags: np.ndarray | None = None) -> Atoms:
+        """Clone parent mobile template with new positions, preserving per-atom arrays."""
+        if self.parent_mobile_template is not None and len(
+            self.parent_mobile_template
+        ) == len(pos):
+            out = self.parent_mobile_template.copy()
+            out.set_positions(pos, apply_constraint=False)
+            out.set_cell(self.cell, scale_atoms=False)
+            out.set_pbc(self.pbc)
+            if tags is not None:
+                out.set_tags(tags)
+            return out
+        return Atoms(
+            self.num,
+            positions=pos,
+            cell=self.cell,
+            pbc=self.pbc,
+            tags=self.tags if tags is None else tags,
         )
 
     def req_matrix(self) -> np.ndarray:
@@ -249,9 +275,7 @@ class _MutationContext:
             pos, already_gathered=already_gathered
         ) or not self.preserves_connectivity_pos(pos):
             return None
-        return Atoms(
-            self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
-        )
+        return self.build_mobile(pos)
 
     def lift_clear_of_slab(
         self,
@@ -408,15 +432,7 @@ class _MutationContext:
         """Accept ``pos`` if clash-free, or lift off the slab when ``can_lift``."""
         status = self.classify_pos(pos, already_gathered=already_gathered)
         if status == "accepted":
-            return self.assemble_offspring(
-                Atoms(
-                    numbers=self.num,
-                    positions=pos,
-                    cell=self.cell,
-                    pbc=self.pbc,
-                    tags=self.tags,
-                )
-            )
+            return self.assemble_offspring(self.build_mobile(pos))
         if status == "slab_clash" and can_lift:
             return self.try_with_slab_lift(
                 pos, movable_mask=movable_mask, already_gathered=already_gathered
@@ -591,7 +607,7 @@ def _try_swap_with_local_relief(
     """Accept a swapped geometry, running one bounded local relief pass on clash."""
     if not ctx.mobile_clashes_pos(pos, already_gathered=already_gathered):
         if ctx.preserves_connectivity_pos(pos):
-            return Atoms(numbers=num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
+            return ctx.build_mobile(pos, tags=orig_tags)
         return None
     if not can_local_relax:
         return None

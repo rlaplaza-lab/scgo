@@ -139,20 +139,22 @@ def _load_db_candidates(
     db_file: str,
     *,
     clone: bool = True,
+    require_final: bool = True,
 ) -> tuple[float, list[CandidateEntry]]:
-    """Load candidates from a database with ``(abspath, mtime_ns, size)`` caching."""
+    """Load candidates from a database with ``(abspath, mtime_ns, size, require_final)`` caching."""
     stat_sig = _safe_file_stat(db_file)
     if stat_sig is None:
         return 0.0, []
 
     mtime_ns, file_size = stat_sig
     abs_path = os.path.abspath(db_file)
-    cache_key = (abs_path, mtime_ns, file_size)
+    req_final = bool(require_final)
+    cache_key = (abs_path, mtime_ns, file_size, req_final)
 
     cached: list[CandidateEntry] = get_global_cache().get_or_compute(
         "db_candidates",
         cache_key,
-        lambda: _load_candidates_from_file(db_file, require_final=True),
+        lambda: _load_candidates_from_file(db_file, require_final=req_final),
     )
     if not clone:
         return mtime_ns / 1e9, cached

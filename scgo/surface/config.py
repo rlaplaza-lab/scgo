@@ -216,6 +216,7 @@ class SurfaceSystemConfig:
             else 0.0
         )
         vacuum_gap = cell_height - slab_thickness
+        per_side_vacuum = 0.5 * vacuum_gap
         if self.adsorption_height_max is not None:
             ads_h = float(self.adsorption_height_max)
             ads_h_label = "adsorption_height_max"
@@ -225,25 +226,28 @@ class SurfaceSystemConfig:
         else:
             ads_h = 0.0
             ads_h_label = ""
-        effective_vacuum_gap = vacuum_gap - ads_h
-        if vacuum_gap < _MIN_RECOMMENDED_VACUUM_GAP_A:
+        effective_side_clearance = per_side_vacuum - ads_h
+        if per_side_vacuum < _MIN_RECOMMENDED_VACUUM_GAP_A:
             logger.warning(
-                "Slab vacuum gap along axis %d (%.2f Å; cell=%.2f Å, slab=%.2f Å) "
-                "might be too small to prevent periodic interaction across the gap",
+                "Slab per-side vacuum along axis %d (%.2f Å per side / %.2f Å total; "
+                "cell=%.2f Å, slab=%.2f Å) might be too small to prevent periodic "
+                "interaction across the gap",
                 self.surface_normal_axis,
+                per_side_vacuum,
                 vacuum_gap,
                 cell_height,
                 slab_thickness,
             )
-        elif ads_h > 0.0 and effective_vacuum_gap < _MIN_RECOMMENDED_VACUUM_GAP_A:
+        elif ads_h > 0.0 and effective_side_clearance < _MIN_RECOMMENDED_VACUUM_GAP_A:
             logger.warning(
-                "Remaining vacuum clearance along axis %d above %s=%.2f Å "
-                "is %.2f Å (excluding cluster/adsorbate height; cell=%.2f Å, slab=%.2f Å); "
+                "Remaining per-side vacuum clearance along axis %d above %s=%.2f Å "
+                "is %.2f Å (%.2f Å total; cell=%.2f Å, slab=%.2f Å); "
                 "deposited clusters or adsorbates may crowd the periodic cell boundary.",
                 self.surface_normal_axis,
                 ads_h_label,
                 ads_h,
-                effective_vacuum_gap,
+                effective_side_clearance,
+                vacuum_gap - ads_h,
                 cell_height,
                 slab_thickness,
             )

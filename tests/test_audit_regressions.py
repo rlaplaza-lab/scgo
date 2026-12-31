@@ -317,14 +317,14 @@ def test_filter_unique_minima_blocks_only_and_empty_active_atom_count() -> None:
     )
     assert len(unique) == 2
 
-    # 1-atom zero-weight block must report 0 active atoms (not inflate to n_atoms=20).
+    # 1-atom zero-weight block is rejected by validate_block_weights_have_active_pairs.
     single_block = ComparatorBlocks(
         blocks=(ComparatorBlock(role="deposit", indices=(0,)),)
     )
-    cmp_zero = PureInteratomicDistanceComparator(
-        n_top=None, blocks=single_block, component_weights={"deposit": 0.0}
-    )
-    assert cmp_zero.active_atom_count(20) == 0
+    with pytest.raises(SCGOValidationError, match="weight > 0"):
+        PureInteratomicDistanceComparator(
+            n_top=None, blocks=single_block, component_weights={"deposit": 0.0}
+        )
 
 
 def test_in_plane_mic_distance_sq_degenerate_1d_and_collinear_cells() -> None:
@@ -653,3 +653,422 @@ def test_run_go_rejects_invalid_cluster_adsorbate_config(tmp_path: Path) -> None
             output_dir=tmp_path,
             verbosity=0,
         )
+
+
+def test_ensure_torchsim_version_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scgo.exceptions import SCGOConfigurationError
+    from scgo.utils import mlip_extras as me
+
+    monkeypatch.setattr(me, "package_version_at_least", lambda _d, _m: False)
+    monkeypatch.setattr(me.importlib.metadata, "version", lambda _d: "0.6.1")
+    fake_real = SimpleNamespace(
+        __file__="/fake/torch_sim/__init__.py", __version__="0.6.1"
+    )
+    monkeypatch.setitem(me.sys.modules, "torch_sim", fake_real)
+    with pytest.raises(SCGOConfigurationError, match="0.7.0"):
+        me.ensure_torchsim_version("0.7.0")
+    monkeypatch.setattr(me, "package_version_at_least", lambda _d, _m: True)
+    me.ensure_torchsim_version("0.7.0")
+
+
+def test_evict_batcher_cached_states_and_torchsim_constraints() -> None:
+    from scgo.calculators.torchsim_autobatch import evict_batcher_cached_states
+    from scgo.calculators.torchsim_constraints import (
+        TorchSimFixBondLengths,
+        build_torchsim_point_group_from_ase_batch,
+    )
+
+    in_flight = SimpleNamespace(
+        _batched="buf", _first_batch="first", states_iterator="it", _pending=["a"]
+    )
+    binning = SimpleNamespace(batched_states=[["s0"]])
+    evict_batcher_cached_states(in_flight, binning, None, False)
+    assert in_flight._batched is None and in_flight._pending == []
+    assert binning.batched_states == []
+
+    with pytest.raises(SCGOValidationError, match="bond_lengths"):
+        TorchSimFixBondLengths(torch.tensor([[0, 1]]), torch.tensor(1.5))
+    with pytest.raises(SCGOValidationError, match="bond_lengths"):
+        TorchSimFixBondLengths(torch.tensor([[0, 1]]), torch.tensor([[1.5, 2.0]]))
+
+    # Slightly perturbed regular tetrahedron (Td) so symmetry snapping changes positions.
+    td = Atoms(
+        "Pt4",
+        positions=[
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.02],
+        ],
+    )
+    orig = td.get_positions().copy()
+    assert build_torchsim_point_group_from_ase_batch([td], "Td", tol=0.5) is not None
+    assert np.allclose(td.get_positions(), orig)
+    td_snap = td.copy()
+    assert (
+        build_torchsim_point_group_from_ase_batch(
+            [td_snap], "Td", tol=0.5, snap_in_place=True
+        )
+        is not None
+    )
+    assert not np.allclose(td_snap.get_positions(), orig)
+
+
+def test_geometry_math_tilted_degenerate_and_template_boost() -> None:
+    from scgo.initialization.initialization_config import (
+        TEMPLATE_DIVERSITY_BOOST_FACTOR,
+    )
+    from scgo.initialization.strategy_allocation import _calculate_template_weight
+    from scgo.utils import geometry_math as gm
+
+    rare = _calculate_template_weight("octahedron", 1, {"octahedron": 1, "cube": 9}, 10)
+    common = _calculate_template_weight(
+        "octahedron", 1, {"octahedron": 9, "cube": 1}, 10
+    )
+    assert rare - common == pytest.approx(TEMPLATE_DIVERSITY_BOOST_FACTOR * 0.8)
+    assert {"kabsch_proper_and_improper", "WRAP_EPS", "wrap_fractional_coords"} <= set(
+        gm.__all__
+    )
+
+    theta = np.deg2rad(30.0)
+    rot_y = np.array(
+        [
+            [np.cos(theta), 0.0, np.sin(theta)],
+            [0.0, 1.0, 0.0],
+            [-np.sin(theta), 0.0, np.cos(theta)],
+        ]
+    )
+    cell0 = np.diag([10.0, 10.0, 20.0])
+    pos0 = np.array([[1.0, 2.0, 5.0], [3.0, 2.0, 5.0]])
+    d_sq = gm.in_plane_mic_distance_sq(
+        pos0 @ rot_y.T, pos0 @ rot_y.T, cell=cell0 @ rot_y.T, pbc=[True, True, False]
+    )
+    assert d_sq[0, 1] == pytest.approx(4.0, abs=1e-9)
+
+    collinear = np.array([[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 10.0]])
+    _, d2 = gm.find_mic_fast(
+        np.array([[6.0, 0.0, 0.0]]), collinear, [True, True, False]
+    )
+    assert d2[0] == pytest.approx(1.0)
+    coplanar = np.array([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [5.0, 5.0, 0.0]])
+    _, d3 = gm.find_mic_fast(np.array([[6.0, 6.0, 0.0]]), coplanar, [True, True, True])
+    assert d3[0] == pytest.approx(np.sqrt(2.0))
+    tilted = np.array([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [4.0, 3.0, 10.0]])
+    _, df = gm.find_mic_fast(np.array([[4.5, 0.0, 5.0]]), tilted, [True, True, False])
+    assert df[0] == pytest.approx(np.hypot(0.5, 5.0))
+
+
+def test_mirror_centering_array_preservation_and_frozen_core_restore() -> None:
+    from ase.constraints import FixAtoms
+
+    from scgo.algorithms.search_context import _restore_frozen_core_frame
+    from scgo.ase_ga_patches.mutations.breathing import BreathingMutation
+    from scgo.ase_ga_patches.mutations.mirror import MirrorMutation
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+
+    parent = Atoms(
+        "Pt3OH",
+        positions=[
+            [1.0, 1.0, 1.0],
+            [3.6, 1.0, 1.0],
+            [2.3, 3.2, 1.0],
+            [2.3, 1.8, 3.0],
+            [2.3, 1.8, 3.96],
+        ],
+        cell=[16.0, 16.0, 16.0],
+        pbc=False,
+        tags=[0, 0, 0, 1, 1],
+    )
+    magmoms = np.array([1.1, 1.2, 1.3, 0.4, 0.1])
+    charges = np.array([0.2, -0.1, 0.0, -0.5, 0.4])
+    parent.set_initial_magnetic_moments(magmoms)
+    parent.set_initial_charges(charges)
+    blmin = build_blmin_from_zs([1, 8, 78], ratio=0.5)
+
+    child = MirrorMutation(
+        blmin,
+        n_top=5,
+        system_type="gas_cluster_adsorbate",
+        use_tags=True,
+        target_tags=[0],
+        rng=np.random.default_rng(0),
+    ).mutate(parent)
+    assert child is not None
+    assert np.allclose(np.mean(child.positions, axis=0), [8.0, 8.0, 8.0], atol=2.5)
+    assert np.allclose(child.get_initial_magnetic_moments(), magmoms)
+    assert np.allclose(child.get_initial_charges(), charges)
+
+    bchild = BreathingMutation(
+        blmin, n_top=5, system_type="gas_cluster", rng=np.random.default_rng(1)
+    ).mutate(parent)
+    assert bchild is not None
+    assert np.allclose(bchild.get_initial_magnetic_moments(), magmoms)
+
+    ref = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    atoms = Atoms("Pt2H", positions=[[5.0, 5.0, 5.0], [7.5, 5.0, 5.0], [6.2, 5.0, 7.0]])
+    atoms.set_constraint(FixAtoms(indices=[0, 1]))
+    _restore_frozen_core_frame(
+        atoms, n_slab=0, reference_core_positions=ref, surface_mode=False
+    )
+    assert np.allclose(atoms.positions[:2], ref)
+    assert np.allclose(atoms.positions[2], [1.2, 0.0, 2.0])
+
+
+def test_neb_resume_calculator_identity_and_misc_utils_and_surface(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import os
+
+    from ase.build import fcc111
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixBondLengths
+
+    import scgo
+    from scgo.algorithms.basinhopping_go import bh_go
+    from scgo.ase_ga_patches._slab_clash import SlabClashChecker
+    from scgo.ase_ga_patches.mutations.rattle import RattleMutation
+    from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+    from scgo.cluster_adsorbate.relax import relax_metal_cluster_with_adsorbate
+    from scgo.database.helpers import extract_minima_from_database_file
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+    from scgo.param_presets import get_default_params
+    from scgo.runner_params import _run_campaign_loop, format_completion_details
+    from scgo.surface.config import SurfaceSystemConfig
+    from scgo.surface.deposition import _build_slab_deposition_context
+    from scgo.surface.presets import make_n_doped_graphite_surface_config
+    from scgo.ts_search.neb_checkpoint import resume_completed_pair, save_neb_result
+    from scgo.utils.cache import BoundedLRUCache
+    from scgo.utils.comparators import (
+        ComparatorBlock,
+        ComparatorBlocks,
+        validate_block_weights_have_active_pairs,
+    )
+    from scgo.utils.geometric_prefilter import fails_fast_geometric_prefilter
+    from scgo.utils.helpers import finite_float_or_none
+    from scgo.utils.parallel_workers import resolve_n_jobs_to_workers
+    from scgo.utils.run_helpers import log_configuration, prepare_algorithm_kwargs
+    from scgo.utils.ts_runner_kwargs import (
+        NebRunConfig,
+        calculator_identity_from_params,
+        resolve_ts_neb_knobs,
+    )
+
+    # NEB resume rejects calculator identity mismatch.
+    h2 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=[10, 10, 10])
+    minima = [(-1.0, h2.copy()), (-1.0, h2.copy())]
+    id_a = calculator_identity_from_params("MACE", {"model_name": "small"})
+    id_b = calculator_identity_from_params("MACE", {"model_name": "large"})
+    knobs = resolve_ts_neb_knobs(
+        "gas_cluster", {"neb_n_images": 5, "neb_spring_constant": 0.1, "neb_steps": 50}
+    )
+    cfg_a = NebRunConfig.from_resolved_knobs(
+        knobs, require_first_order_saddle=False, calculator_identity=id_a
+    )
+    cfg_b = NebRunConfig.from_resolved_knobs(
+        knobs, require_first_order_saddle=False, calculator_identity=id_b
+    )
+    res: dict[str, Any] = {
+        "pair_id": "0_1",
+        "status": "success",
+        "neb_converged": True,
+        "system_type": "gas_cluster",
+        "n_images": 5,
+        "spring_constant": 0.1,
+        "fmax": cfg_a.neb_fmax,
+        "neb_steps": 50,
+        "interpolation_method": cfg_a.neb_interpolation_method,
+        "climb": cfg_a.neb_climb,
+        "align_endpoints": cfg_a.neb_align_endpoints,
+        "perturb_sigma": cfg_a.neb_perturb_sigma,
+        "neb_interpolation_mic": cfg_a.neb_interpolation_mic,
+        "neb_tangent_method": cfg_a.neb_tangent_method,
+        "ts_target_mode": cfg_a.ts_target_mode,
+        "freeze_core_geometry": False,
+        "calculator_identity": id_a,
+        "reactant_energy": -1.0,
+        "product_energy": -1.0,
+        "ts_energy": -0.5,
+        "barrier_height": 0.5,
+        "ts_image_index": 2,
+        "use_torchsim": False,
+        "reactant_structure": h2.copy(),
+        "product_structure": h2.copy(),
+        "transition_state": h2.copy(),
+        "minima_indices": [0, 1],
+        "minima_provenance": [{"energy": -1.0}, {"energy": -1.0}],
+    }
+    neb_dir = tmp_path / "neb_id"
+    save_neb_result(res, str(neb_dir), "0_1")
+    assert (
+        resume_completed_pair(neb_dir, "0_1", minima, 0, 1, neb_cfg=cfg_a) is not None
+    )
+    assert resume_completed_pair(neb_dir, "0_1", minima, 0, 1, neb_cfg=cfg_b) is None
+
+    # finite_float_or_none, RLock cache, knob name, small-float log, simple niter, 1-atom zero weight.
+    assert finite_float_or_none("bad") is None and finite_float_or_none(True) is None
+    assert finite_float_or_none("1.5") == pytest.approx(1.5)
+    lru: BoundedLRUCache[str, int] = BoundedLRUCache(maxsize=4)
+    lru.put("keep", 1)
+    lru.put("drop", 2)
+    lru.delete_matching(lambda k: (len(lru) > 0) and k == "drop")
+    assert lru.snapshot() == {"keep": 1}
+    with pytest.raises(SCGOValidationError, match="validation_n_jobs"):
+        resolve_n_jobs_to_workers(0, name="validation_n_jobs")
+
+    params: dict[str, Any] = dict(get_default_params())
+    with caplog.at_level(logging.INFO, logger="scgo.utils.run_helpers"):
+        log_configuration(
+            params, "bh", "Pt2", 2, {"temperature": 1e-9, "fmax": 1e-7}, verbosity=1
+        )
+    joined = "\n".join(r.getMessage() for r in caplog.records)
+    assert "1e-09" in joined and "1e-07" in joined and "0.000000" not in joined
+    kw = prepare_algorithm_kwargs(
+        {"niter": 1, "fmax": 0.05},
+        params,
+        chosen_go="simple",
+        system_type="gas_cluster",
+        composition=["Pt", "Pt"],
+    )
+    assert "niter" not in kw
+    with pytest.raises(SCGOValidationError, match="weight > 0"):
+        validate_block_weights_have_active_pairs(
+            ComparatorBlocks((ComparatorBlock("deposit", (0,)),)), lambda _r: 0.0, 1.0
+        )
+
+    # Cluster-adsorbate relax None validation status + auto rigid fragment.
+    core = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    oh = Atoms("OH", positions=[[0, 0, 0], [0, 0, 0.97]])
+    pre = Atoms("OH", positions=[[1.25, 0, 2.0], [1.25, 0, 2.97]])
+    relaxed, info = relax_metal_cluster_with_adsorbate(
+        core,
+        EMT(),
+        oh,
+        config=ClusterAdsorbateConfig(validate_combined_structure=False),
+        freeze_fragment_internal_geometry=True,
+        steps=2,
+        preplaced=pre,
+    )
+    assert info["structure_ok_initial"] is None and info["structure_ok_final"] is None
+    assert any(isinstance(c, FixBondLengths) for c in relaxed.constraints)
+
+    # High-coverage N-doped graphite + per-side vacuum warning.
+    cfg_nd = make_n_doped_graphite_surface_config(
+        slab_layers=2, slab_repeat_xy=2, n_dopants=4, seed=0
+    )
+    ctx_nd = _build_slab_deposition_context(cfg_nd.slab, axis=2, config=cfg_nd)
+    assert np.max(ctx_nd.defect_weights) > np.min(ctx_nd.defect_weights)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="scgo.surface.config"):
+        SurfaceSystemConfig(
+            slab=fcc111("Pt", size=(2, 2, 2), vacuum=4.0, orthogonal=True)
+        )
+    assert any("per-side vacuum" in r.getMessage() for r in caplog.records)
+
+    # Campaign fail_fast + failed= log + SCGO_SKIP_PYTORCH_CONFIG.
+    failed: list[str] = []
+    out: dict[str, list[int]] = _run_campaign_loop(
+        ["ok", "boom"],
+        key_fn=lambda _i, x: x,
+        step_fn=lambda _i, x, _k: (
+            (_ for _ in ()).throw(ValueError("bad")) if x == "boom" else [1]
+        ),
+        empty_factory=list,
+        campaign_name="test_campaign",
+        verbosity=1,
+        campaign_logger=logging.getLogger("test_campaign"),
+        failed_keys=failed,
+    )
+    assert out == {"ok": [1], "boom": []} and failed == ["boom"]
+    assert "failed=1" in format_completion_details(compositions=2, failed=1)
+    with pytest.raises(ValueError, match="bad"):
+        _run_campaign_loop(
+            ["boom"],
+            key_fn=lambda _i, x: x,
+            step_fn=lambda _i, _x, _k: (_ for _ in ()).throw(ValueError("bad")),
+            empty_factory=list,
+            campaign_name="test_campaign",
+            verbosity=1,
+            campaign_logger=logging.getLogger("test_campaign"),
+            fail_fast=True,
+        )
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("SCGO_SKIP_PYTORCH_CONFIG", "1")
+    scgo.configure()
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+    monkeypatch.delenv("SCGO_SKIP_PYTORCH_CONFIG")
+    scgo.configure()
+    assert os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
+
+    # DB expression index default True + warning on untagged relaxed DB.
+    pt2 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[12, 12, 12])
+    pt2.calc = EMT()
+    bh_dir = tmp_path / "bh_idx"
+    bh_go(
+        pt2,
+        output_dir=str(bh_dir),
+        niter=1,
+        niter_local_relaxation=2,
+        verbosity=0,
+        rng=np.random.default_rng(0),
+    )
+    with contextlib.closing(sqlite3.connect(str(bh_dir / "bh_go.db"))) as conn:
+        idx_names = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert "idx_systems_final_unique_json" in idx_names
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="scgo.database.helpers"):
+        assert (
+            extract_minima_from_database_file(
+                bh_dir / "bh_go.db", run_id="r1", require_final=True
+            )
+            == []
+        )
+    assert any(
+        "none tagged final_unique_minimum=True" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # Strongly sheared 2D cell clash checker + surface_normal_axis=0 GA mutation.
+    cell = np.array([[5.0, 0.0, 0.0], [15.0, 4.0, 0.0], [0.0, 0.0, 20.0]])
+    slab = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=cell, pbc=[True, True, False])
+    blmin = build_blmin_from_zs([78], ratio=0.7)
+    assert SlabClashChecker(
+        slab.get_atomic_numbers(),
+        slab.get_positions(),
+        np.asarray(slab.cell, dtype=float),
+        np.asarray(slab.pbc, dtype=bool),
+        blmin,
+    ).is_too_close(np.array([78]), np.array([[0.5, 4.0, 5.0]]))
+    both = slab + Atoms(
+        "Pt", positions=[[0.5, 4.0, 5.0]], cell=cell, pbc=[True, True, False]
+    )
+    assert fails_fast_geometric_prefilter(both, blmin, n_slab=1, use_mic=True)
+
+    slab_z = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    perm = [2, 0, 1]
+    slab_x = slab_z.copy()
+    slab_x.set_cell(np.asarray(slab_z.cell)[np.ix_(perm, perm)], scale_atoms=False)
+    slab_x.set_positions(slab_z.positions[:, perm])
+    slab_x.set_pbc((False, True, True))
+    x_top = float(np.max(slab_x.positions[:, 0]))
+    y_c, z_c = np.mean(slab_x.positions[:, 1:], axis=0)
+    mob = Atoms(
+        "Pt2",
+        positions=[[x_top + 2.3, y_c, z_c], [x_top + 2.3, y_c + 2.6, z_c]],
+        cell=slab_x.cell,
+        pbc=slab_x.pbc,
+    )
+    mut = RattleMutation(
+        blmin,
+        n_top=2,
+        system_type="surface_cluster",
+        surface_normal_axis=0,
+        rng=np.random.default_rng(0),
+    ).mutate(slab_x + mob)
+    assert mut is not None
+    assert np.allclose(mut.positions[: len(slab_x)], slab_x.positions)
+    assert float(np.min(mut.positions[len(slab_x) :, 0])) > x_top

@@ -153,7 +153,7 @@ def resolve_n_jobs(n_jobs: int | None, name: str = "n_jobs") -> int:
     return int(n_jobs)
 
 
-def resolve_n_jobs_to_workers(n_jobs: int | None) -> int:
+def resolve_n_jobs_to_workers(n_jobs: int | None, *, name: str = "n_jobs") -> int:
     """Map batch-parallel ``n_jobs`` to a concrete worker count (``>= 1``).
 
     Semantics match :func:`~scgo.initialization.create_initial_cluster_batch`:
@@ -168,7 +168,7 @@ def resolve_n_jobs_to_workers(n_jobs: int | None) -> int:
         SCGOValidationError: If ``n_jobs`` is not ``None``, ``-1``, ``-2``, or
             ``>= 1``.
     """
-    resolved = resolve_n_jobs(n_jobs)
+    resolved = resolve_n_jobs(n_jobs, name)
     cpu = _available_cpu_count()
     if resolved == -1:
         return cpu
@@ -193,7 +193,9 @@ def inherit_n_jobs(stage_value: int | None, top_level_value: int | None) -> int 
     return stage_value if stage_value is not None else top_level_value
 
 
-def resolve_n_jobs_for_tasks(n_jobs: int | None, n_tasks: int) -> int:
+def resolve_n_jobs_for_tasks(
+    n_jobs: int | None, n_tasks: int, *, name: str = "n_jobs"
+) -> int:
     """Resolve ``n_jobs`` to a worker count for ``n_tasks`` queued tasks.
 
     Wraps :func:`resolve_n_jobs_to_workers` with the cap every pool owner needs:
@@ -202,6 +204,7 @@ def resolve_n_jobs_for_tasks(n_jobs: int | None, n_tasks: int) -> int:
     Args:
         n_jobs: Parallelism setting (``None`` uses ``DEFAULT_N_JOBS``).
         n_tasks: Number of tasks about to be dispatched.
+        name: Parameter name reported in validation errors.
 
     Returns:
         Worker count in ``[1, max(1, n_tasks)]``.
@@ -210,4 +213,4 @@ def resolve_n_jobs_for_tasks(n_jobs: int | None, n_tasks: int) -> int:
         SCGOValidationError: If ``n_jobs`` is not ``None``, ``-1``, ``-2``, or
             ``>= 1``.
     """
-    return max(1, min(resolve_n_jobs_to_workers(n_jobs), max(1, n_tasks)))
+    return max(1, min(resolve_n_jobs_to_workers(n_jobs, name=name), max(1, n_tasks)))

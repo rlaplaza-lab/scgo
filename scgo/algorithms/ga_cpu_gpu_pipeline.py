@@ -101,16 +101,29 @@ class GpuRelaxWorker:
                 self._cond.wait()
             return self._results.popleft()
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout: float | None = 30.0) -> None:
+        dropped = 0
         with self._cond:
             thread = self._thread
             if thread is None:
                 return
+            dropped = sum(1 for j in self._jobs if j is not self._STOP)
             self._jobs.clear()
             if not self._dead and thread.is_alive():
                 self._jobs.append(self._STOP)
                 self._cond.notify_all()
-        thread.join()
+        if dropped > 0:
+            logger.warning(
+                "GpuRelaxWorker.shutdown dropped %d queued relaxation job(s).",
+                dropped,
+            )
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            logger.warning(
+                "GpuRelaxWorker thread did not exit within %s s during shutdown.",
+                timeout,
+            )
+            return
         with self._cond:
             self._thread = None
             self._jobs.clear()

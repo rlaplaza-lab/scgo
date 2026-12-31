@@ -21,7 +21,11 @@ from scgo.calculators.torchsim_autobatch import (
 )
 from scgo.calculators.torchsim_params import _finalize_torchsim_atoms
 from scgo.constants import DEFAULT_NEB_SPRING_CONSTANT
-from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.exceptions import (
+    SCGOConfigurationError,
+    SCGORuntimeError,
+    SCGOValidationError,
+)
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
     effective_mic_pbc,
@@ -56,7 +60,15 @@ class NebBandRelaxOutput:
 @functools.lru_cache(maxsize=1)
 def _get_neb_forces_fn() -> Any:
     """Import and cache ``torch_sim.workflows.neb.neb_forces`` once."""
-    from torch_sim.workflows.neb import neb_forces  # type: ignore
+    from scgo.utils.mlip_extras import TORCHSIM_MIN_VERSION
+
+    try:
+        from torch_sim.workflows.neb import neb_forces  # type: ignore
+    except ImportError as exc:
+        raise SCGOConfigurationError(
+            "TorchSim NEB requires torch-sim-atomistic>="
+            f"{TORCHSIM_MIN_VERSION} (missing torch_sim.workflows.neb.neb_forces)."
+        ) from exc
 
     return neb_forces
 

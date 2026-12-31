@@ -7,6 +7,7 @@ import importlib.metadata
 import importlib.util
 import os
 import re
+import sys
 import threading
 from collections.abc import Iterator
 
@@ -88,18 +89,36 @@ def is_module_available(name: str) -> bool:
         return False
 
 
+TORCHSIM_MIN_VERSION = "0.7.0"
+
+
 def package_version_at_least(dist_name: str, minimum: str) -> bool | None:
     """Return True/False comparing installed ``dist_name`` to ``minimum``, or None if unknown."""
     from packaging.version import InvalidVersion, Version
 
     try:
         raw = importlib.metadata.version(dist_name)
-    except importlib.metadata.PackageNotFoundError:
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(raw, str):
         return None
     try:
         return Version(raw) >= Version(minimum)
     except InvalidVersion:
         return None
+
+
+def ensure_torchsim_version(minimum: str = TORCHSIM_MIN_VERSION) -> None:
+    """Raise :class:`SCGOConfigurationError` if installed ``torch_sim`` is below ``minimum``."""
+    mod = sys.modules.get("torch_sim")
+    if mod is not None and getattr(mod, "__file__", None) is None:
+        return
+    if package_version_at_least("torch-sim-atomistic", minimum) is False:
+        ver = importlib.metadata.version("torch-sim-atomistic")
+        raise SCGOConfigurationError(
+            f"SCGO requires torch-sim-atomistic>={minimum} (found {ver}). "
+            f"Upgrade with: pip install 'torch-sim-atomistic=={minimum}'."
+        )
 
 
 def _distribution_available(name: str) -> bool:

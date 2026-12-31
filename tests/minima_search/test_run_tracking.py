@@ -347,6 +347,7 @@ def test_no_duplicates_across_runs(tmp_path):
         "system_type": "gas_cluster",
         "connectivity_factor": 1.6,
     }
+    results_per_run = []
     for run_id, run_rng in (
         ("run_20250124_143022", rng1),
         ("run_20250125_091500", rng2),
@@ -363,10 +364,22 @@ def test_no_duplicates_across_runs(tmp_path):
             run_id=run_id,
             clean=False,
         )
+        assert len(results) >= 1
+        results_per_run.append(results)
 
-    assert results
     xyz_files = list((Path(output_dir) / "final_unique_minima").glob("*.xyz"))
-    assert xyz_files
+    assert len(xyz_files) == len(results_per_run[-1]) == 1
+    from scgo.database.helpers import extract_minima_from_database_file
+
+    tagged_total = sum(
+        len(
+            extract_minima_from_database_file(
+                db_p, run_id=db_p.parent.name, require_final=True
+            )
+        )
+        for db_p in sorted(Path(output_dir).glob("run_*/bh_go.db"))
+    )
+    assert tagged_total == 1
     structures = [read(str(f)) for f in xyz_files]
     comparator = PureInteratomicDistanceComparator(
         n_top=2,

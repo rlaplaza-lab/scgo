@@ -444,8 +444,12 @@ def test_ray_cast_drop_interval_admits_hollow_h_on_au111() -> None:
     dz_floor, dz_ceil = _ray_cast_drop_interval(
         h_pos, ["H"], h_radii, slab, slab_top, axis=2, slab_context=slab_ctx
     )
-    assert dz_floor <= dz_ceil
-    assert dz_floor >= 0.0
+    assert dz_floor == pytest.approx(0.0, abs=1e-6)
+    r_xy = float(np.linalg.norm(tri[0, :2] - hollow_xy))
+    d_bond = (get_covalent_radius("Au") + get_covalent_radius("H")) * 1.2
+    expected_ceil = float(np.sqrt(max(0.0, d_bond * d_bond - r_xy * r_xy)))
+    assert dz_ceil == pytest.approx(expected_ceil, abs=1e-3)
+    assert dz_ceil > 0.5
 
 
 def test_adsorbate_only_physisorption_height_and_site_counts() -> None:
@@ -479,11 +483,11 @@ def test_adsorbate_only_physisorption_height_and_site_counts() -> None:
         verbosity=0,
     )
     assert placed is not None
-    assert (
-        float(
-            placed.positions[len(slab), 2] - slab_surface_extreme(slab, 2, upper=True)
-        )
-        >= 2.75
+    from tests.helpers import assert_deposition_height_in_bounds
+
+    assert_deposition_height_in_bounds(placed, slab, 2.8, 3.4, n_slab=len(slab), axis=2)
+    assert placed.get_distance(len(slab), len(slab) + 1, mic=True) == pytest.approx(
+        1.13, abs=1e-4
     )
     assert sum(counts.values()) == 1
 

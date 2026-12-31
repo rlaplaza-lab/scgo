@@ -101,7 +101,7 @@ _COMMON_ALGO_KEYS: frozenset[str] = (
     | _SIMPLE_DEDUPE_KEYS
 )
 SIMPLE_GO_ACCEPTED_KWARGS: frozenset[str] = (
-    _COMMON_ALGO_KEYS - _SIMPLE_DEDUPE_KEYS
+    _COMMON_ALGO_KEYS - _SIMPLE_DEDUPE_KEYS - {"niter"}
 ) | frozenset(
     {
         "system_type",
@@ -946,7 +946,10 @@ def log_configuration(
 
         if key == "temperature" and isinstance(value, float):
             # BH Metropolis energy scale (eV), not a physical temperature.
-            logger.info("SCGO optimizer: %s=%0.6f eV", key, value)
+            fmt = "%0.6g" if 0.0 < abs(value) < 1e-4 else "%0.6f"
+            logger.info(f"SCGO optimizer: %s={fmt} eV", key, value)
+        elif isinstance(value, float) and 0.0 < abs(value) < 1e-4:
+            logger.info("SCGO optimizer: %s=%.6g", key, value)
         elif isinstance(value, float) and abs(value) < 0.001:
             logger.info("SCGO optimizer: %s=%0.6f", key, value)
         else:

@@ -53,7 +53,7 @@ from scgo.utils.geometry_math import (
 from scgo.utils.helpers import get_composition_counts
 from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import format_count_of
-from scgo.utils.rng_helpers import ensure_rng_or_create
+from scgo.utils.rng_helpers import create_child_rng, ensure_rng_or_create
 
 from ._batch_runner import apportion_largest_remainder
 from .atomic_radii import (
@@ -95,7 +95,7 @@ logger = get_logger(__name__)
 _VALID_TEMPLATE_TYPES_CACHE_NS = "valid_template_types"
 
 ICOSAHEDRON_SHELL_TO_ATOMS: dict[int, int] = {
-    shells: count for count, shells in ICO_SIZE_TO_SHELLS.items() if shells <= 5
+    shells: count for count, shells in ICO_SIZE_TO_SHELLS.items()
 }
 
 
@@ -798,7 +798,7 @@ def _run_template_builder(
             min_distance_factor,
             prefer_centered_singleton=prefer_centered_singleton,
         )
-    except ValueError as e:
+    except (ValueError, SCGOValidationError) as e:
         logger.debug(
             "Template builder failed for %s (n_atoms=%s): %s: %s",
             template_name,
@@ -957,9 +957,7 @@ def _adjust_template_to_target(
 
         attempts: int = max(1, max_removal_attempts)
         for attempt in range(attempts):
-            attempt_rng: Generator = (
-                rng if attempt == 0 else np.random.default_rng(rng.integers(0, 2**31))
-            )
+            attempt_rng: Generator = rng if attempt == 0 else create_child_rng(rng)
             adjusted = remove_atoms_from_vertices(
                 cluster,
                 n_remove,

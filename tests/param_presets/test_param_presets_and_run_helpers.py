@@ -67,15 +67,11 @@ def test_get_default_params_structure_and_slot_uniqueness() -> None:
     assert params["optimizer_params"]["bh"]["temperature"] == "auto"
     assert params["optimizer_params"]["bh"]["dr"] == "auto"
     assert params["imag_freq_threshold"] == "auto"
-    identity_keys = {
-        "system_type",
-        "surface_config",
-        "adsorbate_definition",
-        "adsorbate_fragment_template",
-        "cluster_adsorbate_config",
-    }
+    from scgo.runner_params import SLOT_IDENTITY_KEYS
+
+    assert "reference_core" in SLOT_IDENTITY_KEYS
     for algo, slot in params["optimizer_params"].items():
-        assert identity_keys.isdisjoint(slot), f"{algo} slot has identity keys"
+        assert SLOT_IDENTITY_KEYS.isdisjoint(slot), f"{algo} slot has identity keys"
         assert slot["energy_tolerance"] == "auto"
         assert slot["comparator_tol"] == pytest.approx(DEFAULT_COMPARATOR_TOL)
         assert slot["comparator_pair_cor_max"] == "auto"
@@ -230,10 +226,27 @@ def test_validate_algorithm_params_raises_on_unexpected_keys(
 
 
 def test_accepted_top_level_keys_match_defaults_union() -> None:
-    """Top-level allowlist equals get_default_params() keys plus extras (no system_type)."""
+    """Top-level allowlist pins exact extras, disjointness, and _resolve_go_params validation."""
+    from scgo.runner_params import _resolve_go_params
+
     default_keys = set(get_default_params().keys())
-    assert default_keys | _EXTRA_ACCEPTED_TOP_LEVEL_KEYS == _EXPECTED_TOP_LEVEL_KEYS
+    expected_extras = {
+        "adsorbate_definition",
+        "adsorbate_fragment_template",
+        "cluster_adsorbate_config",
+        "reference_core",
+        "surface_config",
+        "validation_n_jobs",
+    }
+    assert expected_extras == _EXTRA_ACCEPTED_TOP_LEVEL_KEYS
+    assert _EXTRA_ACCEPTED_TOP_LEVEL_KEYS.isdisjoint(default_keys)
+    assert default_keys | expected_extras == _EXPECTED_TOP_LEVEL_KEYS
     assert "system_type" not in _EXPECTED_TOP_LEVEL_KEYS
+
+    resolved = _resolve_go_params({"validation_n_jobs": 2})
+    assert resolved["validation_n_jobs"] == 2
+    with pytest.raises(SCGOValidationError, match="Unexpected parameter keys"):
+        _resolve_go_params({"definitely_not_a_real_top_key": 1})
 
 
 @pytest.mark.parametrize(

@@ -1258,6 +1258,8 @@ def _refine_neb_band_idpp(
             n_core=n_core,
         )
     elif method == "idpp" and len(images) > 2 and len(a1_copy) > n_slab:
+        # Intra-image steric clash projection always uses raw periodic ``mic``
+        # (never ``band_uses_mic``) so unwrapped atoms see periodic neighbors.
         _project_idpp_steric_clashes(
             images,
             (n_slab, n_core, ads_frag_lengths),
@@ -1573,7 +1575,7 @@ def neb_uses_two_stage_climb(
     *,
     initial_energies: list[float] | np.ndarray | None = None,
     allow_two_stage: bool = True,
-    min_interior_barrier: float = 1.0,
+    min_interior_barrier: float = _NEB_TWO_STAGE_ADS_BARRIER_FLOOR_EV,
 ) -> bool:
     """True when CI-NEB should relax without climb first, then enable climb.
 
@@ -1582,9 +1584,10 @@ def neb_uses_two_stage_climb(
 
     - endpoint-max / barrierless IDPP bands (no-climb collapses the MEP);
     - soft adsorbate hops with a shallow interior max (no-climb also flattens
-      them; seen on graphite OH pairs with ~0.9 eV IDPP barriers).
+      them).
 
     Soft interior maxima (barrier ``< min_interior_barrier``) climb from step 0.
+    Live callers select the threshold via :func:`neb_two_stage_barrier_floor`.
     """
     if not (bool(climb) and int(neb_steps) >= 4 and bool(allow_two_stage)):
         return False
@@ -1679,7 +1682,11 @@ def validate_initial_neb_path(
     freeze_core_geometry: bool = False,
     pair_ads_hop_max: float | str | None = None,
 ) -> None:
-    """Reject degenerate/clashing/discontinuous IDPP bands before NEB."""
+    """Reject degenerate/clashing/discontinuous IDPP bands before NEB.
+
+    ``min_endpoint_displacement`` is a direct-caller/test override; runner
+    pipelines always use ``"auto"`` (:func:`resolve_min_neb_endpoint_displacement`).
+    """
     reject_prefix = "Initial NEB path rejected (clashing/discontinuous interpolation): "
     if len(images) < 2:
         raise SCGOValidationError(f"{reject_prefix}fewer than 2 images")
@@ -1798,6 +1805,8 @@ def validate_initial_neb_path(
     )
     if pair_plan[0].size > 0:
         for i, img in enumerate(interiors, start=start_idx):
+            # Intra-image steric scan uses raw ``mic`` (lattice-translation
+            # invariant) rather than inter-image ``disp_mic``/``band_uses_mic``.
             dists, ri, rj = _mobile_pair_distances_with_radii(
                 img, n_slab=n_slab, mic=bool(mic), plan=pair_plan
             )

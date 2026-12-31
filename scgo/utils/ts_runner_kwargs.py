@@ -13,6 +13,7 @@ from scgo.calculators.torchsim_params import (
 from scgo.constants import (
     DEFAULT_BINDING_PENETRATION_TOLERANCE_A,
     HESSIAN_MAX_MOBILE,
+    VALID_NEB_TANGENT_METHODS,
     is_auto_sentinel,
     normalize_calculator_name,
 )
@@ -116,6 +117,9 @@ def resolve_ts_neb_knobs(
         resolved.get("neb_surface_max_lattice_shift"),
         min_val=0,
     )
+    resolved["neb_tangent_method"] = normalize_neb_tangent_method(
+        resolved.get("neb_tangent_method")
+    )
     return resolved
 
 
@@ -155,6 +159,57 @@ def normalize_neb_interpolation_method(val: Any) -> str:
     )
 
 
+def normalize_neb_tangent_method(val: Any) -> str:
+    """Normalize and validate ``neb_tangent_method`` against ASE NEB tangent methods."""
+    if (
+        isinstance(val, str)
+        and (norm := val.strip().lower()) in VALID_NEB_TANGENT_METHODS
+    ):
+        return norm
+    valid = ", ".join(sorted(VALID_NEB_TANGENT_METHODS))
+    raise SCGOValidationError(
+        f"neb_tangent_method must be one of ({valid}), got {val!r}."
+    )
+
+
+_PES_IDENTITY_KEYS: tuple[str, ...] = (
+    "model_name",
+    "model_path",
+    "model_paths",
+    "mace_model_name",
+    "uma_model_name",
+    "fairchem_model_name",
+    "task_name",
+    "upet_model_name",
+    "upet_version",
+    "dispersion",
+    "dispersion_xc",
+    "default_dtype",
+    "charge",
+    "spin",
+    "xc",
+    "basis",
+    "method",
+)
+
+
+def calculator_identity_from_params(
+    calculator_name: str,
+    calculator_kwargs: dict[str, Any] | None = None,
+    torchsim_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a JSON-safe PES identity dict for NEB resume compatibility checks."""
+    ident: dict[str, Any] = {"calculator": normalize_calculator_name(calculator_name)}
+    for src in (calculator_kwargs, torchsim_params):
+        if not isinstance(src, dict):
+            continue
+        for key in _PES_IDENTITY_KEYS:
+            val = src.get(key)
+            if val is not None and isinstance(val, (str, int, float, bool)):
+                ident[key] = val
+    return ident
+
+
 _NEB_FIELD_COERCERS: dict[str, Callable[[Any], Any]] = {
     "neb_n_images": _coerce_int_or_str,
     "neb_spring_constant": _coerce_float_or_str,
@@ -165,7 +220,7 @@ _NEB_FIELD_COERCERS: dict[str, Callable[[Any], Any]] = {
     "neb_align_endpoints": bool,
     "neb_perturb_sigma": float,
     "neb_interpolation_mic": bool,
-    "neb_tangent_method": str,
+    "neb_tangent_method": normalize_neb_tangent_method,
     "neb_surface_cell_remap": bool,
     "neb_surface_max_lattice_shift": lambda v: validate_int_bounds(
         "neb_surface_max_lattice_shift", v, min_val=0
@@ -229,6 +284,14 @@ class NebRunConfig:
     require_first_order_saddle: bool = True
     hessian_max_mobile: int | None = HESSIAN_MAX_MOBILE
     binding_penetration_tolerance_a: float = DEFAULT_BINDING_PENETRATION_TOLERANCE_A
+    calculator_identity: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "neb_tangent_method",
+            normalize_neb_tangent_method(self.neb_tangent_method),
+        )
 
     def to_validation_policy(
         self, *, n_slab_deposit: int | None = None

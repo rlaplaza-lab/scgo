@@ -1469,10 +1469,70 @@ class TestDatabaseStreaming:
 
         monkeypatch.setattr(DataConnection, "get_all_relaxed_candidates", _fail)
 
+        fetchmany_calls: list[tuple[int, int]] = []
+        from contextlib import contextmanager
+
         with get_connection(db_file) as conn_da:
+            orig_managed = conn_da.c.managed_connection
+
+            @contextmanager
+            def _spy_managed() -> Any:
+                with orig_managed() as conn:
+
+                    class _SpyCursor:
+                        def __init__(self, cur: Any) -> None:
+                            self._cur = cur
+
+                        def fetchmany(self, size: int = 1) -> list[Any]:
+                            rows = self._cur.fetchmany(size)
+                            fetchmany_calls.append((size, len(rows)))
+                            return rows
+
+                        def __getattr__(self, name: str) -> Any:
+                            return getattr(self._cur, name)
+
+                    class _SpyConn:
+                        def execute(self, *e_args: Any, **e_kwargs: Any) -> Any:
+                            return _SpyCursor(conn.execute(*e_args, **e_kwargs))
+
+                        def __getattr__(self, name: str) -> Any:
+                            return getattr(conn, name)
+
+                    yield _SpyConn()
+
+            monkeypatch.setattr(conn_da.c, "managed_connection", _spy_managed)
             yielded = list(iter_relaxed_structures(conn_da, db_file, chunk_size=3))
         assert len(yielded) == 10
         assert all(isinstance(e, float) for e, _ in yielded)
+        assert [size for size, _ in fetchmany_calls] == [3, 3, 3, 3, 3]
+        assert [n for _, n in fetchmany_calls] == [3, 3, 3, 1, 0]
+
+    def test_iter_relaxed_structures_require_final_minimum(
+        self, tmp_path: Path
+    ) -> None:
+        """require_final_minimum=True yields only final_unique_minimum=True relaxed rows."""
+        db_file = tmp_path / "final_filter.db"
+        atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        da = setup_database(tmp_path, "final_filter.db", atoms, initial_candidate=atoms)
+        for score, flag in ((-10.0, True), (-9.0, False), (-8.0, None)):
+            a = atoms.copy()
+            kvp: dict[str, Any] = {"raw_score": score}
+            if flag is not None:
+                kvp["final_unique_minimum"] = flag
+            a.info["key_value_pairs"] = kvp
+            a.info["data"] = {}
+            da.add_relaxed_step(a)
+        close_data_connection(da)
+
+        with get_connection(db_file) as conn_da:
+            final_only = list(
+                iter_relaxed_structures(conn_da, db_file, require_final_minimum=True)
+            )
+            all_relaxed = list(
+                iter_relaxed_structures(conn_da, db_file, require_final_minimum=False)
+            )
+        assert [e for e, _ in final_only] == [pytest.approx(10.0)]
+        assert len(all_relaxed) == 3
 
     def test_iter_relaxed_structures_logs_row_failure_and_continues(
         self,
@@ -2093,8 +2153,9 @@ def test_database_transaction_rollback_failure_and_misc_db_guards(
 
     with closing(sqlite3.connect(str(db_file))) as conn:
         ids = [r[0] for r in conn.execute("SELECT id FROM systems ORDER BY id")]
+        assert len(ids) >= 2
         counts = fetch_species_counts_by_ids(conn, ids, batch_size=1)
-        assert len(counts) == len(ids)
+        assert counts == {rid: {78: 2} for rid in ids}
 
     # Registry outside base_dir skips safely; resolve_registry_root finds *_searches ancestor.
     base = tmp_path / "Pt2_searches"
@@ -2102,10 +2163,13 @@ def test_database_transaction_rollback_failure_and_misc_db_guards(
     nested.mkdir(parents=True)
     assert resolve_registry_root(nested) == base.resolve()
     reg = get_registry(base)
+    inside = nested / "ga_go.db"
+    inside.write_bytes(b"")
     outside = tmp_path / "elsewhere.db"
     outside.write_bytes(b"")
+    reg.register_database(inside)
     reg.register_database(outside)
-    assert all(p.resolve() != outside.resolve() for p in reg.find_databases())
+    assert [p.resolve() for p in reg.find_databases()] == [inside.resolve()]
 
     # RetryConfig clamps out-of-range fields.
     clamped = RetryConfig(

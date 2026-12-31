@@ -464,6 +464,7 @@ def test_fragment_reposition_2layer_mos2_passes_full_slab_to_stacking_cutoff() -
         rng=default_rng(0),
     )
     successes = 0
+    top_s_z = float(np.max(parent.positions[:n_slab, 2]))
     for seed in range(10):
         op.rng = default_rng(seed)
         out = op.mutate(parent)
@@ -471,6 +472,11 @@ def test_fragment_reposition_2layer_mos2_passes_full_slab_to_stacking_cutoff() -
             assert out.get_distance(n_slab, n_slab + 1, mic=True) == pytest.approx(
                 1.15, abs=1e-6
             )
+            assert np.allclose(
+                out.positions[: part.n_fixed], parent.positions[: part.n_fixed]
+            )
+            co_min_z = float(np.min(out.positions[n_slab:, 2]))
+            assert top_s_z < co_min_z < top_s_z + 5.0
             successes += 1
     assert successes >= 6, f"Low 2-layer MoS2 reposition rate: {successes}/10"
 
@@ -525,9 +531,25 @@ def test_core_reposition_ignores_slab_height_min_and_vdw_detach_succeeds() -> No
             ),
         ),
     )
+    n_slab_g = len(slab)
+    slab_top_z = float(np.max(slab.positions[:, 2]))
     for label, op in ops:
         ok = 0
         for s in range(10):
             op.rng = default_rng(s)
-            ok += op.mutate(parent) is not None
+            out = op.mutate(parent)
+            if out is None:
+                continue
+            ok += 1
+            assert np.allclose(out.positions[:n_slab_g], slab.positions)
+            assert out.get_distance(
+                n_slab_g + 3, n_slab_g + 4, mic=True
+            ) == pytest.approx(0.96, abs=1e-2)
+            assert float(np.min(out.positions[n_slab_g + 3 :, 2])) > slab_top_z
+            if label == "reposition":
+                min_pt_o = min(
+                    float(out.get_distance(n_slab_g + k, n_slab_g + 3, mic=True))
+                    for k in range(3)
+                )
+                assert min_pt_o < 3.0
         assert ok >= 7, f"Low vdW graphite {label} rate: {ok}/10"

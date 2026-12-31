@@ -536,3 +536,17 @@ def slab_exposed_top_layer_indices(
                 indices = exposed
     _EXPOSED_TOP_LAYER_CACHE.put(cache_key, tuple(indices))
     return list(indices)
+
+
+__all__ = [
+    "clear_exposed_top_layer_cache",
+    "detect_slab_layer_count",
+    "effective_layer_cluster_threshold",
+    "resolve_layer_cluster_threshold",
+    "resolve_slab_mobile_or_fixed_indices",
+    "slab_exposed_top_layer_indices",
+    "support_registry_layer_indices",
+    "top_slab_layer_indices",
+    "validate_slab_layer_count_bounds",
+    "validate_slab_layer_policy",
+]

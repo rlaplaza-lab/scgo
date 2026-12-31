@@ -429,10 +429,19 @@ def test_multi_fragment_surface_adsorbate_multi_generation_ga_runs_cleanly(
         connectivity_factor=1.8,
     )
     assert len(minima) >= 1
+    from scgo.system_types import (
+        StructureValidationPolicy,
+        validate_minimum_structure,
+    )
+
     n_slab = len(cfg.slab)
     ref_fixed_pos = cfg.slab.get_positions()[: _part.n_fixed]
     for e, st in minima:
-        assert np.isfinite(e) and abs(e) < 1e5
+        probe = st.copy()
+        probe.calc = EMT()
+        assert np.isfinite(e) and e == pytest.approx(
+            float(probe.get_potential_energy()), abs=1e-3
+        )
         assert len(st) == n_slab + 4
         assert np.allclose(
             st.get_positions()[: _part.n_fixed], ref_fixed_pos, atol=1e-6
@@ -443,6 +452,14 @@ def test_multi_fragment_surface_adsorbate_multi_generation_ga_runs_cleanly(
         assert float(
             st.get_distance(n_slab + 2, n_slab + 3, mic=True)
         ) == pytest.approx(0.97, abs=1e-3)
+        validate_minimum_structure(
+            st,
+            system_type="surface_adsorbate",
+            surface_config=cfg,
+            n_slab=n_slab,
+            adsorbate_definition=ads_def,
+            validation=StructureValidationPolicy(connectivity_factor=1.8),
+        )
 
 
 def test_mark_final_minima_updates_ase_index_tables_and_db_retry_and_journal_fingerprint(

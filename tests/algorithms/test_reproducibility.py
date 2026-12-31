@@ -106,6 +106,7 @@ def test_rng_in_params_raises_error(tmp_path, rng):
         )
 
 
+@pytest.mark.reproducibility
 def test_ga_mutation_operators_child_rngs_reproducible():
     """Ensure mutation operators receive child RNGs derived deterministically from parent."""
     from ase import Atoms
@@ -143,6 +144,15 @@ def test_ga_mutation_operators_child_rngs_reproducible():
     draws2 = ops2[rattle_idx2].rng.integers(0, 2**31 - 1, size=5).tolist()
 
     assert draws1 == draws2, "Child RNGs derived from parent RNG should be reproducible"
+
+    ops3, map3 = create_mutation_operators(
+        composition=composition,
+        n_to_optimize=n_to_optimize,
+        blmin=blmin,
+        rng=np.random.default_rng(parent_seed + 1),
+    )
+    draws3 = ops3[map3["rattle"]].rng.integers(0, 2**31 - 1, size=5).tolist()
+    assert draws3 != draws1, "Different parent seeds must produce different child RNGs"
 
 
 @pytest.mark.reproducibility

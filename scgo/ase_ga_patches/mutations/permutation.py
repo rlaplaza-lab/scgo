@@ -69,7 +69,7 @@ class PermutationMutation(MutationOperator):
 
         pos = pos_ref.copy()
         ctx = _MutationContext.from_operator(self, slab, mobile_work)
-        already_gathered = self.use_tags
+        already_gathered = bool(self.use_tags and np.any(pbc))
         n_swaps = min(swaps, len(valid_pairs))
         if n_swaps < 1:
             return None
@@ -111,6 +111,6 @@ class PermutationMutation(MutationOperator):
             return None
 
         return ctx.assemble_offspring(
-            Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags),
+            ctx.build_mobile(pos, tags=orig_tags),
             center_gas=True,
         )

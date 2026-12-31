@@ -421,11 +421,12 @@ def test_linear_pt3_interior_vertices_and_convex_planar_rhombus_delaunay() -> No
 
 
 def test_periodic_wrap_boundary_tolerance_1d_and_2d() -> None:
-    """Fractional values within _PERIODIC_WRAP_TOL of 0/1 wrap to 0.0 in both 1D and 2D."""
-    from scgo.cluster_adsorbate.sites import _planar_periodic_setup, _wrap_fractional_2d
+    """Fractional values within WRAP_EPS of 0/1 wrap to 0.0 in both 1D and 2D."""
+    from scgo.cluster_adsorbate.sites import _planar_periodic_setup
+    from scgo.utils.geometry_math import wrap_fractional_coords
 
     frac = np.array([[-1e-9, 1.0 - 1e-9], [1e-9, 0.5], [-0.25, 1.25]], dtype=float)
-    wrapped = _wrap_fractional_2d(frac)
+    wrapped = wrap_fractional_coords(frac)
     np.testing.assert_allclose(
         wrapped, [[0.0, 0.0], [0.0, 0.5], [0.75, 0.25]], atol=1e-12
     )

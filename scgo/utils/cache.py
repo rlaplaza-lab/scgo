@@ -49,7 +49,7 @@ class BoundedLRUCache(Generic[_K, _V]):
 
     def __init__(self, maxsize: int = 64) -> None:
         self._maxsize = validate_int_bounds("maxsize", maxsize, min_val=1)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._data: OrderedDict[_K, _V] = OrderedDict()
 
     def get(self, key: _K, default: Any = None) -> Any:
@@ -74,11 +74,7 @@ class BoundedLRUCache(Generic[_K, _V]):
 
     def delete_matching(self, predicate: Callable[[_K], bool]) -> None:
         with self._lock:
-            keys = list(self._data.keys())
-        to_delete = [k for k in keys if predicate(k)]
-        if not to_delete:
-            return
-        with self._lock:
+            to_delete = [k for k in list(self._data.keys()) if predicate(k)]
             for key in to_delete:
                 self._data.pop(key, None)
 

@@ -69,9 +69,12 @@ _MIN_MASS_AMU: float = 1e-6
 
 def finite_float_or_none(value: Any) -> float | None:
     """Return ``float(value)`` when finite, else ``None`` (RFC 8259 JSON-safe)."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
-    val = float(value)
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
     return val if math.isfinite(val) else None
 
 
@@ -264,9 +267,20 @@ def perform_local_relaxation(
         if len(atoms) > 1 and int(steps) > 0:
             from scgo.utils.geometric_prefilter import min_close_contact_distance
 
+            cc_n_slab = int(n_slab) if surface_mode else 0
+            if cc_n_slab > 0 and atoms.constraints:
+                # For slab-as-search-target types (mobile top slab layers), check
+                # close contacts among all mobile atoms rather than skipping [:n_slab].
+                fixed_idx = extract_fixatoms_indices(atoms)
+                if fixed_idx and len(fixed_idx) < cc_n_slab:
+                    n_prefix = 0
+                    while n_prefix < cc_n_slab and n_prefix in fixed_idx:
+                        n_prefix += 1
+                    if len(fixed_idx) == n_prefix:
+                        cc_n_slab = n_prefix
             min_bad = min_close_contact_distance(
                 atoms,
-                n_slab=int(n_slab) if surface_mode else 0,
+                n_slab=cc_n_slab,
                 max_warning_dist=MIN_ATOMIC_DISTANCE_WARNING,
             )
             if min_bad is not None:

@@ -746,11 +746,15 @@ def validate_block_weights_have_active_pairs(
     role_weight: Callable[[str], float],
     cross_weight: float,
 ) -> None:
-    """Reject block weights that zero every realized distance unit on >=2-atom blocks."""
+    """Reject block weights that zero all blocks or yield zero realized distance pairs."""
+    positive_blocks = [b for b in blocks.blocks if role_weight(b.role) > 0.0]
+    if not positive_blocks:
+        raise SCGOValidationError(
+            "Comparator block weights must assign weight > 0 to at least one block."
+        )
     total_atoms = sum(len(b.indices) for b in blocks.blocks)
     if total_atoms < 2:
         return
-    positive_blocks = [b for b in blocks.blocks if role_weight(b.role) > 0.0]
     has_intra = any(len(b.indices) >= 2 for b in positive_blocks)
     has_cross = float(cross_weight) > 0.0 and len(positive_blocks) >= 2
     if not (has_intra or has_cross):

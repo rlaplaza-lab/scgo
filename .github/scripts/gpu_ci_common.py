@@ -237,6 +237,7 @@ def run_pytest_suite(
     """Run the GPU pytest suite with shared env vars, timeout, and OOM guard."""
     env = os.environ.copy()
     env["SCGO_BATCH_TEST_SAMPLES"] = "15"
+    env.setdefault("SCGO_CI_NO_MLIP_SKIPS", "1")
     env.setdefault("PYTHONUNBUFFERED", "1")
     # Reduce allocator fragmentation on GPU for large short-lived fused NEB batches.
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")

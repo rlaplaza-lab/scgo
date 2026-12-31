@@ -428,6 +428,15 @@ override that default when set. See :doc:`/installation` for full semantics.
    * - ``torchsim_params``
      - ``None``
      - Optional dict forwarded to ``build_torchsim_relaxer`` when ``ga_go`` lazily constructs a weight-sharing ``TorchSimBatchRelaxer`` (set to ``{"autobatcher": True}`` by declarative MLIP GA presets)
+   * - ``ga_adaptive_retry_enabled``
+     - ``True``
+     - Adapt per-generation offspring retry cap between floor and ceiling multipliers based on wave acceptance rate
+   * - ``ga_retry_floor_multiplier``
+     - ``4``
+     - Minimum per-generation retry budget multiplier (``>= 1``) when ``ga_adaptive_retry_enabled=True``
+   * - ``ga_retry_ceiling_multiplier``
+     - ``15``
+     - Maximum per-generation retry budget multiplier (``>= ga_retry_floor_multiplier``) when ``ga_adaptive_retry_enabled=True``
 
 Per-slot overrides are also allowlisted in ``optimizer_params["ga"]`` (and
 ``optimizer_params["bh"]``) for ``fitness_strategy``,
@@ -462,10 +471,10 @@ top-level ``go_params``), ``enforce_adsorbate_subgraph_integrity``,
        count; see :doc:`/search_effort`)
    * - ``temperature``
      - ``"auto"``
-     - Metropolis energy scale for accepting uphill moves (eV; ``"auto"`` tracks an EMA of relaxed ``|ΔE|`` clipped to ``[0.02, 2.5]`` eV; explicit float overrides)
+     - Metropolis energy scale for accepting uphill moves (eV; ``"auto"`` tracks an EMA of relaxed ``|ΔE|`` clipped to ``[0.02, 5.0]`` eV; explicit float overrides)
    * - ``dr``
      - ``"auto"``
-     - Maximum step size (\ :math:`\AA`; ``"auto"`` starts at ``0.22 * d_cov`` and adapts via Robbins-Monro toward ~45% acceptance; explicit float overrides)
+     - Maximum step size (\ :math:`\AA`; ``"auto"`` starts at ``0.25 * d_cov`` and adapts via Robbins-Monro toward ~45% acceptance; explicit float overrides)
    * - ``move_fraction``
      - ``0.3``
      - Fraction of atoms to move

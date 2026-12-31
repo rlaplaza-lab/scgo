@@ -290,6 +290,20 @@ def test_save_neb_result_writes_fix_bond_lengths_only_endpoints(tmp_path) -> Non
     assert result["transition_state"].constraints
     assert result["reactant_structure"].constraints
 
+    meta = json.loads((tmp_path / "neb_0_1_metadata.json").read_text(encoding="utf-8"))
+    for role in ("transition_state", "reactant", "product"):
+        assert meta[f"{role}_fix_bond_lengths_pairs_json"] == [[0, 1]]
+        assert not meta.get(f"{role}_fix_atoms_indices_json")
+
+    from scgo.ts_search.neb_checkpoint import load_completed_neb_result
+
+    loaded = load_completed_neb_result(tmp_path, "0_1")
+    assert loaded is not None
+    for key in ("transition_state", "reactant_structure", "product_structure"):
+        fbl = [c for c in loaded[key].constraints if isinstance(c, FixBondLengths)]
+        assert len(fbl) == 1
+        assert [list(map(int, p)) for p in fbl[0].pairs] == [[0, 1]]
+
 
 def test_reconstruct_prepends_fix_atoms_before_existing_fix_bonds() -> None:
     atoms = Atoms(symbols=["C"] * 6, positions=np.zeros((6, 3)))

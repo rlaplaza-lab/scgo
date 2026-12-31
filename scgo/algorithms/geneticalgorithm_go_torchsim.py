@@ -62,9 +62,11 @@ from scgo.algorithms.search_context import (
     collect_run_minima,
     emit_search_timing,
     open_search_db,
+    precompute_static_constraint_lists,
     resolve_auto_search_budgets,
     resolve_exact_point_group,
     resolve_frozen_core_template,
+    resolve_stored_constraint_lists,
     resolve_surface_search_partition,
     resolve_validation_n_slab_deposit,
     sort_minima_by_fitness,
@@ -89,11 +91,8 @@ from scgo.calculators.torchsim_helpers import (
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import (
-    compute_adsorbate_internal_bond_pairs,
-    independent_distance_pairs_for_fragment,
     prepare_atoms_for_local_relax,
 )
-from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
 from scgo.cluster_adsorbate.rigid import enforce_frozen_adsorbate_geometry
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
@@ -133,7 +132,6 @@ from scgo.initialization.initialization_config import (
 )
 from scgo.metadata.atoms import get_tag, get_tags, set_tags
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.surface.deposition import create_deposited_cluster
 from scgo.symmetry.child_geometry import exact_operator_child_ok
 from scgo.symmetry.constraints import PointGroupProjection
@@ -206,7 +204,6 @@ from scgo.utils.torchsim_policy import (
     is_ml_calculator,
 )
 from scgo.utils.validation import (
-    extract_fixatoms_indices,
     validate_composition,
     validate_in_range,
     validate_int_bounds,
@@ -649,6 +646,9 @@ def _build_offspring_worker(
             )
             mutation_s = perf_counter() - mutation_t0
             if mutated is not None:
+                parents = (child.info.get("data") or {}).get("parents")
+                if parents is not None:
+                    mutated.info.setdefault("data", {})["parents"] = list(parents)
                 child = mutated
                 mutation_applied = True
                 mutation_operator = mutation_trials[-1]
@@ -720,10 +720,17 @@ def _record_relax_batch_steps(
     if len(steps_list) == n_structures:
         steps_sum = float(sum(float(s) for s in steps_list))
         steps_max = float(max(float(s) for s in steps_list))
-    else:
+    elif len(steps_list) == 1:
         step_val = float(steps_list[0])
         steps_sum = step_val * n_structures
         steps_max = step_val
+    else:
+        logger.warning(
+            "Ignoring mismatched relax step telemetry: got %d step entries for %d structures.",
+            len(steps_list),
+            n_structures,
+        )
+        return
     profiling["relax_steps_sum"] = profiling.get("relax_steps_sum", 0.0) + steps_sum
     profiling["relax_steps_max"] = max(
         float(profiling.get("relax_steps_max", 0.0)), steps_max
@@ -757,64 +764,6 @@ class GAWriteContext:
     diversity_scorer: Any | None = None
 
 
-def _precompute_static_constraint_lists(
-    *,
-    surface_mode: bool,
-    surface_config: SurfaceSystemConfig | None,
-    n_slab: int,
-    freeze_core_geometry: bool,
-    freeze_adsorbate_internal_geometry: bool,
-    adsorbate_definition: AdsorbateDefinition | None,
-    adsorbate_fragment_templates: AdsorbatesInput | None,
-) -> tuple[list[int], list[list[int]] | None]:
-    """Precompute run-invariant FixAtoms indices and static FixBondLengths pairs."""
-    eff_n_slab = int(n_slab) if surface_mode else 0
-    fixed_set: set[int] = set()
-    if (
-        surface_mode
-        and surface_config is not None
-        and eff_n_slab > 0
-        and len(surface_config.slab) == eff_n_slab
-    ):
-        slab_probe = surface_config.slab.copy()
-        attach_slab_constraints_from_surface_config(slab_probe, surface_config)
-        fixed_set.update(extract_fixatoms_indices(slab_probe))
-    if freeze_core_geometry and adsorbate_definition is not None:
-        n_core = len(adsorbate_definition.core_symbols)
-        fixed_set.update(range(eff_n_slab, eff_n_slab + n_core))
-    static_fix_atoms = sorted(fixed_set)
-
-    if not freeze_adsorbate_internal_geometry or adsorbate_definition is None:
-        return static_fix_atoms, []
-
-    raw_lengths = adsorbate_definition.effective_fragment_lengths
-    if not raw_lengths:
-        return static_fix_atoms, []
-    fragment_lengths = parse_positive_fragment_lengths(raw_lengths)
-    templates = normalize_adsorbate_fragment_templates(
-        adsorbate_fragment_templates, copy=False
-    )
-
-    pairs: list[list[int]] = []
-    cursor = eff_n_slab + len(adsorbate_definition.core_symbols)
-    for frag_idx, frag_len in enumerate(fragment_lengths):
-        if frag_len == 2:
-            pairs.append([cursor, cursor + 1])
-        elif frag_len >= 3:
-            if (
-                templates is None
-                or len(templates) != len(fragment_lengths)
-                or len(templates[frag_idx]) != frag_len
-            ):
-                return static_fix_atoms, None
-            for a, b in independent_distance_pairs_for_fragment(
-                templates[frag_idx].get_positions(), cursor
-            ):
-                pairs.append([int(min(a, b)), int(max(a, b))])
-        cursor += frag_len
-    return static_fix_atoms, pairs
-
-
 def _build_ga_write_context(
     *,
     n_slab: int = 0,
@@ -843,7 +792,7 @@ def _build_ga_write_context(
         comp_meta,
         adsorbate_definition=adsorbate_definition,
     )
-    static_fix_atoms, static_fix_bonds = _precompute_static_constraint_lists(
+    static_fix_atoms, static_fix_bonds = precompute_static_constraint_lists(
         surface_mode=eff_surface_mode,
         surface_config=surface_config,
         n_slab=n_slab,
@@ -973,27 +922,16 @@ def _write_relaxed_candidate(
             preserve_frame=ctx.freeze_core_geometry,
         )
     )
-    constraint_lists = extract_constraint_index_lists(relaxed)
-    fix_atoms_indices = (
-        constraint_lists["fix_atoms_indices"] or ctx.static_fix_atoms_indices
+    fix_atoms_indices, fix_bond_lengths_pairs = resolve_stored_constraint_lists(
+        relaxed,
+        static_fix_atoms_indices=ctx.static_fix_atoms_indices,
+        static_fix_bond_lengths_pairs=ctx.static_fix_bond_lengths_pairs,
+        freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
+        surface_mode=ctx.surface_mode,
+        n_slab=ctx.n_slab,
+        adsorbate_definition=ctx.adsorbate_definition,
+        allow_dynamic_bond_fallback=bool(pos_finite and validation_error is None),
     )
-    fix_bond_lengths_pairs = constraint_lists["fix_bond_lengths_pairs"]
-    if not fix_bond_lengths_pairs:
-        if ctx.static_fix_bond_lengths_pairs is not None:
-            fix_bond_lengths_pairs = ctx.static_fix_bond_lengths_pairs
-        elif (
-            ctx.freeze_adsorbate_internal_geometry
-            and pos_finite
-            and validation_error is None
-        ):
-            fix_bond_lengths_pairs = [
-                [int(min(a, b)), int(max(a, b))]
-                for a, b in compute_adsorbate_internal_bond_pairs(
-                    original,
-                    n_slab=(ctx.n_slab if ctx.surface_mode else 0),
-                    adsorbate_definition=ctx.adsorbate_definition,
-                )
-            ]
     eff_generation = (
         generation
         if generation is not None
@@ -1001,15 +939,14 @@ def _write_relaxed_candidate(
     )
     set_tags(
         original,
+        extinct=0,
         ga_eligible=(validation_error is None),
         **({"ga_ineligible_reason": validation_error} if validation_error else {}),
         generation=eff_generation,
         run_id=run_id,
         **ctx.static_metadata_extras,
-        fix_atoms_indices_json=[int(i) for i in fix_atoms_indices],
-        fix_bond_lengths_pairs_json=[
-            [int(a), int(b)] for a, b in fix_bond_lengths_pairs
-        ],
+        fix_atoms_indices_json=fix_atoms_indices,
+        fix_bond_lengths_pairs_json=fix_bond_lengths_pairs,
     )
 
     if non_finite_reason is not None:
@@ -1570,7 +1507,9 @@ def _execute_offspring_jobs(
     """Run offspring jobs in-process or via the ProcessPool; update ``state``."""
     if not jobs:
         return {}
-    n_workers = resolve_n_jobs_for_tasks(n_jobs_offspring, len(jobs))
+    n_workers = resolve_n_jobs_for_tasks(
+        n_jobs_offspring, len(jobs), name="n_jobs_offspring"
+    )
     t_parallel = perf_counter()
     job_results: dict[int, dict[str, Any]] = {}
     completed_indices: set[int] = set()
@@ -1674,8 +1613,6 @@ def _collect_successful_children_from_jobs(
     """Accumulate timing and return ``(child, desc)`` pairs up to ``n_offspring``."""
     pending_inserts: list[tuple[Atoms, str]] = []
     for idx in range(len(jobs)):
-        if state.created + len(pending_inserts) >= state.n_offspring:
-            break
         result = job_results.get(idx)
         if result is None:
             continue
@@ -1684,6 +1621,8 @@ def _collect_successful_children_from_jobs(
         state.t_mutation_s += float(result["mutation_s"])
         state.pairing_cuts += int(result.get("pairing_attempt_count", 0))
         child = result.pop("child", None)
+        if state.created + len(pending_inserts) >= state.n_offspring:
+            continue
         if child is None:
             reason = result.get("failure_reason") or "unknown"
             state.retry_failure_reasons[reason] = (
@@ -2136,7 +2075,9 @@ def _initialize_and_relax_ga_population(
     t0 = perf_counter()
     initial_pop = [start_gen.get_new_candidate() for _ in range(population_size)]
     telemetry.timings["initial_population_generation_s"] = perf_counter() - t0
-    workers = resolve_n_jobs_for_tasks(n_jobs_population_init, population_size)
+    workers = resolve_n_jobs_for_tasks(
+        n_jobs_population_init, population_size, name="n_jobs_population_init"
+    )
     log_info_v(
         logger,
         "Generated initial population of %d candidates (batched, parallel: %s)",
@@ -2363,7 +2304,9 @@ def _run_ga_generation_step(
     n_workers = (
         1
         if telemetry.offspring_pool_disabled
-        else resolve_n_jobs_for_tasks(n_jobs_offspring, max(1, n_offspring))
+        else resolve_n_jobs_for_tasks(
+            n_jobs_offspring, max(1, n_offspring), name="n_jobs_offspring"
+        )
     )
     if n_workers > 1 and telemetry.offspring_executor is None:
         telemetry.offspring_executor = ProcessPoolExecutor(
@@ -2771,7 +2714,7 @@ def ga_go(
     ga_retry_floor_multiplier: int = 4,
     ga_retry_ceiling_multiplier: int = 15,
     ga_fast_prefilter_enabled: bool = True,
-    db_enable_expression_indexes: bool = False,
+    db_enable_expression_indexes: bool = True,
 ) -> list[tuple[float, Atoms]]:
     """Genetic algorithm global optimization with batched relaxations.
 

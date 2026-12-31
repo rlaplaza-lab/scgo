@@ -644,9 +644,12 @@ class TestGrowthOrderByMass:
         assert positions_equal(atoms1, atoms2)
 
     def test_iro4_initializes_with_mass_first_growth(self, rng):
-        composition = ["Ir", "O", "O", "O"]
-        atoms = create_initial_cluster(composition, rng=rng)
-        assert atoms.get_chemical_symbols() == composition
+        light_first = ["O", "O", "O", "Ir"]
+        order = _growth_order_by_mass(light_first, rng)
+        assert order[0] == "Ir"
+        assert order[1:] == ["O", "O", "O"]
+        atoms = create_initial_cluster(light_first, rng=rng, mode="random_spherical")
+        assert atoms.get_chemical_symbols() == light_first
 
 
 class TestLoadAndFilterCandidates:
