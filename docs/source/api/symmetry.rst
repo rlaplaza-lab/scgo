@@ -19,7 +19,7 @@ keys.
 Without a target, gas init still seeds selected finite groups via Wyckoff
 templates (see :doc:`/api/initialization`). User knobs:
 :doc:`/parameters`. System-type behavior:
-:doc:`/api/system_types_guide`.
+:doc:`/system_types`.
 
 Policy
 ------

@@ -1,9 +1,10 @@
 Quick start
 ===========
 
-Install the base package and run one search. Later sections cover a MACE
-potential, a surface, a molecule, a slab, transition states, and several
-compositions. Every ``run_*`` call needs ``system_type``.
+Install the base package and run a first search with EMT, then adapt it for
+MACE, a surface slab, adsorbates, transition states, or multi-composition
+campaigns. Every ``run_*`` call requires ``system_type`` (see
+:doc:`/system_types`).
 
 .. _quickstart-try:
 
@@ -14,9 +15,8 @@ Try it
 
    pip install scgo
 
-Python 3.12, 3.13, or 3.14. This install is enough for the EMT examples on this
-page. A machine-learning potential is a separate extra; see
-:doc:`/installation`.
+The base package (Python 3.12–3.14) runs all EMT examples below. MLIP backends
+are optional extras (:doc:`/installation`).
 
 .. code-block:: python
 
@@ -33,23 +33,16 @@ page. A machine-learning potential is a separate extra; see
    for energy, atoms in results:
        print(f"{energy:.3f} eV  {atoms.get_chemical_formula()}")
 
-``results`` is a list of ``(energy, Atoms)`` pairs, lowest energy first. The
-composition can be a symbol list (``["Pt"] * 4``) or a formula string
-(``"Pt4"``). :func:`~scgo.param_presets.get_testing_params` uses ASE's EMT
-potential and a small search (2 generations, population 5). In the log,
-``calculator=EMT`` and ``niter=2`` are that preset. A line that names
-``get_default_params()`` only means those defaults were the starting point.
+``results`` is a list of ``(energy, Atoms)`` tuples sorted lowest energy first.
+Compositions accept symbol lists (``["Pt"] * 4``) or formulas (``"Pt4"``).
+:func:`~scgo.param_presets.get_testing_params` uses ASE's EMT calculator with a
+tiny search budget (2 generations, population 5).
 
-SCGO picks the algorithm from how many atoms move. One or two atoms in vacuum
-are relaxed. Three atoms and no molecule use basin hopping, in vacuum or on
-a slab. Every other search uses a genetic algorithm.
-
-The run writes ``Pt4_searches/`` in the current directory.
-``run_YYYYMMDD_HHMMSS_ffffff/`` is that attempt, and
-``final_unique_minima/`` holds the structures from the loop above. For a bare
-gas cluster the folder name is the composition. A molecule or a slab is added
-to the name (``Pt5_OH``, ``Pt5_graphite``). Directory layout, including
-transition-state output, is in :doc:`/output_layout`.
+SCGO selects the optimizer from the moving-atom count: 1–2 gas atoms relax
+directly, 3 bare atoms use basin hopping, and all other searches use a genetic
+algorithm. Output goes to ``Pt4_searches/run_YYYYMMDD_HHMMSS_ffffff/`` with
+deduplicated structures exported to ``Pt4_searches/final_unique_minima/`` (see
+:doc:`/output_layout`).
 
 .. _quickstart-mace:
 
@@ -60,15 +53,11 @@ A real potential
 
    pip install "scgo[mace]"
 
-:func:`~scgo.param_presets.get_default_params` is the usual MACE preset. The
-model is ``mace_matpes_0`` (MatPES r²SCAN) with DFT-D3(BJ). The first run
-downloads that file. If you do not set ``device``, MACE uses CUDA, then
-Apple MPS, then CPU.
-
-With no overrides, a gas-phase ``Pt5`` search uses a population of 83 and 65
-generations. It stops if the best energy is unchanged for 10 generations.
-The two lines below make the search smaller. Delete them to use the automatic
-sizes in :doc:`/search_effort`.
+:func:`~scgo.param_presets.get_default_params` uses ``mace_matpes_0``
+(MatPES r²SCAN + DFT-D3(BJ), downloaded on first run) and auto-selects
+CUDA → Apple MPS → CPU. Without overrides, gas-phase ``Pt5`` auto-sizes to
+population 83 and 65 generations (stopping after 10 stagnant generations; see
+:doc:`/search_effort`). Remove the two override lines below for full auto sizing:
 
 .. code-block:: python
 
@@ -86,18 +75,18 @@ sizes in :doc:`/search_effort`.
        system_type="gas_cluster",
    )
 
-``params["n_jobs"] = -2`` uses every CPU but one for the CPU stages. The
-default is a single worker. Other checkpoints and dispersion settings are
-in :doc:`/parameters`.
+Set ``params["n_jobs"] = -2`` to parallelize CPU stages across all cores but
+one. Other checkpoints, UMA/UPET setups, and dispersion options are in
+:doc:`/parameters`.
 
 .. _quickstart-surface:
 
 On a surface
 ------------
 
-Pass a slab as ``surface_config`` and set ``system_type="surface_cluster"``.
-:func:`~scgo.make_graphite_surface_config` builds a graphite slab and names
-it ``graphite``, so the output folder is ``Pt5_graphite_searches/``.
+Pass a ``surface_config`` and set ``system_type="surface_cluster"``.
+:func:`~scgo.make_graphite_surface_config` builds an HOPG graphite slab named
+``graphite``, writing to ``Pt5_graphite_searches/``:
 
 .. code-block:: python
 
@@ -112,8 +101,8 @@ it ``graphite``, so the output folder is ``Pt5_graphite_searches/``.
        system_type="surface_cluster",
    )
 
-This call uses the EMT preset. For MACE, use ``get_default_params()`` as in
-the previous section. Graphene, vacancies, dopants, and your own slab are in
+Swap ``get_testing_params()`` for ``get_default_params()`` to run with MACE.
+Graphene, vacancies, dopants, and custom slabs are covered in
 :doc:`/surface_slab_guide`.
 
 .. _quickstart-molecule:
@@ -121,9 +110,8 @@ the previous section. Graphene, vacancies, dopants, and your own slab are in
 With a molecule
 ---------------
 
-An adsorbate is an ASE ``Atoms`` fragment, passed separately from the metal
-composition. One fragment or a list of fragments both work. ``system_type``
-is ``gas_cluster_adsorbate``.
+Pass one ASE ``Atoms`` fragment (or a list of fragments) via ``adsorbates``
+with ``system_type="gas_cluster_adsorbate"``:
 
 .. code-block:: python
 
@@ -141,20 +129,19 @@ is ``gas_cluster_adsorbate``.
        adsorbates=oh,
    )
 
-Output goes to ``Pt5_OH_searches/``. Placement settings are on
-:class:`~scgo.cluster_adsorbate.config.ClusterAdsorbateConfig`. See
-:doc:`/api/cluster_adsorbate`. To put the same fragment on a slab, pass
-``surface_config`` and set ``system_type="surface_cluster_adsorbate"``. See
-:doc:`/surface_slab_guide`.
+Output goes to ``Pt5_OH_searches/``. Add ``surface_config`` and set
+``system_type="surface_cluster_adsorbate"`` to place the cluster and molecule
+on a slab. Placement options live on
+:class:`~scgo.cluster_adsorbate.config.ClusterAdsorbateConfig`
+(:doc:`/api/cluster_adsorbate`).
 
 .. _quickstart-slab:
 
 The slab itself
 ---------------
 
-``surface`` moves the top layers of the slab. There is no cluster on top, so
-the composition is an empty list. This helper removes one carbon and lets the
-top layer move.
+``system_type="surface"`` optimizes the mobile top layers of a slab with no
+nanoparticle core (pass ``[]`` for composition):
 
 .. code-block:: python
 
@@ -174,24 +161,19 @@ top layer move.
        system_type="surface",
    )
 
-Output goes to ``defected_graphite_searches/``. The slab is a 5 by 5,
-three-layer sheet with one carbon removed (149 atoms), so it takes longer
-than ``Pt4``. Add an ``OH`` fragment and set
-``system_type="surface_adsorbate"`` to move the top layer and the molecule
-together. Other graphite slabs are in :doc:`/surface_slab_guide`.
+Output goes to ``defected_graphite_searches/`` (149-atom 5×5×3-layer slab).
+Add ``adsorbates=oh`` and switch to ``system_type="surface_adsorbate"`` to
+co-optimize the top layer and an adsorbate.
 
 .. _quickstart-ts:
 
 Transition states
 -----------------
 
-A transition-state search reads minima from an earlier run and runs nudged
-elastic band on a short list of pairs. ``max_pairs`` is how many bands run.
-**Pair selection** in :doc:`/parameters` describes which pairs are kept.
-
-Run this after the first example, so ``Pt4_searches/`` exists in the
-working directory (or pass ``searches_dir``). ``get_ts_search_params`` sets
-``use_torchsim=False`` automatically for EMT.
+:func:`~scgo.runner_api.run_ts_search` loads minima from a prior GO run (``Pt4_searches/``
+from the first example, or pass ``searches_dir``) and runs NEB on selected
+endpoint pairs (see :doc:`/ts_and_neb`). For EMT, ``get_ts_search_params``
+disables TorchSim automatically:
 
 .. code-block:: python
 
@@ -212,10 +194,9 @@ working directory (or pass ``searches_dir``). ``get_ts_search_params`` sets
        system_type="gas_cluster",
    )
 
-``results`` is a list of dicts, one per NEB. Files are written to
-``Pt4_ts_results/``, next to ``Pt4_searches/``.
-
-To optimize and then search in one call:
+``results`` is a list of per-pair dicts; artifacts go to ``Pt4_ts_results/``.
+To run GO and TS in a single call (writing under ``scgo_runs/Pt4_emt/`` by
+default):
 
 .. code-block:: python
 
@@ -237,20 +218,17 @@ To optimize and then search in one call:
        system_type="gas_cluster",
    )
 
-``summary`` includes ``minima_by_formula`` and ``ts_results``. If you omit
-``output_dir``, files go under ``scgo_runs/Pt4_emt/``, not in the
-``Pt4_searches/`` folder from the first example. When ``seed`` is set in more
-than one place, the call, ``go_params``, and ``ts_params`` must use the same
-value.
+When ``seed`` is set in more than one place (call argument, ``go_params``,
+``ts_params``), all values must agree.
 
 .. _quickstart-campaign:
 
 Several compositions
 --------------------
 
-:func:`~scgo.runner_api.build_one_element_compositions` and
-:func:`~scgo.runner_api.build_two_element_compositions` are in
-``scgo.runner_api``, not in the top-level ``scgo`` package.
+Use :func:`~scgo.runner_api.build_one_element_compositions` or
+:func:`~scgo.runner_api.build_two_element_compositions` with
+:func:`~scgo.runner_api.run_go_campaign` (or ``run_ts_campaign`` / ``run_go_ts_campaign``):
 
 .. code-block:: python
 
@@ -258,7 +236,6 @@ Several compositions
    from scgo.param_presets import get_testing_params
    from scgo.runner_api import build_one_element_compositions
 
-   # Pt2, Pt3, Pt4
    compositions = build_one_element_compositions("Pt", min_atoms=2, max_atoms=4)
 
    results = run_go_campaign(
@@ -268,13 +245,9 @@ Several compositions
        system_type="gas_cluster",
    )
 
-``results`` is a dict. The keys are the folder names (``"Pt2"``, ``"Pt3"``,
-``"Pt4"`` for this call). Each value is the same ``(energy, Atoms)`` list as
-``run_go``. A composition that fails is logged and stored as an empty list.
-The other compositions still run.
-
-``run_ts_campaign`` and ``run_go_ts_campaign`` take the same composition
-list. Signatures and the two-element builder are in :doc:`/api/runner_api`.
+``results`` maps each composition's ``path_key`` (``"Pt2"``, ``"Pt3"``,
+``"Pt4"``) to its ``(energy, Atoms)`` list. Failed compositions are logged as
+empty lists without aborting the campaign.
 
 Presets
 -------
@@ -286,14 +259,17 @@ Presets
    * - Preset
      - Use for
    * - ``get_testing_params()``
-     - Fast first run (EMT, small search)
+     - Fast EMT smoke run
    * - ``get_default_params()``
-     - Full MACE search (MatPES r²SCAN + DFT-D3)
+     - Production MACE GO defaults (MatPES r²SCAN + DFT-D3)
    * - ``get_torchsim_ga_params(...)``
-     - Genetic algorithm with a TorchSim relaxer
+     - Declarative TorchSim GA (MACE, UMA, or UPET)
+   * - ``get_low_effort_torchsim_ga_params(...)``
+     - ~25% budget MLIP GA for demos and CI
    * - ``get_ts_search_params(...)``
-     - Transition-state search
+     - Production TS/NEB defaults for a ``system_type``
 
-All settings are in :doc:`/parameters`. Preset functions are in
-:doc:`/api/param_presets`. Scripts for all six system types are in
+Full parameter tables are in :doc:`/parameters` and :doc:`/ts_and_neb`; preset
+signatures live in :doc:`/api/param_presets`. Runnable scripts for all six
+system types are in
 `examples/ <https://github.com/rlaplaza-lab/scgo/blob/main/examples/README.md>`_.

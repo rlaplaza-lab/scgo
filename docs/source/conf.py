@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -16,10 +17,15 @@ if str(_repo_root) not in sys.path:
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
 project = "SCGO"
-copyright = "2026, R. Laplaza"
+copyright = "2026-2027, R. Laplaza"
 author = "R. Laplaza"
 
-from scgo._version import __version__ as release
+_version_match = re.search(
+    r'^__version__\s*=\s*"([^"]+)"',
+    (_repo_root / "scgo" / "_version.py").read_text(encoding="utf-8"),
+    re.MULTILINE,
+)
+release = _version_match.group(1) if _version_match else "0.0.0"
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration

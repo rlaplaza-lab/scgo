@@ -1,21 +1,22 @@
 Installation
 ============
 
-SCGO is on `PyPI <https://pypi.org/project/scgo/>`_. Python 3.12, 3.13, or 3.14.
-SQLite needs the JSON1 extension (``pysqlite3-binary`` if your build lacks it).
-The base install includes ``libmolsymm>=3.3.0`` for point-group search.
+SCGO is on `PyPI <https://pypi.org/project/scgo/>`_ for Python 3.12, 3.13, and
+3.14. SQLite requires the JSON1 extension (install ``pysqlite3-binary`` if your
+Python build lacks it). The base install includes ``libmolsymm>=3.3.0`` for
+point-group search.
 
-The EMT examples in :doc:`/quickstart` need only the base package. A
-machine-learning potential needs exactly one extra. Do not mix ``[mace]``,
-``[uma]``, and ``[upet]``. Missing or conflicting stacks raise
-``SCGOConfigurationError``.
+The EMT examples in :doc:`/quickstart` need only the base package. For a
+machine-learning potential, install **exactly one** extra—do not mix
+``[mace]``, ``[uma]``, and ``[upet]`` in the same environment (missing or
+conflicting stacks raise ``SCGOConfigurationError``):
 
 .. code-block:: bash
 
-   pip install scgo                 # EMT tutorial
+   pip install scgo                 # base package (EMT tutorial)
    pip install "scgo[mace]"         # or [uma] / [upet]
 
-Current pins (see ``pyproject.toml``):
+Current MLIP stack pins (from ``pyproject.toml``):
 
 - ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.7.0``,
   ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``, ``torch>=2.8.0,<2.16``,
@@ -24,16 +25,14 @@ Current pins (see ``pyproject.toml``):
 - ``[upet]``: ``upet>=0.3.1``, ``metatomic-ase>=0.1.4``,
   ``metatomic-torchsim>=0.1.7``, ``torch-sim-atomistic==0.7.0``
 
-The MACE default is MatPES r²SCAN plus DFT-D3(BJ)
-(``dispersion_xc="r2scan"``). See :doc:`/parameters`.
-
-With ``device`` unset, MACE uses CUDA, then Apple MPS, then CPU. UMA and UPET
-use CUDA, then CPU. An unsupported ``device`` string raises
-``SCGOValidationError``.
+The default MACE preset is MatPES r²SCAN with DFT-D3(BJ)
+(``dispersion_xc="r2scan"``; see :doc:`/parameters`). When ``device`` is unset,
+MACE picks CUDA → Apple MPS → CPU; UMA and UPET pick CUDA → CPU. Unsupported
+``device`` strings raise ``SCGOValidationError``.
 
 Every ``run_*`` entry point calls :func:`~scgo.configure`, which sets
-``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`` unless that variable is
-already set or ``SCGO_SKIP_PYTORCH_CONFIG`` is set.
+``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`` unless already set or
+``SCGO_SKIP_PYTORCH_CONFIG`` is defined.
 
 From source
 -----------
@@ -47,58 +46,31 @@ From source
    pip install -r docs/source/requirements.txt  # optional: Sphinx docs
    pre-commit install
 
-``environment.yml`` installs the MACE stack. Create or reinstall separate
-environments for UMA and UPET (or refresh an existing editable checkout):
+Use separate conda environments when developing against UMA or UPET:
 
 .. code-block:: bash
 
-   # MACE + dev (existing 'scgo' env)
-   conda activate scgo && pip install -e ".[mace,dev]"
+   conda create -n scgo-uma  python=3.13 sqlite pip -c conda-forge -y
+   conda activate scgo-uma  && pip install -e ".[uma,dev]"
 
-   # UMA + dev
-   conda create -n scgo-uma python=3.13 sqlite pip -c conda-forge -y
-   conda activate scgo-uma && pip install -e ".[uma,dev]"
-
-   # UPET + dev
    conda create -n scgo-upet python=3.13 sqlite pip -c conda-forge -y
    conda activate scgo-upet && pip install -e ".[upet,dev]"
 
 Parallel jobs and HPC
 ---------------------
 
-Run folders are unique (``run_YYYYMMDD_HHMMSS_ffffff``), so parallel jobs under
-the same parent usually write different ``*.db`` files. Prefer one output
-directory (or scratch) per job when sharing a filesystem.
-
-SQLite defaults to WAL off (fewer ``-wal``/``-shm`` issues on Lustre/GPFS/NFS).
-Database discovery always merges the in-process registry with a ``run_*/``
-filesystem scan so databases written on disk outside the current registry are
-never missed.
-
-Set ``SCGO_LOCAL_DEV=1`` or ``configure_logging(..., hpc_mode=False)`` for
-noisier local logs.
-
-**Parallelism:** SCGO defaults to a single worker so it does not oversubscribe
-the host alongside internal BLAS / MACE / TorchSIM thread pools. A single
-top-level knob, ``n_jobs`` in ``go_params``, scales every CPU-bound stage at
-once (GA population initialization, GA offspring construction, post-GO
-validation):
-
-- ``1`` (default): sequential
-- ``-1``: use every process-available CPU (respects CPU affinity, cgroup, and SLURM allocation limits)
-- ``-2``: use every process-available CPU except one (respects CPU affinity, cgroup, and SLURM allocation limits; good default on shared nodes)
-- ``N``: cap to ``N`` workers
-
-Per-stage keys (``optimizer_params["ga"]["n_jobs_population_init"]``,
-``optimizer_params["ga"]["n_jobs_offspring"]``, and ``validation_n_jobs``)
-override the top-level knob; ``None`` inherits it.
-
-.. code-block:: python
-
-   from scgo import run_go
-   from scgo.param_presets import get_default_params
-
-   params = get_default_params()
-   params["n_jobs"] = -2  # all CPUs but one, across every parallel stage
-
-   results = run_go("Pt5", params=params, seed=42, system_type="gas_cluster")
+- **Shared filesystems:** Each run writes to a unique timestamp directory
+  (``run_YYYYMMDD_HHMMSS_ffffff``) with SQLite WAL off by default to avoid
+  ``-wal``/``-shm`` lock issues on Lustre/GPFS/NFS. Still prefer one output
+  directory (or node-local scratch) per job.
+- **Database discovery:** Always merges the in-process registry with a
+  ``run_*/`` filesystem scan so databases written outside the current process
+  are never missed.
+- **Logging:** Set ``SCGO_LOCAL_DEV=1`` or ``configure_logging(..., hpc_mode=False)``
+  for noisier local logs.
+- **CPU parallelism:** SCGO defaults to ``n_jobs=1`` to avoid oversubscribing
+  BLAS / MACE / TorchSim threads. Set ``params["n_jobs"]`` to ``-2`` (all
+  available CPUs except one, honoring CPU affinity, cgroups, and SLURM
+  allocations), ``-1`` (all available CPUs), or a positive integer ``N`` to
+  scale GA initialization, offspring generation, and validation together.
+  Per-stage overrides live in :doc:`/parameters`.

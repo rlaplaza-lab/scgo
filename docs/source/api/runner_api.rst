@@ -1,122 +1,54 @@
-API Reference
-=============
+Runners and campaigns
+=====================
 
-High-level functions for running global optimization and transition state searches.
+High-level entry points for global optimization, transition-state search, and
+multi-composition campaigns. Parameter merge rules live in :doc:`/parameters`;
+on-disk directory layouts and timing JSON live in :doc:`/output_layout`;
+end-to-end recipes live in :doc:`/quickstart`.
 
-Main Functions
---------------
-
-**Single composition:**
-
-.. list-table::
-   :widths: 40 60
-
-   * - ``run_go(...)`` → ``list[tuple[float, Atoms]]``
-     - Optimize one composition, return list of (energy, Atoms) tuples
-   * - ``run_ts_search(...)`` → ``list[dict[str, Any]]``
-     - Find transition states for one composition
-   * - ``run_go_ts(...)`` → ``dict[str, Any]``
-     - Run GO then TS for one composition
-
-**Multiple compositions (campaigns):**
+Main runners
+------------
 
 .. list-table::
-   :widths: 40 60
+   :widths: 38 62
+   :header-rows: 1
 
-   * - ``run_go_campaign(...)`` → ``dict[str, list[tuple[float, Atoms]]]``
-     - Optimize multiple compositions; keys are on-disk ``path_key`` values
-       (formula for bare gas clusters). Failed compositions are logged and
-       skipped (empty list for that key). See :doc:`/api/initialization`.
-   * - ``run_ts_campaign(...)`` → ``dict[str, list[dict[str, Any]]]``
-     - Find TS for multiple compositions
-   * - ``run_go_ts_campaign(...)`` → ``dict[str, dict[str, Any]]``
-     - Run GO+TS for multiple compositions
+   * - Function
+     - Returns / behavior
+   * - ``run_go(...)``
+     - ``list[tuple[float, Atoms]]`` — optimize one composition
+   * - ``run_ts_search(...)``
+     - ``list[dict[str, Any]]`` — locate transition states for one composition
+   * - ``run_go_ts(...)``
+     - ``dict[str, Any]`` — run GO then TS for one composition
+   * - ``run_go_campaign(...)``
+     - ``dict[str, list[tuple[float, Atoms]]]`` — optimize multiple compositions
+       keyed by ``path_key`` (failed compositions are logged as ``[]``)
+   * - ``run_ts_campaign(...)``
+     - ``dict[str, list[dict[str, Any]]]`` — TS search across compositions
+   * - ``run_go_ts_campaign(...)``
+     - ``dict[str, dict[str, Any]]`` — GO + TS across compositions
 
-All functions accept:
+Every runner requires ``system_type`` as a call argument (see
+:doc:`/system_types`) and treats ``output_dir`` as the shared campaign root.
+``run_go`` and ``run_go_campaign`` also accept a pre-warmed
+``calculator_for_global_optimization`` (keyword immediately after
+``output_dir``) to reuse one calculator across compositions.
 
-- ``composition``: formula string (``"Pt5"``), symbol list (``["Pt"]*5``), or ASE Atoms
-- ``params`` / ``go_params``: GO parameter dictionary (``None`` or partial dict; merged with :func:`~scgo.param_presets.get_default_params` at run time)
-- ``ts_params``: TS parameter dictionary (``None`` or partial dict; merged with :func:`~scgo.param_presets.get_ts_search_params` at run time)
-- ``seed``: random seed for reproducibility (must agree across ``seed=``, ``go_params['seed']``, and ``ts_params['seed']`` when more than one is set)
-- ``system_type``: ``"gas_cluster"``, ``"surface_cluster"``, ``"gas_cluster_adsorbate"``, ``"surface_cluster_adsorbate"``, ``"surface"``, or ``"surface_adsorbate"`` (run argument only; not inside preset dicts or optimizer slots)
-- ``surface_config``: required for surface system types (run argument preferred;
-  a top-level key in ``go_params`` / ``ts_params`` is enough when the run
-  argument is omitted, and must agree when both are set)
-- ``adsorbates``: ASE Atoms or list of Atoms, required for adsorbate system types
-- ``verbosity``: 0 quiet … 3 trace (progress bars when ``verbosity >= 1``)
-- ``calculator_for_global_optimization``: optional pre-warmed ASE/MLIP calculator
-  for ``run_go`` / ``run_go_campaign``. When supplied, the campaign reuses it
-  across every composition instead of reloading the model per run. The keyword
-  sits immediately after ``output_dir``, so purely positional calls that pass
-  arguments past ``output_dir`` shift by one position.
+Composition and seed helpers
+----------------------------
 
-``scgo.runner_api`` is the public facade (implementation split across
-``runner_composition``, ``runner_params``, ``runner_go``, ``runner_ts``).
+- ``build_one_element_compositions(element, min_atoms, max_atoms)``
+- ``build_two_element_compositions(el1, el2, min_atoms, max_atoms)``
+- ``parse_composition_arg(comp_str)`` — compact formulas (``"Pt5"``,
+  ``"HO2Ru9W2"``) or comma-separated symbols (``"Pt,Pt,Au"``)
+- ``resolve_workflow_seed(*, seed_kw, go_params, ts_params)``
+- ``log_go_ts_summary(logger, summary, *, wall_time_s=None)``
 
-See :doc:`/parameters` for merge rules.
+``scgo.runner_api`` is the public facade; implementation modules live in
+:doc:`/api/runners`.
 
-Output directories
-------------------
-
-Every runner treats ``output_dir`` as the shared **campaign root** (or accepts
-an explicit ``*_searches/`` / ``*_ts_results/`` directory). See
-:doc:`/output_layout` for the full table and directory-tree examples.
-
-Complete Examples
------------------
-
-.. code-block:: python
-
-   from scgo import run_go
-   from scgo.param_presets import get_testing_params
-
-   results = run_go(
-       "Pt5",
-       params=get_testing_params(),
-       seed=42,
-       system_type="gas_cluster",
-   )
-
-See :doc:`/quickstart` for surface, adsorbate, TS, campaign, and output-layout examples.
-
-Utility Functions
------------------
-
-.. list-table::
-   :widths: 40 60
-
-   * - ``build_one_element_compositions(element, min_atoms, max_atoms)``
-     - Symbol lists for mono-element size scans (e.g. ``[["Pt", "Pt"], ["Pt", "Pt", "Pt"]]``)
-   * - ``build_two_element_compositions(el1, el2, min_atoms, max_atoms)``
-     - Symbol lists for bimetallic size scans (all ``el1``/``el2`` splits per atom count)
-   * - ``parse_composition_arg(comp_str)``
-     - Parse a compact formula with chemical capitalization (``"Pt5"``, ``"HO2Ru9W2"``),
-       or comma-separated symbols (``"Pt,Pt,Au"``; unambiguous, case-insensitive)
-   * - ``resolve_workflow_seed(*, seed_kw, go_params, ts_params)``
-     - Ensure seed consistency across params
-   * - ``log_go_ts_summary(logger, summary, *, wall_time_s=None)``
-     - Print summary of a GO+TS run
-
-Timing and Profiling
---------------------
-
-**Per-run timing**: set in ``params`` / ``go_params`` under
-``optimizer_params['ga']`` or ``bh``:
-
-- ``write_timing_json=True``: write ``{run_dir}/timing.json`` (alongside ``metadata.json``)
-- ``detailed_timing=True``: add ``per_generation`` rows (requires ``write_timing_json=True``)
-
-**TS timing**: set ``write_timing_json`` in ``ts_params`` for ``{ts_run_dir}/timing.json``.
-
-**GO+TS pipeline rollup**: when timing JSON is enabled in ``go_params`` and/or
-``ts_params``, ``run_go_ts`` writes ``go_ts_timing.json`` at the campaign root,
-and ``run_go_ts_campaign`` writes ``{path_key}_go_ts_timing.json`` per
-composition at the shared campaign root.
-
-See :doc:`/api/utils` for timing JSON layout and output-path helpers. On-disk layout and
-provenance: :doc:`/output_layout`.
-
-Module Reference
+Module reference
 ----------------
 
 .. automodule:: scgo.runner_api

@@ -54,7 +54,7 @@ def stat_sqlite_fingerprint(path: str | Path) -> SqliteFileFingerprint | None:
     """Return ``(resolved, mtime_ns, size, wal_stat, journal_stat)`` for a SQLite file.
 
     Tracks the main file alongside optional ``-wal`` and ``-journal`` sidecars.
-    Returns ``None`` when the main file cannot be ``stat``ed.
+    Returns ``None`` when ``stat`` fails on the main file.
     """
     resolved = Path(path).resolve()
     try:

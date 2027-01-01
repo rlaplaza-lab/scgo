@@ -1,13 +1,11 @@
 Cluster adsorbate placement
 ===========================
 
-Hierarchical core + rigid fragment initialization and GA repositioning.
-Configuration (:class:`~scgo.cluster_adsorbate.config.ClusterAdsorbateConfig`),
-convex-hull / planar-layer surface site discovery
-(:mod:`scgo.cluster_adsorbate.sites`), single-fragment placement
-(:mod:`scgo.cluster_adsorbate.placement`), and structural checks
-(:mod:`scgo.cluster_adsorbate.validation`) are documented under
-*Submodule reference* below.
+Hierarchical core + rigid fragment initialization, placement configuration
+(:class:`~scgo.cluster_adsorbate.config.ClusterAdsorbateConfig`), site
+discovery (:mod:`scgo.cluster_adsorbate.sites`), and GA repositioning.
+Connectivity and constraint rules are summarized in
+:doc:`/validation_and_constraints`.
 
 Hierarchical builds
 -------------------
