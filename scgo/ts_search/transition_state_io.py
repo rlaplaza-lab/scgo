@@ -35,6 +35,7 @@ from scgo.pair_selection_defaults import (
     resolve_pair_selection_gates,
 )
 from scgo.param_presets import default_energy_gap_threshold
+from scgo.surface.layers import top_slab_layer_indices
 from scgo.surface.validation import (
     validate_stored_mobile_partition_metadata,
     validate_stored_slab_adsorbate_metadata,
@@ -43,7 +44,9 @@ from scgo.system_types import SystemType
 from scgo.system_types.policy import effective_cluster_adsorbate_target_mode
 from scgo.utils.atomic_json import atomic_write_json, atomic_write_xyz
 from scgo.utils.comparators import (
+    ComparatorBlock,
     ComparatorBlocks,
+    PureInteratomicDistanceComparator,
     resolve_pair_cor_max,
 )
 from scgo.utils.helpers import (
@@ -654,21 +657,54 @@ def _filter_and_score_pairs(
                     mob_idx = [k for k in range(n_atoms0) if k not in first_fixed]
                     if mob_idx[-1] - mob_idx[0] + 1 == len(mob_idx):
                         comp_window = (mob_idx[0], mob_idx[-1] + 1)
+    surface_reg_blocks: ComparatorBlocks | None = None
+    if (
+        cfg["eff_sys_type"] == "surface"
+        and not adsorbate_aware
+        and all_same_len
+        and 0 < slab_len < n_atoms0
+    ):
+        fixed_top = tuple(
+            top_slab_layer_indices(
+                np.asarray(minima[0][1].get_positions()[:slab_len], dtype=float), 2
+            )
+        )
+        if fixed_top:
+            surface_reg_blocks = ComparatorBlocks(
+                blocks=(
+                    ComparatorBlock(role="fixed_slab", indices=fixed_top),
+                    ComparatorBlock(
+                        role="mobile_slab",
+                        indices=tuple(range(slab_len, n_atoms0)),
+                    ),
+                )
+            )
+    shared_comp = (
+        PureInteratomicDistanceComparator(
+            tol=cfg["similarity_tolerance"],
+            pair_cor_max=resolved_sim_pair_cor,
+            mic=cfg["mic"],
+            blocks=surface_reg_blocks,
+        )
+        if surface_reg_blocks is not None
+        else _build_distance_comparator(
+            n_atoms=n_atoms0,
+            tol=cfg["similarity_tolerance"],
+            pair_cor_max=resolved_sim_pair_cor,
+            mic=cfg["mic"],
+            index_window=comp_window,
+            n_top=max(0, n_atoms0 - slab_len),
+        )
+    )
     cfg.update(
         {
             "fingerprint_core": fingerprint_core,
             "n_atoms0": n_atoms0,
             "comp_window": comp_window,
-            "use_direct_comp": comp_window is not None,
+            "use_direct_comp": comp_window is not None
+            or surface_reg_blocks is not None,
             "resolved_sim_pair_cor": resolved_sim_pair_cor,
-            "shared_comparator": _build_distance_comparator(
-                n_atoms=n_atoms0,
-                tol=cfg["similarity_tolerance"],
-                pair_cor_max=resolved_sim_pair_cor,
-                mic=cfg["mic"],
-                index_window=comp_window,
-                n_top=max(0, n_atoms0 - slab_len),
-            ),
+            "shared_comparator": shared_comp,
             "overlay_fp_cache": {},
         }
     )

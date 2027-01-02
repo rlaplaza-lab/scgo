@@ -2201,3 +2201,80 @@ def test_database_transaction_rollback_failure_and_misc_db_guards(
     assert len(only_minima) == 1
     assert only_minima[0][0] == pytest.approx(-5.0)
     assert len(all_rows) == 2
+
+
+def test_database_glob_guard_ro_probe_retry_and_untagged_index_regressions(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """setup_database rejects globs; RO probe works without species rows; retry validates log_level; index & untagged warn."""
+    import contextlib
+    import logging
+    import sqlite3
+
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+
+    from scgo.algorithms.basinhopping_go import bh_go
+    from scgo.database import discovery as disc
+    from scgo.database.connection import close_data_connection
+    from scgo.database.helpers import extract_minima_from_database_file, setup_database
+    from scgo.database.sync import RetryConfig, database_retry
+    from scgo.exceptions import SCGOValidationError
+
+    tmpl = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[10, 10, 10])
+    for bad_name in ("ga_[1].db", "ga_*.db", "ga_?.db"):
+        with pytest.raises(SCGOValidationError, match="db_filename"):
+            setup_database(
+                output_dir=str(tmp_path), db_filename=bad_name, atoms_template=tmpl
+            )
+
+    da = setup_database(
+        output_dir=str(tmp_path), db_filename="ro_probe.db", atoms_template=tmpl
+    )
+    pt2 = tmpl.copy()
+    da.add_unrelaxed_candidate(pt2, description="init:seed")
+    pt2.info["key_value_pairs"] = {"raw_score": -1.0}
+    da.add_relaxed_step(pt2)
+    close_data_connection(da, log_errors=False)
+    db_path = tmp_path / "ro_probe.db"
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        conn.execute("DELETE FROM species")
+        conn.commit()
+    assert disc._probe_db_stoichiometry_ro(db_path) == {"Pt": 2}
+
+    for bad_level in (None, "bogus_level"):
+        with pytest.raises(SCGOValidationError, match="log_level"):
+            database_retry(
+                lambda: 42,
+                config=RetryConfig(max_retries=1),
+                log_level=bad_level,  # type: ignore[arg-type]
+            )
+
+    pt2_bh = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[12, 12, 12])
+    pt2_bh.calc = EMT()
+    bh_dir = tmp_path / "bh_idx"
+    bh_go(
+        pt2_bh,
+        output_dir=str(bh_dir),
+        niter=1,
+        niter_local_relaxation=2,
+        verbosity=0,
+        rng=np.random.default_rng(0),
+    )
+    with contextlib.closing(sqlite3.connect(str(bh_dir / "bh_go.db"))) as conn:
+        idx_names = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert "idx_systems_final_unique_json" in idx_names
+    with caplog.at_level(logging.WARNING, logger="scgo.database.helpers"):
+        assert (
+            extract_minima_from_database_file(
+                bh_dir / "bh_go.db", run_id="r1", require_final=True
+            )
+            == []
+        )
+    assert any(
+        "none tagged final_unique_minimum=True" in r.getMessage()
+        for r in caplog.records
+    )

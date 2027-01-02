@@ -477,3 +477,54 @@ def test_add_r2scan_d3_hessian_adds_d3_term_and_reuses_f64_model(
     np.testing.assert_allclose(
         disp.add_r2scan_d3_hessian(holder, atoms, h_base), h_base
     )
+
+
+def test_mace_matpes_url_preserves_r2scan_dispersion_and_stress_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MaceUrls.mace_matpes_0 keeps r2SCAN-D3 default and wrap propagates compute_stress."""
+    from types import SimpleNamespace
+
+    from scgo.calculators import dispersion as disp
+    from scgo.calculators.mace_helpers import MaceUrls
+
+    url = MaceUrls.mace_matpes_0
+    assert disp.resolve_mace_dispersion_xc(url) == "r2scan"
+    assert disp.resolve_mace_dispersion_xc(url, "r2scan") == "r2scan"
+    assert (
+        disp.resolve_relaxer_dispersion_xc(
+            model_kind="mace",
+            mace_model_name=url,
+            dispersion_xc=disp.DISPERSION_UNSET,
+            supplied_model=False,
+        )
+        == "r2scan"
+    )
+    kw: dict[str, Any] = {"dispersion_xc": "r2scan"}
+    disp.drop_mace_dispersion_unless_matpes(kw, url, explicit=False)
+    assert kw["dispersion_xc"] == "r2scan"
+
+    captured_stress: list[bool] = []
+
+    def _fake_make_d3(*, device: Any, dtype: Any, compute_stress: bool = False) -> Any:
+        captured_stress.append(bool(compute_stress))
+        return SimpleNamespace(
+            device=device, dtype=dtype, compute_stress=bool(compute_stress)
+        )
+
+    class _FakeSumModel:
+        def __init__(self, *models: Any) -> None:
+            self.models = models
+            self.compute_stress = all(m.compute_stress for m in models)
+
+    monkeypatch.setattr(disp, "make_r2scan_d3_model", _fake_make_d3)
+    torch = pytest.importorskip("torch")
+    ts_iface = pytest.importorskip("torch_sim.models.interface")
+    monkeypatch.setattr(ts_iface, "SumModel", _FakeSumModel)
+
+    parent_stress = SimpleNamespace(
+        device=torch.device("cpu"), dtype=torch.float64, compute_stress=True
+    )
+    wrapped = disp.wrap_model_with_r2scan_d3(parent_stress)
+    assert captured_stress == [True]
+    assert wrapped.compute_stress is True

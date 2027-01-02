@@ -1,12 +1,11 @@
 name: Modal GPU tests
 
-# Full CUDA suites on Modal H100 (see tests/README.md). Weekly smoke and full
-# T4 runs stay on Kaggle (kaggle-gpu.yml). MACE and UPET run in separate
-# containers (mutually exclusive extras) by default; UMA can be opted into on
-# manual dispatch when repo secret HF_TOKEN (with gated fairchem model access)
-# is configured.
+# Full CUDA suites on Modal H100 (see tests/README.md). Weekly smoke T4 runs
+# stay on Kaggle (kaggle-gpu.yml). MACE, UPET, and UMA run in separate
+# containers (mutually exclusive extras); UMA uses repo secret HF_TOKEN
+# (runtime-only secret, never cached in image layers).
 #
-# mode=full (default / monthly cron): entire requires_cuda suite per MLIP.
+# mode=full (default / monthly cron): entire requires_cuda suite per MLIP (not benchmark).
 # mode=smoke: short gpu_smoke markers (manual only; prefer Kaggle for weekly).
 
 on:
@@ -30,14 +29,14 @@ on:
       marker:
         description: >
           Optional pytest marker override for all suites. Leave empty to use
-          suite defaults for the selected mode. Always excludes benchmark.
+          suite defaults for the selected mode. Always excludes not benchmark.
         required: false
         default: ""
         type: string
       suite:
         description: >
-          Which MLIP suite(s) to run (default: all = mace + upet). Pick mace,
-          upet, or uma when iterating to avoid burning extra Modal credits.
+          Which MLIP suite(s) to run (default: all = mace + upet + uma). Pick
+          mace, upet, or uma when iterating to avoid burning extra Modal credits.
         required: false
         default: all
         type: choice
@@ -46,23 +45,16 @@ on:
           - mace
           - upet
           - uma
-      include_uma:
-        description: >
-          Also run the UMA CUDA suite (requires repo secret HF_TOKEN with
-          gated fairchem model access; runtime-only secret, never cached).
-        required: false
-        default: false
-        type: boolean
   schedule:
     # Monthly full suite (2nd of month 04:29 UTC; off-peak, avoiding 1st-of-month
-    # and top-of-hour rush). Weekly smoke/full run on Kaggle.
+    # and top-of-hour rush). Weekly smoke runs on Kaggle.
     - cron: "29 4 2 * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: modal-gpu-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}-${{ github.event.inputs.mode || 'full' }}-${{ github.event.inputs.suite || 'all' }}-${{ github.event.inputs.include_uma || 'false' }}
+  group: modal-gpu-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}-${{ github.event.inputs.mode || 'full' }}-${{ github.event.inputs.suite || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -73,18 +65,14 @@ jobs:
     outputs:
       ref: ${{ steps.cfg.outputs.ref }}
       mode: ${{ steps.cfg.outputs.mode }}
-      timeout_seconds: ${{ steps.cfg.outputs.timeout_seconds }}
       suites: ${{ steps.cfg.outputs.suites }}
     steps:
       - name: Resolve inputs and suites
         id: cfg
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_REF: ${{ github.event.inputs.ref }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
-          INPUT_MARKER: ${{ github.event.inputs.marker }}
           INPUT_SUITE: ${{ github.event.inputs.suite }}
-          INCLUDE_UMA: ${{ github.event.inputs.include_uma }}
         run: |
           python - <<'PY'
           import json
@@ -93,26 +81,14 @@ jobs:
 
           ref = os.environ.get("INPUT_REF") or "main"
           mode = os.environ.get("INPUT_MODE") or "full"
-          marker = (os.environ.get("INPUT_MARKER") or "").strip()
           suite = (os.environ.get("INPUT_SUITE") or "all").strip()
-          is_dispatch = os.environ.get("EVENT_NAME") == "workflow_dispatch"
-          include_uma = is_dispatch and os.environ.get("INCLUDE_UMA") == "true"
+          suites = [suite] if suite in ("mace", "upet", "uma") else ["mace", "upet", "uma"]
 
-          if suite == "uma":
-              suites = ["uma"] if is_dispatch else ["mace", "upet"]
-          elif suite in ("mace", "upet"):
-              suites = [suite] + (["uma"] if include_uma else [])
-          else:
-              suites = ["mace", "upet"] + (["uma"] if include_uma else [])
-
-          timeout_seconds = 3600 if mode == "smoke" and not marker else 10800
-          out = Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8")
-          with out:
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
               out.write(f"ref={ref}\n")
               out.write(f"mode={mode}\n")
-              out.write(f"timeout_seconds={timeout_seconds}\n")
               out.write(f"suites={json.dumps(suites)}\n")
-          print(f"Resolved ref={ref} mode={mode} suites={suites} timeout_seconds={timeout_seconds}")
+          print(f"Resolved ref={ref} mode={mode} suites={suites}")
           PY
 
   modal-gpu:
@@ -131,23 +107,6 @@ jobs:
       HF_TOKEN: ${{ matrix.suite == 'uma' && secrets.HF_TOKEN || '' }}
       MODAL_IMAGE_BUILDER_VERSION: "2025.06"
     steps:
-      - name: Resolve suite marker
-        id: cfg
-        env:
-          MODE: ${{ needs.prepare.outputs.mode }}
-          INPUT_MARKER: ${{ github.event.inputs.marker }}
-          SUITE: ${{ matrix.suite }}
-        run: |
-          if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="(${INPUT_MARKER}) and requires_${SUITE} and not benchmark"
-          elif [ "${MODE}" = "smoke" ]; then
-            MARKER="gpu_smoke and requires_${SUITE} and not benchmark"
-          else
-            MARKER="requires_cuda and requires_${SUITE} and not benchmark"
-          fi
-          echo "marker=${MARKER}" >> "$GITHUB_OUTPUT"
-          echo "Resolved suite=${SUITE} mode=${MODE} marker=${MARKER}"
-
       - name: Check Modal secrets
         env:
           SUITE: ${{ matrix.suite }}
@@ -211,6 +170,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Resolve suite marker and timeout
+        id: cfg
+        env:
+          MODE: ${{ needs.prepare.outputs.mode }}
+          INPUT_MARKER: ${{ github.event.inputs.marker }}
+          SUITE: ${{ matrix.suite }}
+        run: python .github/scripts/gpu_ci_common.py resolve-marker "${SUITE}" "${MODE}" "${INPUT_MARKER}"
+
       - name: Install Modal
         run: |
           python -m pip install --upgrade pip
@@ -221,4 +188,4 @@ jobs:
           modal run .github/scripts/modal_gpu_ci.py \
             --mlip-extra "${{ matrix.suite }}" \
             --marker "${{ steps.cfg.outputs.marker }}" \
-            --timeout-seconds "${{ needs.prepare.outputs.timeout_seconds }}"
+            --timeout-seconds "${{ steps.cfg.outputs.timeout_seconds }}"

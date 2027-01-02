@@ -602,7 +602,6 @@ def _finalize_neb_result(
     n_slab: int | _Unset = _UNSET,
     force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None = None,
     hessian_fn: Callable[[Atoms], np.ndarray | None] | None = None,
-    system_type: SystemType | None | _Unset = _UNSET,
     require_first_order_saddle: bool | None = None,
     hessian_max_mobile: int | None | _Unset = _UNSET,
 ) -> None:
@@ -630,8 +629,6 @@ def _finalize_neb_result(
     )
     if not isinstance(n_slab, _Unset):
         mech_kwargs["n_slab"] = n_slab
-    if not isinstance(system_type, _Unset):
-        mech_kwargs["system_type"] = system_type
     eff_n_slab = int(mech_kwargs.get("n_slab", 0))
     eff_max_spurious_barrier = (
         neb_cfg.neb_max_spurious_barrier

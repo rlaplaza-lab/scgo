@@ -675,7 +675,7 @@ class CutAndSplicePairing(OffspringCreator):
         a2_copy.set_constraint()
         preserve_sheet = slab_is_search_target(self.system_type)
         keep_frame = preserve_sheet or (self.target_tags is not None)
-        can_project = (not preserve_sheet) and is_blmin_projectable(
+        can_project = is_blmin_projectable(
             a1_copy.get_atomic_numbers(),
             self.blmin,
             slab_numbers=self.slab.get_atomic_numbers()
@@ -841,38 +841,40 @@ class CutAndSplicePairing(OffspringCreator):
                     fallback_pos = newpos
 
             if fallback_pos is not None:
-                repaired_pos = self._seat_if_surface(
-                    project_steric_and_connectivity(
-                        fallback_pos,
-                        prepared.numbers,
-                        self.blmin,
-                        cell=cell_arr,
-                        pbc=prepared.pbc,
-                        tags=prepared.orig_tags,
-                        use_tags=self.use_tags,
-                        split_tag_zero=self._split_tag_zero(),
-                        movable_mask=movable_mask,
-                        slab=self.slab
-                        if self.test_dist_to_slab and len(self.slab) > 0
-                        else None,
-                        test_dist_to_slab=self.test_dist_to_slab,
-                        use_mic=use_mic_seam,
-                        check_connectivity=eff_conn,
-                        connectivity_factor=self.connectivity_factor,
-                        surface_normal_axis=self.surface_normal_axis,
-                        max_steps=DEFAULT_LOCAL_RELIEF_MAX_STEPS,
-                        margin=DEFAULT_PROJECTION_MARGIN,
-                        rng=self.rng,
-                        req_matrix=prepared.req_matrix,
-                        req_cross_mov=(
-                            self._slab_seat_tables(prepared.numbers)[0]
-                            if (self.test_dist_to_slab and len(self.slab) > 0)
-                            else None
-                        ),
-                    ),
+                repaired_pos = project_steric_and_connectivity(
+                    fallback_pos,
                     prepared.numbers,
-                    movable_mask,
+                    self.blmin,
+                    cell=cell_arr,
+                    pbc=prepared.pbc,
+                    tags=prepared.orig_tags,
+                    use_tags=self.use_tags,
+                    split_tag_zero=self._split_tag_zero(),
+                    movable_mask=movable_mask,
+                    slab=self.slab
+                    if self.test_dist_to_slab and len(self.slab) > 0
+                    else None,
+                    test_dist_to_slab=self.test_dist_to_slab,
+                    use_mic=use_mic_seam,
+                    check_connectivity=eff_conn,
+                    connectivity_factor=self.connectivity_factor,
+                    surface_normal_axis=self.surface_normal_axis,
+                    max_steps=DEFAULT_LOCAL_RELIEF_MAX_STEPS,
+                    margin=DEFAULT_PROJECTION_MARGIN,
+                    rng=self.rng,
+                    req_matrix=prepared.req_matrix,
+                    req_cross_mov=(
+                        self._slab_seat_tables(prepared.numbers)[0]
+                        if (self.test_dist_to_slab and len(self.slab) > 0)
+                        else None
+                    ),
                 )
+                if not preserve_sheet:
+                    repaired_pos = self._seat_if_surface(
+                        repaired_pos,
+                        prepared.numbers,
+                        movable_mask,
+                    )
                 if not self._positions_clash(
                     prepared.numbers,
                     repaired_pos,

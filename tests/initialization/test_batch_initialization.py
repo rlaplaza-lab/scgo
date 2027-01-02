@@ -489,3 +489,67 @@ def test_seed_growth_forwards_blmin_ratio_none(
     )
     assert out is not None
     assert seen == [None]
+
+
+def test_batch_init_mode_scope_and_template_weight_growth_regressions() -> None:
+    """Invalid mode rejected with plan; emit_init_diagnostics keeps scope; template weights & <4-atom growth."""
+    import numpy as np
+    from ase import Atoms
+
+    from scgo.exceptions import SCGOValidationError
+    from scgo.initialization.initialization_config import (
+        TEMPLATE_DIVERSITY_BOOST_FACTOR,
+    )
+    from scgo.initialization.initializers import (
+        _ACTIVE_INIT_DIAGNOSTICS,
+        batch_init_diagnostics_scope,
+        create_initial_cluster_batch,
+        emit_init_diagnostics,
+        plan_batch_initialization,
+    )
+    from scgo.initialization.strategy_allocation import _calculate_template_weight
+    from scgo.initialization.templates import (
+        generate_template_matches,
+        grow_template_via_facets,
+    )
+
+    rng = np.random.default_rng(7)
+    plan = plan_batch_initialization(["Pt", "Pt"], 1, rng, mode="random_spherical")
+    with pytest.raises(SCGOValidationError, match='Unsupported mode: "bogus_mode"'):
+        create_initial_cluster_batch(["Pt", "Pt"], 1, rng, mode="bogus_mode", plan=plan)
+
+    with batch_init_diagnostics_scope():
+        before_collector = _ACTIVE_INIT_DIAGNOSTICS.get()
+        assert before_collector is not None
+        emit_init_diagnostics(1, verbosity=0)
+        assert _ACTIVE_INIT_DIAGNOSTICS.get() is before_collector
+
+    rare = _calculate_template_weight("octahedron", 1, {"octahedron": 1, "cube": 9}, 10)
+    common = _calculate_template_weight(
+        "octahedron", 1, {"octahedron": 9, "cube": 1}, 10
+    )
+    assert rare - common == pytest.approx(TEMPLATE_DIVERSITY_BOOST_FACTOR * 0.8)
+
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    grown = grow_template_via_facets(
+        pt2,
+        ["Pt", "Pt", "Pt"],
+        1.0,
+        16.0,
+        np.random.default_rng(0),
+        min_distance_factor=0.7,
+    )
+    assert grown is not None and len(grown) == 3
+    exact_6 = generate_template_matches(
+        ["Pt"] * 6,
+        6,
+        rng=np.random.default_rng(0),
+        include_exact=True,
+        include_near=False,
+    )
+    poly_types = {
+        str(a.info.get("template_type"))
+        for a in exact_6
+        if not str(a.info.get("template_type", "")).startswith("symmetry:")
+    }
+    assert poly_types == {"octahedron"}

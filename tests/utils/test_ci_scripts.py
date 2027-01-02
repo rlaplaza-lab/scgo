@@ -251,6 +251,24 @@ def test_modal_install_deps_filtering_and_modal_module_import(
     modal_mod = _load_script_module("modal_gpu_ci_import_test", "modal_gpu_ci.py")
     assert modal_mod.MLIP_EXTRA in ("mace", "upet", "uma")
 
+    # Shared marker/timeout resolver & bundle exclusions in gpu_ci_common.
+    common = _load_script_module("gpu_ci_common_cfg", "gpu_ci_common.py")
+    assert common.resolve_gpu_marker_and_timeout("mace", "smoke") == (
+        "gpu_smoke and requires_mace and not benchmark",
+        3600,
+    )
+    assert common.resolve_gpu_marker_and_timeout("uma", "full") == (
+        "requires_cuda and requires_uma and not benchmark",
+        10800,
+    )
+    assert common.resolve_gpu_marker_and_timeout("upet", "smoke", "slow") == (
+        "(slow) and requires_upet and not benchmark",
+        10800,
+    )
+    assert "--exclude=.git" in common.tar_exclude_args()
+    assert ".git/**" in common.modal_ignore_patterns()
+    assert common.modal_ignore_patterns() == modal_mod.IGNORE
+
 
 # ---------------------------------------------------------------------------
 # kaggle_run_kernel.py

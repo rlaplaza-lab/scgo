@@ -603,3 +603,71 @@ def test_safe_path_segment_and_atomic_json_error_wrapping(tmp_path: Path) -> Non
     with pytest.raises(SCGOFileError, match="serialize JSON"):
         atomic_write_json(str(bad_json), {"nan": float("nan")})
     assert not list(tmp_path.glob(".tmp_*.json"))
+
+
+def test_run_helpers_validation_xyz_error_and_config_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """fmax validation, XYZ SCGOFileError wrapping, finite_float_or_none, knob names, and log formatting."""
+    import logging
+    import os
+
+    from ase import Atoms
+
+    import scgo
+    from scgo.exceptions import SCGOFileError
+    from scgo.param_presets import get_default_params
+    from scgo.utils import atomic_json as aj_mod
+    from scgo.utils.helpers import finite_float_or_none
+    from scgo.utils.parallel_workers import resolve_n_jobs_to_workers
+    from scgo.utils.run_helpers import (
+        log_configuration,
+        prepare_algorithm_kwargs,
+        resolve_auto_params,
+    )
+
+    for bad_fmax in ("auto", -1.0, 0.0, True):
+        with pytest.raises(SCGOValidationError, match="fmax"):
+            resolve_auto_params(
+                chosen_go="ga",
+                algo_params={"fmax": bad_fmax},
+                composition=["Pt", "Pt"],
+                system_type="gas_cluster",
+            )
+
+    monkeypatch.setattr(
+        aj_mod,
+        "ase_write",
+        lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad xyz payload")),
+    )
+    with pytest.raises(SCGOFileError, match="Failed to serialize XYZ"):
+        aj_mod.atomic_write_xyz(str(tmp_path / "out.xyz"), Atoms("H"))
+
+    assert finite_float_or_none("bad") is None and finite_float_or_none(True) is None
+    assert finite_float_or_none("1.5") == pytest.approx(1.5)
+    with pytest.raises(SCGOValidationError, match="validation_n_jobs"):
+        resolve_n_jobs_to_workers(0, name="validation_n_jobs")
+
+    params: dict[str, Any] = dict(get_default_params())
+    with caplog.at_level(logging.INFO, logger="scgo.utils.run_helpers"):
+        log_configuration(
+            params, "bh", "Pt2", 2, {"temperature": 1e-9, "fmax": 1e-7}, verbosity=1
+        )
+    joined = "\n".join(r.getMessage() for r in caplog.records)
+    assert "1e-09" in joined and "1e-07" in joined and "0.000000" not in joined
+    kw = prepare_algorithm_kwargs(
+        {"niter": 1, "fmax": 0.05},
+        params,
+        chosen_go="simple",
+        system_type="gas_cluster",
+        composition=["Pt", "Pt"],
+    )
+    assert "niter" not in kw
+
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("SCGO_SKIP_PYTORCH_CONFIG", "1")
+    scgo.configure()
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+    monkeypatch.delenv("SCGO_SKIP_PYTORCH_CONFIG")
+    scgo.configure()
+    assert os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"

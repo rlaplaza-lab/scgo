@@ -39,7 +39,6 @@ def _validate_adsorbate_fields(
     adsorbate_fragment_lengths: Any = None,
     fragment_anchor_index: Any = None,
     fragment_bond_axis: Any = None,
-    prefix: str = "",
     check_sum: bool = False,
     check_bounds: bool = False,
 ) -> list[int] | None:
@@ -52,13 +51,13 @@ def _validate_adsorbate_fields(
             isinstance(vals, list) and all(_is_nonempty_str(s) for s in vals)
         ):
             raise SCGOValidationError(
-                f"{prefix}adsorbate_definition[{field_name!r}] must be a list[str] of non-empty symbols."
+                f"adsorbate_definition[{field_name!r}] must be a list[str] of non-empty symbols."
             )
 
     ads_len = len(adsorbate_symbols or [])
     parsed_lengths: list[int] = []
     if adsorbate_fragment_lengths is not None:
-        len_label = f"{prefix}adsorbate_definition['adsorbate_fragment_lengths']"
+        len_label = "adsorbate_definition['adsorbate_fragment_lengths']"
         if not isinstance(adsorbate_fragment_lengths, list):
             raise SCGOValidationError(f"{len_label} must be a list[int].")
         parsed_lengths = parse_positive_fragment_lengths(
@@ -76,7 +75,7 @@ def _validate_adsorbate_fields(
     max_frag_len = max(eff_lengths) if eff_lengths else 0
 
     if fragment_anchor_index is not None:
-        anchor_label = f"{prefix}adsorbate_definition['fragment_anchor_index']"
+        anchor_label = "adsorbate_definition['fragment_anchor_index']"
         anchor_int = validate_anchor_index(fragment_anchor_index, label=anchor_label)
         if check_bounds and eff_lengths and anchor_int >= max_frag_len:
             raise SCGOValidationError(
@@ -86,7 +85,7 @@ def _validate_adsorbate_fields(
 
     if fragment_bond_axis is None:
         return None
-    axis_label = f"{prefix}adsorbate_definition['fragment_bond_axis']"
+    axis_label = "adsorbate_definition['fragment_bond_axis']"
     ia, ja = validate_bond_axis(fragment_bond_axis, label=axis_label)
     if check_bounds and eff_lengths and (ia >= max_frag_len or ja >= max_frag_len):
         raise SCGOValidationError(

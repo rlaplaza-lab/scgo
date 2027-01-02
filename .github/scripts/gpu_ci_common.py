@@ -20,8 +20,70 @@ from typing import Any
 SYNTHETIC_FAILURE_TOKEN = "scgo-simulated-failure"
 TIMEOUT_RESERVE_SECONDS = 120
 SIGTERM_GRACE_SECONDS = 15
+SMOKE_TIMEOUT_SECONDS = 3600
+FULL_TIMEOUT_SECONDS = 10800
+
+# Source paths excluded from both Kaggle tarballs and Modal repo mounts.
+# Entries starting with "**/" match anywhere; others are repo-root paths.
+BUNDLE_EXCLUDE_PATTERNS: tuple[str, ...] = (
+    ".git",
+    "dist",
+    "*_searches",
+    "*_ts_results",
+    "benchmark/results",
+    "examples/results",
+    "**/__pycache__",
+    "**/*.pyc",
+    ".pytest_cache",
+    ".kaggle",
+    "**/kaggle.json",
+    ".env",
+)
 
 _MAX_OOM_LINES = 20
+
+
+def modal_ignore_patterns() -> list[str]:
+    """Return Modal ``add_local_dir(ignore=...)`` globs derived from ``BUNDLE_EXCLUDE_PATTERNS``."""
+    out: list[str] = []
+    for pat in BUNDLE_EXCLUDE_PATTERNS:
+        out.append(pat)
+        if not pat.startswith("**/") and pat != ".env":
+            out.append(f"{pat}/**")
+    return out
+
+
+def tar_exclude_args() -> list[str]:
+    """Return GNU ``tar --exclude=...`` arguments derived from ``BUNDLE_EXCLUDE_PATTERNS``."""
+    args: list[str] = []
+    for pat in BUNDLE_EXCLUDE_PATTERNS:
+        if pat == ".git" or pat.startswith("**/"):
+            args.append(f"--exclude={pat}")
+        else:
+            args.append(f"--exclude=./{pat}")
+    return args
+
+
+def resolve_gpu_marker_and_timeout(
+    suite: str, mode: str, input_marker: str = ""
+) -> tuple[str, int]:
+    """Return ``(pytest_marker, timeout_seconds)`` for a GPU CI suite/mode.
+
+    Always excludes ``not benchmark``.
+    """
+    cleaned = input_marker.strip()
+    if cleaned:
+        marker = f"({cleaned}) and requires_{suite} and not benchmark"
+    elif mode == "smoke":
+        marker = f"gpu_smoke and requires_{suite} and not benchmark"
+    else:
+        marker = f"requires_cuda and requires_{suite} and not benchmark"
+    timeout_s = (
+        SMOKE_TIMEOUT_SECONDS
+        if mode == "smoke" and not cleaned
+        else FULL_TIMEOUT_SECONDS
+    )
+    return marker, timeout_s
 
 
 def log(message: str) -> None:
@@ -269,3 +331,33 @@ def run_pytest_suite(
             log(f"  OOM> {line}")
         return int(returncode or 1)
     return int(returncode)
+
+
+def _cli() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "tar-excludes":
+        for arg in tar_exclude_args():
+            print(arg)
+        return 0
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "resolve-marker":
+        suite, mode = sys.argv[2], sys.argv[3]
+        input_marker = sys.argv[4] if len(sys.argv) == 5 else ""
+        marker, timeout_s = resolve_gpu_marker_and_timeout(suite, mode, input_marker)
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with Path(gh_out).open("a", encoding="utf-8") as handle:
+                handle.write(f"marker={marker}\n")
+                handle.write(f"timeout_seconds={timeout_s}\n")
+        log(
+            f"Resolved suite={suite} mode={mode} marker={marker} "
+            f"timeout_seconds={timeout_s}"
+        )
+        return 0
+    print(
+        f"Usage: {sys.argv[0]} tar-excludes | resolve-marker <suite> <mode> [marker]",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())

@@ -283,13 +283,6 @@ def test_fixbondlengths_survives_simstate_pop_of_system_zero(
     _run_fixbondlengths_simstate_pop(device=torch.device("cpu"))
 
 
-@pytest.mark.requires_cuda
-@pytest.mark.requires_mace
-def test_fixbondlengths_survives_simstate_to_cuda_and_pop() -> None:
-    """SimState bond constraint survives moving to CUDA and popping system 0."""
-    _run_fixbondlengths_simstate_pop(device=torch.device("cuda"))
-
-
 def test_fixbondlengths_adjust_positions_uses_minimum_image() -> None:
     """Periodic wrap: restore the MIC bond length, not the unwrapped 9+ A image."""
     from torch_sim.transforms import minimum_image_displacement

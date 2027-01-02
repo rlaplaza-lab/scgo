@@ -9,19 +9,11 @@ from __future__ import annotations
 
 from scgo.surface.config import (
     SurfaceSystemConfig,
-    full_adsorbate_slab_composition,
     normalize_slab_pbc,
 )
-from scgo.surface.partition import (
-    SlabSearchPartition,
-    prepare_slab_search_surface_config,
-    resolve_slab_search_partition,
-)
 from scgo.surface.presets import (
-    DEFAULT_GRAPHENE_CELL_HEIGHT,
     DEFAULT_GRAPHITE_SLAB_LAYERS,
     DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
-    DEFAULT_GRAPHITE_SLAB_VACUUM,
     build_defected_graphite_slab,
     build_graphene_slab,
     build_graphite_slab,
@@ -36,20 +28,11 @@ from scgo.utils.lazy_exports import lazy_submodule_dir, lazy_submodule_getattr
 
 __all__ = [
     "SurfaceSystemConfig",
-    "full_adsorbate_slab_composition",
-    "attach_slab_constraints",
     "attach_slab_constraints_from_surface_config",
-    "surface_slab_constraint_summary",
     "create_deposited_cluster",
-    "create_deposited_cluster_batch",
-    "validate_stored_mobile_partition_metadata",
-    "validate_stored_slab_adsorbate_metadata",
     "validate_supported_cluster_deposit",
-    "validate_surface_config_slab_prefix",
     "DEFAULT_GRAPHITE_SLAB_LAYERS",
     "DEFAULT_GRAPHITE_SLAB_REPEAT_XY",
-    "DEFAULT_GRAPHITE_SLAB_VACUUM",
-    "DEFAULT_GRAPHENE_CELL_HEIGHT",
     "build_graphite_slab",
     "build_defected_graphite_slab",
     "build_n_doped_graphite_slab",
@@ -59,9 +42,6 @@ __all__ = [
     "make_graphite_surface_config",
     "make_defected_graphite_surface_config",
     "make_n_doped_graphite_surface_config",
-    "SlabSearchPartition",
-    "prepare_slab_search_surface_config",
-    "resolve_slab_search_partition",
     "normalize_slab_pbc",
     "clear_surface_caches",
 ]
@@ -77,38 +57,17 @@ def clear_surface_caches() -> None:
 
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
-    "attach_slab_constraints": ("scgo.surface.constraints", "attach_slab_constraints"),
     "attach_slab_constraints_from_surface_config": (
         "scgo.surface.constraints",
         "attach_slab_constraints_from_surface_config",
-    ),
-    "surface_slab_constraint_summary": (
-        "scgo.surface.constraints",
-        "surface_slab_constraint_summary",
     ),
     "create_deposited_cluster": (
         "scgo.surface.deposition",
         "create_deposited_cluster",
     ),
-    "create_deposited_cluster_batch": (
-        "scgo.surface.deposition",
-        "create_deposited_cluster_batch",
-    ),
-    "validate_stored_mobile_partition_metadata": (
-        "scgo.surface.validation",
-        "validate_stored_mobile_partition_metadata",
-    ),
-    "validate_stored_slab_adsorbate_metadata": (
-        "scgo.surface.validation",
-        "validate_stored_slab_adsorbate_metadata",
-    ),
     "validate_supported_cluster_deposit": (
         "scgo.surface.validation",
         "validate_supported_cluster_deposit",
-    ),
-    "validate_surface_config_slab_prefix": (
-        "scgo.surface.validation",
-        "validate_surface_config_slab_prefix",
     ),
 }
 

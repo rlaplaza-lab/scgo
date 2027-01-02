@@ -119,7 +119,11 @@
     overlay, cached ragged `DiversityScorer` descriptors, skipped zero-weight
     comparator blocks and unchanged SQLite DB row updates, batched SQLite
     `species`/`final_id` queries, and single-open `setup_database` initialization.
-  - Converged Kaggle/Modal GPU CI on `.github/scripts/gpu_ci_common.py`,
+  - Converged Kaggle/Modal GPU CI on `.github/scripts/gpu_ci_common.py` and
+    `.github/scripts/modal_install_deps.py` (unified CUDA PyTorch installer,
+    shared bundle-exclusion patterns, and centralized marker/timeout
+    resolution; Kaggle scheduled weekly for `smoke` only, Modal scheduled
+    monthly for `full` across MACE, UPET, and UMA via runtime `HF_TOKEN`),
     enforced `ruff` (including `S101`), `vulture`, `mypy`, `filterwarnings = error`,
     `timeout = 300`, orphan-bytecode checks, and per-test cache/DB/logging
     isolation.
@@ -154,8 +158,13 @@
     `mark_final_minima_in_db` zero-warning accounting (`rows_already_current`),
     `grow_template_via_facets` `<4`-atom `blmin_ratio` forwarding,
     `MAGIC_NUMBERS` exact-only filtering (`include_near=False`),
-    `plan_batch_initialization` linear exact-match retention, and out-of-range
-    template `allocation` index validation.
+    `plan_batch_initialization` linear exact-match retention, out-of-range
+    template `allocation` index validation, `CutAndSplicePairing` seam steric
+    projection on bare `surface` slabs (preventing `pairing_failed` GA stalls
+    on shifted slab registries), `prepare_algorithm_kwargs` dropping `None`
+    diversity knobs for `fitness_strategy="high_energy"` GA runs, and
+    `run_ts_search(..., run_id=...)` forwarding for public NEB checkpoint
+    resume.
 - **Surface, cluster-adsorbate & symmetry**:
   - Fixed Bernal-AB graphite slab stacking (`3.35` Å, `(2*a1+a2)/3`),
     independent shortest-first `FixBondLengths` distance basis for linear/planar/3D
@@ -189,7 +198,10 @@
     `_finalize_torchsim_atoms` stale-force clearing when `forces is None`,
     `target_point_group` normalization and `PointGroupProjection` consistency,
     `TorchSimFixBondLengths` device alignment, UPET metatomic keyword-only
-    signature patching, and `scgo_sys_id` order verification in TorchSim NEB.
+    signature patching and unrequested Voigt-stress `RuntimeWarning` handling
+    on 2D-PBC cells, idempotent `register_torchsim_warning_filters`
+    re-registration across pytest runs, and `scgo_sys_id` order verification in
+    TorchSim NEB.
 - **Database, metadata & persistence**:
   - Patched ASE `SQLite3Database.__exit__` handle cleanup, closed/rolled back
     `DataConnection` on `setup_database` error, required `.db` suffix and
@@ -212,7 +224,10 @@
     (including zero-overlap IDPP relief), `neb_surface_cell_remap=False`
     enforcement, frozen-core polish `force_tol` synchronization, MIC-aware
     tangent overlap, TorchSim `neb_tangent_method` rejection, single-band GPU
-    OOM traceback cleanup, `neb_max_spurious_barrier` resume gating, and XYZ
+    OOM traceback cleanup, `neb_max_spurious_barrier` resume gating, bare
+    `surface` substrate-registry comparison (`fixed_slab` top-layer block in
+    `dedup_geometry` and `select_structure_pairs` so vacancy hops and FCC/HCP
+    or Bernal α/β registry shifts are not collapsed as duplicates), and XYZ
     export constraint ordering.
 
 ### Removed

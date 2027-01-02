@@ -996,7 +996,6 @@ def place_fragments_on_core(
     uses_surface: bool = False,
     within_structure_site_counts: dict[str, int] | None = None,
     batch_site_counts: dict[str, int] | None = None,
-    must_not_bond_atoms: Atoms | None = None,
     first_fragment_site_candidates: dict[SiteType, list[SurfaceSiteCandidate]]
     | None = None,
     max_contact_distance_a: float | None = None,
@@ -1012,8 +1011,6 @@ def place_fragments_on_core(
     )
     site_types: list[str] = []
     placed_ads = Atoms(cell=site_core.get_cell(), pbc=site_core.get_pbc())
-    if must_not_bond_atoms is not None and len(must_not_bond_atoms) > 0:
-        placed_ads.extend(must_not_bond_atoms)
     occupied_anchors: list[np.ndarray] = []
     for frag_idx, frag_tmpl in enumerate(fragments):
         frag_metadata: dict[str, str] = {}

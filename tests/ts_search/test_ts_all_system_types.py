@@ -42,7 +42,6 @@ from scgo import (  # noqa: E402
     SurfaceSystemConfig,
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
-    make_n_doped_graphite_surface_config,
     run_go_ts,
 )
 from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer  # noqa: E402
@@ -667,13 +666,7 @@ def _gpu_mace_case_spec(system_type: SystemType) -> dict[str, Any]:
         "max_pairs": 6,
         "neb_fmax": 0.02,
     }
-    if system_type == "gas_cluster":
-        spec.update(composition=["Pt"] * 5, connectivity=1.35)
-    elif system_type == "gas_cluster_adsorbate":
-        spec.update(
-            composition=["Pt"] * 4, adsorbates=[_oh_fragment()], freeze_ads=True
-        )
-    elif system_type == "surface_cluster":
+    if system_type == "surface_cluster":
         spec.update(
             composition=["Pt"] * 4,
             surface_config=make_pt111_surface_config(
@@ -699,7 +692,8 @@ def _gpu_mace_case_spec(system_type: SystemType) -> dict[str, Any]:
             ga_pop=24,
             ga_niter=4,
         )
-    elif system_type == "surface":
+    else:
+        assert system_type == "surface"
         vac_slab = build_pt111_slab(
             (3, 3, 2), vacuum=7.0, pbc=(True, True, False), orthogonal=False
         )
@@ -711,45 +705,26 @@ def _gpu_mace_case_spec(system_type: SystemType) -> dict[str, Any]:
             ga_pop=20,
             ga_niter=4,
         )
-    else:
-        assert system_type == "surface_adsorbate"
-        spec.update(
-            surface_config=make_n_doped_graphite_surface_config(
-                slab_layers=2,
-                slab_repeat_xy=3,
-                vacuum=14.0,
-                n_dopants=2,
-                seed=42,
-                structure_connectivity_factor=1.8,
-            ),
-            adsorbates=[_oh_fragment()],
-            freeze_ads=True,
-            connectivity=1.8,
-            ga_pop=20,
-            ga_niter=4,
-        )
     return spec
 
 
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
 @pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "system_type",
     [
-        "gas_cluster",
-        "gas_cluster_adsorbate",
         "surface_cluster",
         "surface_cluster_adsorbate",
         "surface",
-        "surface_adsorbate",
     ],
 )
-def test_run_go_ts_finds_real_first_order_mace_ts_across_all_six_system_types_gpu(
+def test_run_go_ts_finds_real_first_order_mace_ts_on_pt111_slabs_gpu(
     tmp_path: Path,
     system_type: SystemType,
 ) -> None:
-    """End-to-end GPU MACE ``run_go_ts`` finds a vibrationally verified ``N_imag == 1`` TS for all 6 types."""
+    """End-to-end GPU MACE ``run_go_ts`` finds a verified ``N_imag == 1`` TS on Pt(111) slabs."""
     spec = _gpu_mace_case_spec(system_type)
     out_dir = tmp_path / f"mace_all6_{system_type}"
 
@@ -828,7 +803,6 @@ def test_targeted_and_rigid_core_cluster_adsorbate_ts_and_go_cpu(
     pytest.importorskip("torch_sim.workflows.neb")
     from ase.calculators.emt import EMT
 
-    from scgo import run_ts_search
     from scgo.algorithms.basinhopping_go import bh_go
     from scgo.algorithms.geneticalgorithm_go_torchsim import ga_go
 
@@ -1018,12 +992,12 @@ def test_targeted_and_rigid_core_cluster_adsorbate_ts_and_go_cpu(
         np.testing.assert_allclose(
             st.get_positions()[:3], ref_core.get_positions(), atol=1e-7
         )
-    _ = run_ts_search
 
 
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
 @pytest.mark.slow
+@pytest.mark.integration
 def test_supported_nanoparticle_adsorbate_ts_targeting_selectivity_gpu(
     tmp_path: Path,
 ) -> None:

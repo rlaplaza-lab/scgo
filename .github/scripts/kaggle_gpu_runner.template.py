@@ -27,12 +27,6 @@ DATASET_SLUG = "scgocisrc"
 DATASET_INPUT = Path("/kaggle/input") / DATASET_SLUG
 SOURCE_ARCHIVE = "scgo-src.tar.gz"
 STAMP_FILENAME = ".ci_bundle_stamp.json"
-PYTORCH_CUDA_INDEXES = (
-    "https://download.pytorch.org/whl/cu126",
-    "https://download.pytorch.org/whl/cu130",
-    "https://download.pytorch.org/whl/cu128",
-)
-PYPI_INDEX = "https://pypi.org/simple"
 
 
 def log(message: str) -> None:
@@ -232,35 +226,6 @@ def _fetch_repo() -> None:
     _verify_bundle_stamp()
 
 
-def _install_torch_stack(pip: list[str]) -> None:
-    """Install CUDA torch matching modal_install_torch.sh (cu126 -> cu130 -> cu128)."""
-    specs = ("torch>=2.12.0,<2.13", "torch>=2.8.0,<2.16")
-    last_cmd: list[str] = []
-    for spec in specs:
-        for index in PYTORCH_CUDA_INDEXES:
-            cmd = [
-                *pip,
-                "install",
-                "--no-cache-dir",
-                spec,
-                "--index-url",
-                index,
-                "--extra-index-url",
-                PYPI_INDEX,
-            ]
-            last_cmd = cmd
-            log("+ " + " ".join(cmd))
-            completed = subprocess.run(cmd)
-            if completed.returncode == 0:
-                log(f"Installed {spec} from {index}")
-                return
-            log(
-                f"Torch install ({spec}) failed from {index} "
-                f"(exit {completed.returncode}); trying next option"
-            )
-    raise subprocess.CalledProcessError(1, last_cmd)
-
-
 def main() -> int:
     started_at = time.monotonic()
     timeout_s = _resolve_timeout_seconds()
@@ -293,7 +258,7 @@ def main() -> int:
                 gpu_ci_common.numpy_requirement(WORKDIR / "pyproject.toml"),
             ]
         )
-        _install_torch_stack(pip)
+        modal_install_deps.install_torch_cuda(pip)
         log(f"Installing scgo[{MLIP_EXTRA},dev] for GPU suite")
         install_deps = modal_install_deps.collect_install_deps(
             WORKDIR / "pyproject.toml", MLIP_EXTRA

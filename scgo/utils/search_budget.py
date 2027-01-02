@@ -156,9 +156,7 @@ BH_REFERENCE_ATOMS = 3
 MU_VACUUM = 8.35
 SYMMETRY_VACUUM = 24
 SYMMETRY_SUPPORTED = 4
-MAX_POPULATION = POPULATION_MAX
-MAX_GENERATIONS = POPULATION_MAX
-_MAX_SLOTS = MAX_POPULATION * MAX_GENERATIONS
+_MAX_SLOTS = POPULATION_MAX * POPULATION_MAX
 # Square of the atom-count budget at the genetic-algorithm anchor.
 GA_REFERENCE_SLOTS = _moving_atom_count(GA_REFERENCE_ATOMS) ** 2
 
@@ -366,7 +364,7 @@ def estimate_search_complexity(
             if reference_slots is not None
             else float(atom_floor * atom_floor)
         )
-        cap = float(MAX_GENERATIONS if reference_slots is not None else _MAX_SLOTS)
+        cap = float(POPULATION_MAX if reference_slots is not None else _MAX_SLOTS)
         # An exact integer product avoids ceil() seeing base_slots as slightly
         # larger than itself after a round trip through exp(log(.)).
         if log_sites == 0.0 or GROWTH_FACTOR == 0.0:
@@ -417,18 +415,18 @@ def estimate_search_complexity(
 
 def _split_slots(evaluations: float, floor: int) -> tuple[int, int, bool]:
     """Split a slot budget into population and generations."""
-    floor = max(POPULATION_MIN, min(MAX_GENERATIONS, floor))
+    floor = max(POPULATION_MIN, min(POPULATION_MAX, floor))
     budget = min(float(evaluations), float(_MAX_SLOTS))
     if budget <= float(floor * floor) + _BUDGET_COMPARE_TOL:
         return floor, floor, False
     population = min(
-        MAX_POPULATION, max(floor, ceil(budget / floor - _BUDGET_CEIL_EPS))
+        POPULATION_MAX, max(floor, ceil(budget / floor - _BUDGET_CEIL_EPS))
     )
     generations = floor
     raised = False
     if population * generations + _BUDGET_COMPARE_TOL < budget:
         generations = min(
-            MAX_GENERATIONS, max(floor, ceil(budget / population - _BUDGET_CEIL_EPS))
+            POPULATION_MAX, max(floor, ceil(budget / population - _BUDGET_CEIL_EPS))
         )
         raised = generations > floor
     return population, generations, raised
@@ -453,7 +451,7 @@ def ga_auto_budget(
     if raised:
         logger.info(
             "GA population reached %d; generations raised from %d to %d",
-            MAX_POPULATION,
+            POPULATION_MAX,
             floor,
             generations,
         )
@@ -486,4 +484,4 @@ def bh_auto_budget(
         reference_slots=anchor_slots,
     )
     atom_floor = _moving_atom_count(estimate.n_mobile)
-    return min(MAX_GENERATIONS, max(atom_floor, ceil(estimate.evaluations)))
+    return min(POPULATION_MAX, max(atom_floor, ceil(estimate.evaluations)))

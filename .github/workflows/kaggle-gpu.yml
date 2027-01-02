@@ -5,8 +5,8 @@ name: Kaggle GPU tests
 # then runs MACE and UPET suites in separate kernels (mutually exclusive extras).
 # UMA is intentionally omitted: HuggingFace auth for fairchem weights is not available on Kaggle.
 #
-# mode=smoke (default): short gpu_smoke markers — weekly cron (Thu 03:47 UTC).
-# mode=full: full requires_cuda suite — weekly cron (Mon 03:53 UTC) or manual dispatch.
+# mode=smoke (default): short gpu_smoke markers — weekly cron (Thu 03:47 UTC), excludes not benchmark.
+# mode=full: full requires_cuda suite — manual dispatch only (scheduled full runs on Modal H100).
 
 on:
   workflow_dispatch:
@@ -45,10 +45,9 @@ on:
           - mace
           - upet
   schedule:
-    # Weekly smoke (Thu 03:47 UTC) and full (Mon 03:53 UTC) on off-peak slots,
-    # staggered from metalsurfer and famex so shared Kaggle sessions do not collide.
+    # Weekly smoke (Thu 03:47 UTC) on off-peak slot, staggered from sibling repos
+    # so shared Kaggle sessions do not collide. Scheduled full runs live on Modal H100.
     - cron: "47 3 * * 4"
-    - cron: "53 3 * * 1"
 
 permissions:
   contents: read
@@ -70,17 +69,11 @@ jobs:
       - name: Resolve mode and ref
         id: cfg
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_SCHEDULE: ${{ github.event.schedule }}
           INPUT_REF: ${{ github.event.inputs.ref }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
         run: |
           REF="${INPUT_REF:-main}"
-          if [ "${EVENT_NAME}" = "schedule" ] && [ "${EVENT_SCHEDULE}" = "53 3 * * 1" ]; then
-            MODE="full"
-          else
-            MODE="${INPUT_MODE:-smoke}"
-          fi
+          MODE="${INPUT_MODE:-smoke}"
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
           echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
           echo "Resolved ref=${REF} mode=${MODE}"
@@ -110,20 +103,8 @@ jobs:
             "${RUN_STAMP}" "${GIT_REF}" "${GIT_SHA}"
           echo "run_stamp=${RUN_STAMP}" >> "$GITHUB_OUTPUT"
 
-          tar -czf /tmp/scgo-src.tar.gz \
-            --exclude=.git \
-            --exclude=./dist \
-            --exclude='./*_searches' \
-            --exclude='./*_ts_results' \
-            --exclude=./benchmark/results \
-            --exclude=./examples/results \
-            --exclude='**/__pycache__' \
-            --exclude='**/*.pyc' \
-            --exclude='./.pytest_cache' \
-            --exclude='./.kaggle' \
-            --exclude='**/kaggle.json' \
-            --exclude='./.env' \
-            .
+          mapfile -t TAR_EXCLUDES < <(python .github/scripts/gpu_ci_common.py tar-excludes)
+          tar -czf /tmp/scgo-src.tar.gz "${TAR_EXCLUDES[@]}" .
           rm -f .ci_bundle_stamp.json
 
           mkdir -p scgo-dataset
@@ -175,34 +156,18 @@ jobs:
       matrix:
         suite: ${{ fromJson(github.event.inputs.suite == 'mace' && '["mace"]' || github.event.inputs.suite == 'upet' && '["upet"]' || '["mace", "upet"]') }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish-source.outputs.ref }}
+
       - name: Resolve marker and timeout
         id: cfg
         env:
           MODE: ${{ needs.publish-source.outputs.mode }}
           INPUT_MARKER: ${{ github.event.inputs.marker }}
           SUITE: ${{ matrix.suite }}
-        run: |
-          if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="(${INPUT_MARKER}) and requires_${SUITE} and not benchmark"
-          elif [ "${MODE}" = "full" ]; then
-            MARKER="requires_cuda and requires_${SUITE} and not benchmark"
-          else
-            MARKER="gpu_smoke and requires_${SUITE} and not benchmark"
-          fi
-          # Smoke: 1h kernel cap; full: 3h (below Kaggle session limits).
-          if [ "${MODE}" = "full" ] || [ -n "${INPUT_MARKER}" ]; then
-            TIMEOUT_SECONDS=10800
-          else
-            TIMEOUT_SECONDS=3600
-          fi
-          echo "marker=${MARKER}" >> "$GITHUB_OUTPUT"
-          echo "timeout_seconds=${TIMEOUT_SECONDS}" >> "$GITHUB_OUTPUT"
-          echo "Resolved suite=${SUITE} mode=${MODE} marker=${MARKER} timeout_seconds=${TIMEOUT_SECONDS}"
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.publish-source.outputs.ref }}
+        run: python .github/scripts/gpu_ci_common.py resolve-marker "${SUITE}" "${MODE}" "${INPUT_MARKER}"
 
       - name: Render Kaggle runner script
         env:

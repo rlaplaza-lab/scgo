@@ -3015,3 +3015,190 @@ def test_rattle_bare_surface_does_not_rigidly_seat_periodic_mobile_slab(
         > 1e-3
     )
     assert int(np.sum(mob_dz < 1e-12)) >= n_mobile // 2
+
+
+def test_ga_mutation_projection_array_sheared_cell_and_crossover_regressions() -> None:
+    """Tilted slab lift, mirror/breathing/crossover array preservation, sheared clash, axis=0 rattle, breathing drag."""
+    from ase.build import fcc111
+    from ase.constraints import FixAtoms
+
+    from scgo.algorithms.search_context import _restore_frozen_core_frame
+    from scgo.ase_ga_patches._slab_clash import SlabClashChecker
+    from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
+    from scgo.ase_ga_patches.mutations._projection import (
+        lift_positions_clear_of_slab,
+        project_steric_and_connectivity,
+    )
+    from scgo.ase_ga_patches.mutations.breathing import BreathingMutation
+    from scgo.ase_ga_patches.mutations.mirror import MirrorMutation
+    from scgo.ase_ga_patches.mutations.rattle import RattleMutation
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+    from scgo.utils.geometric_prefilter import fails_fast_geometric_prefilter
+
+    # Tilted c-vector lift respects |c_z|; n_mobile=1 projection exits cleanly.
+    tilted_slab = Atoms(
+        "Pt",
+        positions=[[0.0, 0.0, 8.0]],
+        cell=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [17.3205, 0.0, 10.0]],
+        pbc=(True, True, False),
+    )
+    lifted = lift_positions_clear_of_slab(
+        np.array([[0.0, 0.0, 8.5]]),
+        np.array([78]),
+        tilted_slab,
+        {(78, 78): 2.5},
+        surface_normal_axis=2,
+    )
+    assert lifted[0, 2] == pytest.approx(8.5)
+    assert np.allclose(
+        project_steric_and_connectivity(
+            np.array([[0.0, 0.0, 0.0]]),
+            np.array([78]),
+            {(78, 78): 2.0},
+            check_connectivity=True,
+        ),
+        [[0.0, 0.0, 0.0]],
+    )
+
+    # Mirror/breathing preserve per-atom arrays; core-subset breathing drags attached adsorbates.
+    parent = Atoms(
+        "Pt3OH",
+        positions=[
+            [1.0, 1.0, 1.0],
+            [3.6, 1.0, 1.0],
+            [2.3, 3.2, 1.0],
+            [2.3, 1.8, 3.0],
+            [2.3, 1.8, 3.96],
+        ],
+        cell=[16.0, 16.0, 16.0],
+        pbc=False,
+        tags=[0, 0, 0, 1, 1],
+    )
+    magmoms = np.array([1.1, 1.2, 1.3, 0.4, 0.1])
+    charges = np.array([0.2, -0.1, 0.0, -0.5, 0.4])
+    parent.set_initial_magnetic_moments(magmoms)
+    parent.set_initial_charges(charges)
+    blmin = build_blmin_from_zs([1, 8, 78], ratio=0.5)
+
+    mchild = MirrorMutation(
+        blmin,
+        n_top=5,
+        system_type="gas_cluster_adsorbate",
+        use_tags=True,
+        target_tags=[0],
+        rng=np.random.default_rng(0),
+    ).mutate(parent)
+    assert mchild is not None
+    assert np.allclose(
+        0.5 * (mchild.positions.min(axis=0) + mchild.positions.max(axis=0)),
+        [8.0, 8.0, 8.0],
+        atol=1e-9,
+    )
+    assert np.allclose(mchild.get_initial_magnetic_moments(), magmoms)
+    assert np.allclose(mchild.get_initial_charges(), charges)
+
+    bchild = BreathingMutation(
+        blmin,
+        n_top=5,
+        system_type="gas_cluster_adsorbate",
+        target_tags=[0],
+        rng=np.random.default_rng(2),
+    ).mutate(parent)
+    assert bchild is not None
+    assert np.allclose(bchild.get_initial_magnetic_moments(), magmoms)
+    assert bchild.get_distance(3, 4) == pytest.approx(0.96, abs=1e-6)
+    assert not np.allclose(bchild.positions[3], parent.positions[3])
+
+    # Frozen core restore translates whole cluster back to reference core.
+    ref = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    f_atoms = Atoms(
+        "Pt2H", positions=[[5.0, 5.0, 5.0], [7.5, 5.0, 5.0], [6.2, 5.0, 7.0]]
+    )
+    f_atoms.set_constraint(FixAtoms(indices=[0, 1]))
+    _restore_frozen_core_frame(
+        f_atoms, n_slab=0, reference_core_positions=ref, surface_mode=False
+    )
+    assert np.allclose(f_atoms.positions[:2], ref)
+    assert np.allclose(f_atoms.positions[2], [1.2, 0.0, 2.0])
+
+    # Sheared 2D cell clash check & surface_normal_axis=0 rattle & crossover magmoms.
+    cell = np.array([[5.0, 0.0, 0.0], [15.0, 4.0, 0.0], [0.0, 0.0, 20.0]])
+    s_pt = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=cell, pbc=[True, True, False])
+    bl_pt = build_blmin_from_zs([78], ratio=0.7)
+    assert SlabClashChecker(
+        s_pt.get_atomic_numbers(),
+        s_pt.get_positions(),
+        np.asarray(s_pt.cell, dtype=float),
+        np.asarray(s_pt.pbc, dtype=bool),
+        bl_pt,
+    ).is_too_close(np.array([78]), np.array([[0.5, 4.0, 5.0]]))
+    assert fails_fast_geometric_prefilter(
+        s_pt
+        + Atoms("Pt", positions=[[0.5, 4.0, 5.0]], cell=cell, pbc=[True, True, False]),
+        bl_pt,
+        n_slab=1,
+        use_mic=True,
+    )
+
+    slab_z = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    perm = [2, 0, 1]
+    slab_x = slab_z.copy()
+    slab_x.set_cell(np.asarray(slab_z.cell)[np.ix_(perm, perm)], scale_atoms=False)
+    slab_x.set_positions(slab_z.positions[:, perm])
+    slab_x.set_pbc((False, True, True))
+    x_top = float(np.max(slab_x.positions[:, 0]))
+    y_c, z_c = np.mean(slab_x.positions[:, 1:], axis=0)
+    mob = Atoms(
+        "Pt2",
+        positions=[[x_top + 2.3, y_c, z_c], [x_top + 2.3, y_c + 2.6, z_c]],
+        cell=slab_x.cell,
+        pbc=slab_x.pbc,
+    )
+    mut = RattleMutation(
+        bl_pt,
+        n_top=2,
+        system_type="surface_cluster",
+        surface_normal_axis=0,
+        rng=np.random.default_rng(0),
+    ).mutate(slab_x + mob)
+    assert mut is not None
+    assert np.allclose(mut.positions[: len(slab_x)], slab_x.positions)
+    assert float(np.min(mut.positions[len(slab_x) :, 0])) > x_top
+
+    z_top = float(np.max(slab_z.positions[:, 2]))
+    cx, cy = np.mean(slab_z.positions[:, :2], axis=0)
+    mob1 = Atoms(
+        "Pt4",
+        positions=[
+            [cx - 1.3, cy - 1.3, z_top + 2.4],
+            [cx + 1.3, cy - 1.3, z_top + 2.4],
+            [cx - 1.3, cy + 1.3, z_top + 2.4],
+            [cx + 1.3, cy + 1.3, z_top + 2.4],
+        ],
+        cell=slab_z.cell,
+        pbc=slab_z.pbc,
+    )
+    mob2 = Atoms(
+        "Pt4",
+        positions=[
+            [cx - 1.3, cy, z_top + 2.4],
+            [cx + 1.3, cy, z_top + 2.4],
+            [cx, cy - 1.3, z_top + 4.4],
+            [cx, cy + 1.3, z_top + 4.4],
+        ],
+        cell=slab_z.cell,
+        pbc=slab_z.pbc,
+    )
+    p1, p2 = slab_z + mob1, slab_z + mob2
+    expected_mag = np.concatenate([np.full(len(slab_z), 1.25), np.full(len(mob1), 0.5)])
+    p1.set_initial_magnetic_moments(expected_mag)
+    p2.set_initial_magnetic_moments(expected_mag)
+    cchild = CutAndSplicePairing(
+        slab=slab_z,
+        n_top=len(mob1),
+        blmin=bl_pt,
+        system_type="surface_cluster",
+        rng=np.random.default_rng(7),
+    ).cross(p1, p2)
+    assert cchild is not None
+    assert np.allclose(cchild.get_initial_magnetic_moments(), expected_mag)

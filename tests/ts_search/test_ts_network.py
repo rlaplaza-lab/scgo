@@ -366,3 +366,21 @@ def test_strip_stale_ts_metadata_removes_inherited_minimum_kvp_keys() -> None:
     }
     _strip_stale_ts_metadata(atoms)
     assert atoms.info["key_value_pairs"] == {"keep_me": "ok"}
+
+
+def test_save_ts_network_metadata_records_run_id_pointer(tmp_path: Path) -> None:
+    """ts_network_metadata.json records current_run_id and run_metadata_relpath."""
+    import json
+
+    from scgo.ts_search.ts_network import save_ts_network_metadata
+
+    path = save_ts_network_metadata(
+        [],
+        str(tmp_path),
+        ["Pt", "Pt"],
+        minima_count=2,
+        run_id="run_20260101_000000_000001",
+    )
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert data["current_run_id"] == "run_20260101_000000_000001"
+    assert data["run_metadata_relpath"] == "run_20260101_000000_000001/metadata.json"

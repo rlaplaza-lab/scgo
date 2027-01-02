@@ -50,7 +50,6 @@ CALIBRATION_VERIFY_ATTEMPTS: int = 4
 _BBOX_NONPERIODIC_PAD_A: float = 2.0
 _ANG3_PER_NM3: float = 1000.0
 
-_TORCHSIM_WARNINGS_REGISTERED = False
 _TORCHSIM_LOG_FILTER_INSTALLED = False
 _TORCHSIM_QUIET_LOCK = threading.Lock()
 
@@ -75,21 +74,21 @@ _UNCONVERGED_MAX_STEPS_RE = (
 
 def register_torchsim_warning_filters() -> None:
     """Suppress known upstream warp/torch-sim warnings (not actionable in SCGO)."""
-    global _TORCHSIM_WARNINGS_REGISTERED, _TORCHSIM_LOG_FILTER_INSTALLED
+    global _TORCHSIM_LOG_FILTER_INSTALLED
     with _TORCHSIM_QUIET_LOCK:
-        if not _TORCHSIM_WARNINGS_REGISTERED:
-            warnings.filterwarnings(
-                "ignore",
-                message=r"The \.grad attribute of a Tensor that is not a leaf Tensor",
-                category=UserWarning,
-                module=r"warp\._src\.torch",
-            )
-            warnings.filterwarnings(
-                "ignore",
-                message=_UNCONVERGED_MAX_STEPS_RE,
-                category=UserWarning,
-            )
-            _TORCHSIM_WARNINGS_REGISTERED = True
+        # Re-register unconditionally: warnings.filterwarnings is idempotent
+        # and test runners (e.g. pytest) reset warnings.filters between tests.
+        warnings.filterwarnings(
+            "ignore",
+            message=r"The \.grad attribute of a Tensor that is not a leaf Tensor",
+            category=UserWarning,
+            module=r"warp\._src\.torch",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=_UNCONVERGED_MAX_STEPS_RE,
+            category=UserWarning,
+        )
         if not _TORCHSIM_LOG_FILTER_INSTALLED:
             runners_logger = logging.getLogger("torch_sim.runners")
             if _UNCONVERGED_RUNNERS_LOG_FILTER not in runners_logger.filters:

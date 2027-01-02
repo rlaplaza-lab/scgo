@@ -7,11 +7,12 @@ import importlib
 import inspect
 import itertools
 import threading
+import warnings
 from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
+from ase.calculators.calculator import Calculator, all_changes
 
 from scgo.calculators.inner_calculator import (
     InnerDelegatingCalculator,
@@ -319,6 +320,27 @@ class UPET(InnerDelegatingCalculator):
                 non_conservative=non_conservative,
             )
         )
+
+    def calculate(
+        self,
+        atoms: Atoms | None = None,
+        properties: list[str] | None = None,
+        system_changes: list[str] = all_changes,
+    ) -> None:
+        # metatomic_ase unconditionally computes Voigt stress even when
+        # "stress" is not requested, emitting a RuntimeWarning on 2D-PBC cells.
+        req_props = self.implemented_properties if properties is None else properties
+        if "stress" in req_props:
+            super().calculate(atoms, properties, system_changes)
+            return
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"invalid value encountered in",
+                category=RuntimeWarning,
+                module=r"metatomic_ase\._calculator",
+            )
+            super().calculate(atoms, properties, system_changes)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return analytical UPET backpropagation ``(3N, 3N)`` Hessian in eV/Å².

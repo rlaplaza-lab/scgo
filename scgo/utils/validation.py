@@ -99,9 +99,7 @@ def extract_fixatoms_indices(atoms: Atoms) -> set[int]:
     return out
 
 
-def extract_fixbondlengths_pairs(
-    atoms: Atoms, *, dedupe: bool = True
-) -> list[tuple[int, int]]:
+def extract_fixbondlengths_pairs(atoms: Atoms) -> list[tuple[int, int]]:
     """Return validated ``(i, j)`` atom pairs constrained by ``FixBondLengths``."""
     n = len(atoms)
     if n == 0:
@@ -139,10 +137,9 @@ def extract_fixbondlengths_pairs(
                         f"FixBondLengths self-bond ({a}, {b}) is invalid"
                     )
                 canon = (a, b) if a < b else (b, a)
-                if dedupe:
-                    if canon in seen:
-                        continue
-                    seen.add(canon)
+                if canon in seen:
+                    continue
+                seen.add(canon)
                 pairs.append(canon)
     return pairs
 

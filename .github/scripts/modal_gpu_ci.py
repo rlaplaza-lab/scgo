@@ -17,30 +17,14 @@ from pathlib import Path
 
 import modal
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import gpu_ci_common as _gpu_ci_common  # noqa: E402
+
 REPO_REMOTE = "/root/scgo"
-_DEFAULT_TIMEOUT_SECONDS = 10800
-IGNORE = [
-    ".git",
-    ".git/**",
-    "dist",
-    "dist/**",
-    "*_searches",
-    "*_searches/**",
-    "*_ts_results",
-    "*_ts_results/**",
-    "benchmark/results",
-    "benchmark/results/**",
-    "examples/results",
-    "examples/results/**",
-    "**/__pycache__",
-    "**/*.pyc",
-    ".pytest_cache",
-    ".pytest_cache/**",
-    ".kaggle",
-    ".kaggle/**",
-    "**/kaggle.json",
-    ".env",
-]
+_DEFAULT_TIMEOUT_SECONDS = _gpu_ci_common.FULL_TIMEOUT_SECONDS
+IGNORE = _gpu_ci_common.modal_ignore_patterns()
 
 
 def _parse_early_mlip_extra() -> str:
@@ -62,26 +46,16 @@ if MLIP_EXTRA not in ("mace", "upet", "uma"):
 
 
 def _build_image(mlip_extra: str) -> modal.Image:
-    """Layer CUDA torch, then MLIP deps from pyproject; mount the repo at runtime.
-
-    Install scripts are copied as files (not inlined) because Modal's
-    ``run_commands`` Dockerfile generator cannot parse multiline shell with
-    ``for``/``break`` or heredocs.
-    """
+    """Layer CUDA torch, then MLIP deps from pyproject; mount the repo at runtime."""
     return (
         modal.Image.debian_slim(python_version="3.12")
-        .add_local_file(
-            ".github/scripts/modal_install_torch.sh",
-            "/build/modal_install_torch.sh",
-            copy=True,
-        )
-        .run_commands("bash /build/modal_install_torch.sh")
-        .add_local_file("pyproject.toml", "/build/pyproject.toml", copy=True)
         .add_local_file(
             ".github/scripts/modal_install_deps.py",
             "/build/modal_install_deps.py",
             copy=True,
         )
+        .run_commands("python /build/modal_install_deps.py --torch-only")
+        .add_local_file("pyproject.toml", "/build/pyproject.toml", copy=True)
         .run_commands(f"python /build/modal_install_deps.py {mlip_extra}")
         .add_local_dir(
             ".",

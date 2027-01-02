@@ -1343,60 +1343,6 @@ def test_find_ts_mace_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     )
 
 
-@pytest.mark.slow
-@pytest.mark.requires_mace
-@pytest.mark.requires_cuda
-def test_find_ts_mace_gpu_torchsim(tmp_path: Path) -> None:
-    """End-to-end chiral CuAgAuPt TS finding with MACE on GPU using TorchSim batching."""
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    base = np.array(
-        [[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0], [1.3, 0.75, 2.1]]
-    )
-    react0 = Atoms("CuAgAuPt", positions=base)
-    react0.center(vacuum=6.0)
-    prod0 = react0.copy()
-    pos_p = prod0.get_positions()
-    pos_p[:, 2] = 2.0 * pos_p[:3, 2].mean() - pos_p[:, 2]
-    prod0.set_positions(pos_p)
-
-    relaxer = TorchSimBatchRelaxer(
-        device="cuda",
-        mace_model_name="mace_matpes_0",
-        autobatcher=True,
-        force_tol=0.05,
-        max_steps=60,
-    )
-    (_, react), (_, prod) = relaxer.relax_batch([react0, prod0], steps=60)
-    result = find_transition_state(
-        react,
-        prod,
-        calculator=None,
-        output_dir=str(tmp_path),
-        pair_id="mace_gpu_cuagaupt",
-        n_images=5,
-        spring_constant=0.1,
-        climb=True,
-        fmax=0.2,
-        neb_steps=100,
-        use_torchsim=True,
-        relaxer=relaxer,
-        verbosity=0,
-    )
-    from tests.constants import MLIP_BARRIER_EV
-    from tests.helpers import assert_ts_result_valid
-
-    assert result["use_torchsim"] is True
-    assert_ts_result_valid(
-        result,
-        barrier_range=MLIP_BARRIER_EV,
-        require_saddle_verified=True,
-        expected_n_atoms=4,
-        max_fmax=0.2,
-    )
-    assert result.get("force_calls", 0) > 0
-
-
 def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

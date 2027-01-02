@@ -17,8 +17,6 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_STALE_FINAL_KEYS = list(STALE_FINAL_KVP_KEYS)
-
 
 def _sql_tag_candidates(key: str, values: Sequence[str]) -> list[str]:
     """Return both raw and ``_encode_tag_value`` forms for SQLite IN matching."""
@@ -468,7 +466,7 @@ def mark_final_minima_in_db(
                         else:
                             db.c.update(row_id, **tag_updates)
                     for old_row_id in stale_row_ids:
-                        db.c.update(old_row_id, delete_keys=_STALE_FINAL_KEYS)
+                        db.c.update(old_row_id, delete_keys=list(STALE_FINAL_KVP_KEYS))
                     return len(to_update), len(stale_row_ids), n_current
 
                 # IMMEDIATE is advisory when ASE already has an open transaction.

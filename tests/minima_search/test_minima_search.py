@@ -1790,3 +1790,96 @@ def test_optimizer_kwargs_for_algorithm_call_filters_bh_and_ga() -> None:
     assert bh_kw == {"niter": 10}
     ga_kw = main_mod._optimizer_kwargs_for_algorithm_call(raw, global_optimizer="ga")
     assert ga_kw == {"vacuum": 10.0, "previous_search_glob": "*.db", "niter": 10}
+
+
+def test_minima_validation_mixed_exception_and_runner_api_regressions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mixed Hessian reject+exception raises SCGORuntimeError; top-level exports, run_id, and campaign guards."""
+    import inspect
+    import logging
+
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+
+    import scgo
+    from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+    from scgo.minima_search import core as core_mod
+    from scgo.runner_api import run_go, run_go_campaign
+    from scgo.runner_params import _run_campaign_loop, format_completion_details
+
+    a1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[12, 12, 12])
+    a2 = Atoms("Pt2", positions=[[0, 0, 0], [2.7, 0, 0]], cell=[12, 12, 12])
+    calls = {"n": 0}
+
+    def _fake_validate(*_a: Any, **_k: Any) -> bool:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        raise RuntimeError("calculator exploded")
+
+    monkeypatch.setattr(core_mod, "_validate_one_candidate", _fake_validate)
+    with pytest.raises(SCGORuntimeError, match="exception"):
+        core_mod._validate_candidates_with_hessian(
+            [(0.0, a1), (0.1, a2)],
+            calculator=EMT(),
+            fmax_threshold=0.05,
+            check_hessian=True,
+            imag_freq_threshold=10.0,
+            output_dir=str(tmp_path),
+            validation_n_jobs=1,
+            verbosity=0,
+        )
+
+    for name in (
+        "build_one_element_compositions",
+        "build_two_element_compositions",
+        "select_scgo_minima_algorithm",
+    ):
+        assert hasattr(scgo, name) and name in scgo.__all__
+    assert "run_id" in inspect.signature(scgo.run_go_ts).parameters
+    assert "run_id" in inspect.signature(scgo.run_go_ts_campaign).parameters
+
+    with pytest.raises(SCGOValidationError, match="ClusterAdsorbateConfig"):
+        run_go(
+            ["Pt", "Pt"],
+            params={"calculator": "EMT", "cluster_adsorbate_config": "bad"},
+            system_type="gas_cluster",
+            output_dir=tmp_path,
+            verbosity=0,
+        )
+    with pytest.raises(SCGOValidationError, match="go_target_mode"):
+        run_go_campaign(
+            [["Pt", "Pt"]],
+            params={"go_target_mode": "adsorbate_repositioning"},
+            system_type="gas_cluster",
+            output_dir=str(tmp_path / "bad_target"),
+            verbosity=0,
+        )
+
+    failed: list[str] = []
+    out: dict[str, list[int]] = _run_campaign_loop(
+        ["ok", "boom"],
+        key_fn=lambda _i, x: x,
+        step_fn=lambda _i, x, _k: (
+            (_ for _ in ()).throw(ValueError("bad")) if x == "boom" else [1]
+        ),
+        empty_factory=list,
+        campaign_name="test_campaign",
+        verbosity=1,
+        campaign_logger=logging.getLogger("test_campaign"),
+        failed_keys=failed,
+    )
+    assert out == {"ok": [1], "boom": []} and failed == ["boom"]
+    assert "failed=1" in format_completion_details(compositions=2, failed=1)
+    with pytest.raises(ValueError, match="bad"):
+        _run_campaign_loop(
+            ["boom"],
+            key_fn=lambda _i, x: x,
+            step_fn=lambda _i, _x, _k: (_ for _ in ()).throw(ValueError("bad")),
+            empty_factory=list,
+            campaign_name="test_campaign",
+            verbosity=1,
+            campaign_logger=logging.getLogger("test_campaign"),
+            fail_fast=True,
+        )

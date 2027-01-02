@@ -72,18 +72,14 @@ def resolve_ts_neb_knobs(
     overrides: dict[str, Any],
     *,
     unset_token: Any = None,
-    nullable_keys: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve per-system NEB knob defaults shared by kwargs coercion and runner entry.
 
-    Keys in ``nullable_keys`` (defaulting to ``_TS_PARAM_NULLABLE_NEB_KEYS``)
-    fall back to ``get_ts_defaults(system_type)`` only when absent or equal to
+    Keys in ``_TS_PARAM_NULLABLE_NEB_KEYS`` fall back to
+    ``get_ts_defaults(system_type)`` only when absent or equal to
     ``unset_token`` (so an explicit ``None`` disables the gate). All other keys
     in ``_TS_PARAM_NEB_KEYS`` fall back when absent, ``unset_token``, or ``None``.
     """
-    eff_nullable = (
-        _TS_PARAM_NULLABLE_NEB_KEYS if nullable_keys is None else nullable_keys
-    )
     ts_defaults = get_ts_defaults(system_type)
     resolved: dict[str, Any] = {}
     for key in _TS_PARAM_NEB_KEYS:
@@ -91,7 +87,9 @@ def resolve_ts_neb_knobs(
             val = ts_defaults[key]
         else:
             raw = overrides[key]
-            if raw is unset_token or (raw is None and key not in eff_nullable):
+            if raw is unset_token or (
+                raw is None and key not in _TS_PARAM_NULLABLE_NEB_KEYS
+            ):
                 val = ts_defaults[key]
             else:
                 val = raw

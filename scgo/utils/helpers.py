@@ -704,19 +704,16 @@ def resolve_energy_tolerance(
 
 
 @contextlib.contextmanager
-def temporary_relaxer_preserve_frame(
-    relaxer: Any, value: bool = True
-) -> Iterator[None]:
-    """Temporarily set ``relaxer.preserve_frame`` if the relaxer exposes that attribute."""
-    had_preserve = hasattr(relaxer, "preserve_frame")
-    old_preserve = getattr(relaxer, "preserve_frame", None)
-    if had_preserve:
-        relaxer.preserve_frame = value
+def temporary_relaxer_attrs(relaxer: Any, **overrides: Any) -> Iterator[None]:
+    """Temporarily override existing attributes on ``relaxer``, restoring them on exit."""
+    saved = {k: getattr(relaxer, k) for k in overrides if hasattr(relaxer, k)}
+    for k in saved:
+        setattr(relaxer, k, overrides[k])
     try:
         yield
     finally:
-        if had_preserve:
-            relaxer.preserve_frame = old_preserve
+        for k, old in saved.items():
+            setattr(relaxer, k, old)
 
 
 def _frequencies_from_analytical_hessian(

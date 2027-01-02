@@ -748,3 +748,77 @@ def test_fragment_integrity_and_stamp_site_metadata_clears_stale_list() -> None:
     record_atoms_site_types(counts, ok_atoms)
     assert counts == {"facet": 1}
     assert "site_types" not in meta
+
+
+def test_placement_pythagorean_floor_reposition_bounds_and_relax_regressions() -> None:
+    """Unreachable coordinator floor, FragmentRepositionMutation bounds, and cluster-adsorbate relax options."""
+    from ase.build import fcc111
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixBondLengths
+
+    from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+    from scgo.cluster_adsorbate.placement import _pythagorean_site_height_bounds
+    from scgo.cluster_adsorbate.relax import relax_metal_cluster_with_adsorbate
+    from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
+    from scgo.cluster_adsorbate.sites import SurfaceSiteCandidate
+    from scgo.exceptions import SCGOValidationError
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+    from scgo.system_types import AdsorbateDefinition
+
+    cand = SurfaceSiteCandidate(
+        site_type="edge",
+        anchor=np.array([0.0, 0.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_index=0,
+    )
+    win = _pythagorean_site_height_bounds(
+        cand,
+        np.array([[-1.0, 0.0, 0.0], [1.4, 0.0, 0.0]]),
+        raw_pair_bounds=[(0.5, 1.10), (1.35, 1.38)],
+        sidx=0,
+        cfg_min=None,
+        cfg_max=None,
+    )
+    assert win is not None and win[0] <= win[1]
+
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    with pytest.raises(SCGOValidationError, match="height_max"):
+        FragmentRepositionMutation(
+            blmin=build_blmin_from_zs([1, 8, 78], ratio=0.6),
+            n_top=5,
+            system_type="surface_cluster_adsorbate",
+            adsorbate_definition=ads_def,
+            adsorption_height_min=3.0,
+            adsorption_height_max=2.0,
+            rng=np.random.default_rng(0),
+        )
+
+    core = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    oh = Atoms("OH", positions=[[0, 0, 0], [0, 0, 0.97]])
+    pre = Atoms("OH", positions=[[1.25, 0, 2.0], [1.25, 0, 2.97]])
+    relaxed, info = relax_metal_cluster_with_adsorbate(
+        core,
+        EMT(),
+        oh,
+        config=ClusterAdsorbateConfig(validate_combined_structure=False),
+        freeze_fragment_internal_geometry=True,
+        steps=2,
+        preplaced=pre,
+    )
+    assert info["structure_ok_initial"] is None and info["structure_ok_final"] is None
+    assert any(isinstance(c, FixBondLengths) for c in relaxed.constraints)
+
+    slab2d = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    relaxed_slab, _ = relax_metal_cluster_with_adsorbate(
+        slab2d,
+        EMT(),
+        oh,
+        config=ClusterAdsorbateConfig(validate_combined_structure=False),
+        steps=1,
+        rng=np.random.default_rng(0),
+    )
+    assert len(relaxed_slab) == len(slab2d) + 2

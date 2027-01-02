@@ -49,7 +49,7 @@ from scgo.utils.validation import (
 _SORTED_DIST_FP_ATTR_KEY = "_scgo_sorted_dist_fp_cache"
 _BLOCK_FP_SLOT_PREFIX = "blocks"
 
-BLOCK_ROLES: tuple[str, ...] = ("mobile_slab", "deposit", "adsorbate")
+BLOCK_ROLES: tuple[str, ...] = ("fixed_slab", "mobile_slab", "deposit", "adsorbate")
 """Canonical role names for block-aware structure comparison."""
 
 

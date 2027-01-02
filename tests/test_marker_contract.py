@@ -253,9 +253,17 @@ def test_benchmark_tests_are_also_marked_slow_and_excluded_from_ci() -> None:
     assert ci_text.count("not benchmark") >= 2, (
         "ci.yml must exclude 'not benchmark' in both fast_marker and slow_marker"
     )
+    gpu_common = (
+        TESTS_ROOT.parent / ".github" / "scripts" / "gpu_ci_common.py"
+    ).read_text(encoding="utf-8")
+    assert gpu_common.count("not benchmark") >= 3, (
+        "gpu_ci_common.py must exclude 'not benchmark' across all marker branches"
+    )
     for gpu_wf in ("kaggle-gpu.yml", "modal-gpu.yml"):
         wf_text = (wf_dir / gpu_wf).read_text(encoding="utf-8")
-        assert "not benchmark" in wf_text, f"{gpu_wf} must exclude 'not benchmark'"
+        assert "gpu_ci_common.py resolve-marker" in wf_text, (
+            f"{gpu_wf} must delegate marker resolution to gpu_ci_common.py"
+        )
 
 
 def _is_type_checking_guard(test: ast.expr) -> bool:

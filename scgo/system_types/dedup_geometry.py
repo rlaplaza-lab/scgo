@@ -38,7 +38,10 @@ from scgo.constants import (
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import support_registry_layer_indices
+from scgo.surface.layers import (
+    support_registry_layer_indices,
+    top_slab_layer_indices,
+)
 from scgo.surface.partition import SlabSearchPartition, resolve_slab_search_partition
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.policy import SystemType, get_system_policy
@@ -147,7 +150,7 @@ def _infer_active_symbols(
         if len(sym_list) == n_atoms:
             picked: list[str] = []
             for role, idx in ranges:
-                if (
+                if role != "fixed_slab" and (
                     role != "mobile_slab"
                     or get_system_policy(system_type).slab_is_search_target
                 ):
@@ -225,7 +228,11 @@ def resolve_uniqueness_geometry(
             counts=validated_counts,
             n_atoms=n_atoms,
         )
-        defaults: dict[str, float] = {"mobile_slab": 1.0, "adsorbate": 1.0}
+        defaults: dict[str, float] = {
+            "fixed_slab": DEFAULT_SUPPORTED_SLAB_WEIGHT,
+            "mobile_slab": 1.0,
+            "adsorbate": 1.0,
+        }
         tighten = False
     elif policy.uses_surface:
         ranges, defaults = _supported_ranges(
@@ -339,9 +346,23 @@ def _slab_target_ranges(
 
     # Stored slab-search structures are always laid out [fixed][mobile_slab][ads],
     # even when the caller passes an unreordered surface_config.slab.
-    ranges: list[tuple[str, tuple[int, ...]]] = [
-        ("mobile_slab", tuple(range(partition.n_fixed, n_slab)))
-    ]
+    ranges: list[tuple[str, tuple[int, ...]]] = []
+    if n_ads == 0 and partition.n_fixed > 0:
+        # Include the top fixed substrate layer so bare-surface registry shifts
+        # (fcc/hcp stacking, Bernal alpha/beta vacancy hops) are not collapsed.
+        fixed_pos = np.asarray(surface_config.slab.get_positions(), dtype=float)[
+            list(partition.fixed_indices)
+        ]
+        fixed_top = tuple(
+            top_slab_layer_indices(
+                fixed_pos,
+                int(surface_config.surface_normal_axis),
+                threshold=surface_config.layer_cluster_threshold_ang,
+            )
+        )
+        if fixed_top:
+            ranges.append(("fixed_slab", fixed_top))
+    ranges.append(("mobile_slab", tuple(range(partition.n_fixed, n_slab))))
     if n_ads > 0:
         ranges.append(("adsorbate", tuple(range(n_slab, n_atoms))))
     return ranges, partition

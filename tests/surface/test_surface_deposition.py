@@ -660,3 +660,81 @@ def test_place_adsorbates_primary_cell_shift_exposed_sites_and_seeded_batch() ->
     )
     assert len(retry_out) == 2
     assert calls["n"] == 3
+
+
+def test_deposition_attempts_cap_terrace_dopant_remap_and_vacuum_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Attempt cap/clamp warning, stepped terrace exposure, dopant remap, N-doped weights, and vacuum warning."""
+    import logging
+
+    from ase.build import fcc111
+
+    from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+    from scgo.surface.config import SurfaceSystemConfig
+    from scgo.surface.deposition import (
+        _bounded_outer_trials,
+        _build_slab_deposition_context,
+        _resolve_deposition_ca_and_cf,
+    )
+    from scgo.surface.layers import slab_exposed_top_layer_indices
+    from scgo.surface.partition import prepare_slab_search_surface_config
+    from scgo.surface.presets import make_n_doped_graphite_surface_config
+
+    slab = Atoms(
+        "Pt4",
+        positions=[[0, 0, 0], [2.7, 0, 0], [0, 2.7, 0], [2.7, 2.7, 0]],
+        cell=[5.4, 5.4, 15.0],
+        pbc=(True, True, False),
+    )
+    ca, _ = _resolve_deposition_ca_and_cf(
+        SurfaceSystemConfig(slab=slab, max_placement_attempts=350), None
+    )
+    assert ca.max_placement_attempts == ClusterAdsorbateConfig().max_placement_attempts
+    ca_small, _ = _resolve_deposition_ca_and_cf(
+        SurfaceSystemConfig(slab=slab, max_placement_attempts=25), None
+    )
+    assert ca_small.max_placement_attempts == 25
+    with caplog.at_level(logging.WARNING, logger="scgo.surface.deposition"):
+        assert _bounded_outer_trials(350, 32, "test-clamp") == 32
+    assert any("Clamped test-clamp" in rec.message for rec in caplog.records)
+
+    # Partial upper terrace triggers unoccluded-atom exposure.
+    slab_full = fcc111("Pt", size=(4, 4, 3), vacuum=8.0, orthogonal=True)
+    z_max = float(slab_full.positions[:, 2].max())
+    x_mid = float(np.median(slab_full.positions[:, 0]))
+    terrace = slab_full.copy()
+    del terrace[
+        [
+            i
+            for i, pos in enumerate(slab_full.positions)
+            if pos[2] > z_max - 0.3 and pos[0] < x_mid
+        ]
+    ]
+    exposed = slab_exposed_top_layer_indices(terrace, axis=2)
+    assert len(exposed) > int(
+        np.sum(terrace.positions[:, 2] > terrace.positions[:, 2].max() - 0.3)
+    )
+
+    # Reorder remaps dopant_atom_indices; high-coverage N-doped graphite biases weights.
+    nd_cfg = make_n_doped_graphite_surface_config(
+        slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
+    )
+    reordered_cfg, _ = prepare_slab_search_surface_config(nd_cfg)
+    dop_idxs = reordered_cfg.slab.info.get("dopant_atom_indices")
+    assert dop_idxs is not None
+    syms = reordered_cfg.slab.get_chemical_symbols()
+    assert all(syms[int(i)] == "N" for i in dop_idxs)
+
+    cfg_nd4 = make_n_doped_graphite_surface_config(
+        slab_layers=2, slab_repeat_xy=2, n_dopants=4, seed=0
+    )
+    ctx_nd = _build_slab_deposition_context(cfg_nd4.slab, axis=2, config=cfg_nd4)
+    assert np.max(ctx_nd.defect_weights) > np.min(ctx_nd.defect_weights)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="scgo.surface.config"):
+        SurfaceSystemConfig(
+            slab=fcc111("Pt", size=(2, 2, 2), vacuum=4.0, orthogonal=True)
+        )
+    assert any("per-side vacuum" in r.getMessage() for r in caplog.records)

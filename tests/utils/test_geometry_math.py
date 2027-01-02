@@ -679,3 +679,50 @@ def test_unwrap_connected_pbc_spanning_forest_and_in_plane_mask() -> None:
 
     mask = in_plane_pbc_mask(cell, pbc, surface_normal_axis=2)
     np.testing.assert_array_equal(mask, [True, True, False])
+
+
+def test_geometry_math_degenerate_tilted_and_collinear_cells() -> None:
+    """in_plane_mic_distance_sq & find_mic_fast handle 1D, tilted, collinear, and coplanar cells."""
+    from scgo.utils import geometry_math as gm
+
+    assert {"kabsch_proper_and_improper", "WRAP_EPS", "wrap_fractional_coords"} <= set(
+        gm.__all__
+    )
+
+    a = np.array([[0.2, 0.0, 0.0]])
+    b = np.array([[9.8, 0.0, 0.0]])
+    cell_1d = np.array([[10.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 20.0]])
+    assert gm.in_plane_mic_distance_sq(a, b, cell_1d, (True, True, False))[
+        0, 0
+    ] == pytest.approx(0.4**2, abs=1e-9)
+    cell_col = np.array([[10.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 20.0]])
+    assert gm.in_plane_mic_distance_sq(a, b, cell_col, (True, True, False))[
+        0, 0
+    ] == pytest.approx(0.4**2, abs=1e-9)
+
+    theta = np.deg2rad(30.0)
+    rot_y = np.array(
+        [
+            [np.cos(theta), 0.0, np.sin(theta)],
+            [0.0, 1.0, 0.0],
+            [-np.sin(theta), 0.0, np.cos(theta)],
+        ]
+    )
+    cell0 = np.diag([10.0, 10.0, 20.0])
+    pos0 = np.array([[1.0, 2.0, 5.0], [3.0, 2.0, 5.0]])
+    d_sq = gm.in_plane_mic_distance_sq(
+        pos0 @ rot_y.T, pos0 @ rot_y.T, cell=cell0 @ rot_y.T, pbc=[True, True, False]
+    )
+    assert d_sq[0, 1] == pytest.approx(4.0, abs=1e-9)
+
+    collinear = np.array([[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 10.0]])
+    _, d2 = gm.find_mic_fast(
+        np.array([[6.0, 0.0, 0.0]]), collinear, [True, True, False]
+    )
+    assert d2[0] == pytest.approx(1.0)
+    coplanar = np.array([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [5.0, 5.0, 0.0]])
+    _, d3 = gm.find_mic_fast(np.array([[6.0, 6.0, 0.0]]), coplanar, [True, True, True])
+    assert d3[0] == pytest.approx(np.sqrt(2.0))
+    tilted = np.array([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [4.0, 3.0, 10.0]])
+    _, df = gm.find_mic_fast(np.array([[4.5, 0.0, 5.0]]), tilted, [True, True, False])
+    assert df[0] == pytest.approx(np.hypot(0.5, 5.0))

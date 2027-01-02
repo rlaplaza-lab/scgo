@@ -122,22 +122,21 @@ cover them:
 
 | Workflow | Hardware | Default mode | Schedule |
 |----------|----------|--------------|----------|
-| [kaggle-gpu.yml](../.github/workflows/kaggle-gpu.yml) | Kaggle Tesla T4 | smoke | Weekly smoke (Thu 03:47 UTC) & full (Mon 03:53 UTC) |
+| [kaggle-gpu.yml](../.github/workflows/kaggle-gpu.yml) | Kaggle Tesla T4 | smoke | Weekly smoke (Thu 03:47 UTC) |
 | [modal-gpu.yml](../.github/workflows/modal-gpu.yml) | Modal H100 | full | Monthly full (2nd 04:29 UTC) |
 
-**UMA is omitted** from Kaggle and scheduled Modal cron runs (HuggingFace auth
-for fairchem / UMA weights is unavailable on Kaggle); on Modal manual dispatch,
-setting `include_uma=true` runs the UMA CUDA suite when repo secret `HF_TOKEN`
-is configured (injected strictly at container runtime, never cached in images).
-MACE, UPET, and optional UMA always run as separate jobs (mutually exclusive
-extras).
+**UMA is omitted** from Kaggle (HuggingFace auth for fairchem / UMA weights is
+unavailable on Kaggle) and included automatically alongside MACE and UPET on
+Modal H100 runs via repo secret `HF_TOKEN` (injected strictly at container
+runtime, never cached in images). MACE, UPET, and UMA always run as separate
+jobs (mutually exclusive extras).
 
-### Kaggle GPU CI (weekly smoke & full)
+### Kaggle GPU CI (weekly smoke; manual full)
 
 | Mode | When | Marker (per suite) | Kernel timeout |
 |------|------|--------------------|----------------|
 | **smoke** (default) | Manual dispatch default; weekly cron (Thu 03:47 UTC) | `gpu_smoke and requires_{mace\|upet} and not benchmark` | 1 h |
-| **full** | Weekly cron (Mon 03:53 UTC) or manual dispatch | `requires_cuda and requires_{mace\|upet} and not benchmark` | 3 h |
+| **full** | Manual dispatch only | `requires_cuda and requires_{mace\|upet} and not benchmark` | 3 h |
 
 1. GitHub → Actions → **Kaggle GPU tests** → **Run workflow**
 2. Choose `mode=smoke` unless you need the full GO+TS example matrix / parallel NEB suite
@@ -162,14 +161,15 @@ gh workflow run kaggle-gpu.yml -f ref=<branch> -f mode=full
 
 | Mode | When | Marker (per suite) | Suite timeout |
 |------|------|--------------------|---------------|
-| **full** (default) | Manual default; monthly cron (2nd 04:29 UTC) | `requires_cuda and requires_{mace\|upet} and not benchmark` | 3 h (4 h container cap) |
-| **smoke** | Manual only | `gpu_smoke and requires_{mace\|upet} and not benchmark` | 1 h (4 h container cap) |
+| **full** (default) | Manual default; monthly cron (2nd 04:29 UTC) | `requires_cuda and requires_{mace\|upet\|uma} and not benchmark` | 3 h (4 h container cap) |
+| **smoke** | Manual only | `gpu_smoke and requires_{mace\|upet\|uma} and not benchmark` | 1 h (4 h container cap) |
 
 1. GitHub → Actions → **Modal GPU tests** → **Run workflow**
 2. Leave `mode=full` for the full CUDA suites; use `smoke` only to spend fewer credits
 3. Requires repo secrets:
    - `MODAL_TOKEN_ID` — Modal token id (`ak-…`)
    - `MODAL_API_TOKEN` — Modal token secret (mapped to `MODAL_TOKEN_SECRET` in the job)
+   - `HF_TOKEN` — HuggingFace token with gated fairchem/UMA model access (runtime-only secret for the UMA suite)
 4. Modal may place an `H100` request on an H200 at the same price; that is fine
    for these tests. A payment method must still be on the Modal account even when
    monthly free credits cover the run.

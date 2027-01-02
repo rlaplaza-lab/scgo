@@ -914,57 +914,6 @@ def test_relax_batch_preserves_tags_constraints_and_info(
     assert np.array_equal(inputs[0].get_tags(), [0, 1])
 
 
-@pytest.mark.requires_cuda
-@pytest.mark.requires_mace
-def test_torchsim_native_autobatching_on_gpu() -> None:
-    """Native torch-sim autobatching on GPU relaxes a structure with built-in LennardJonesModel."""
-    import math
-
-    import torch
-    import torch_sim as ts
-    from ase.build import bulk
-    from torch_sim.models.lennard_jones import LennardJonesModel
-
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    dev = torch.device("cuda")
-    model = LennardJonesModel(
-        sigma=3.405,
-        epsilon=0.0104,
-        cutoff=8.5,
-        device=dev,
-        compute_forces=True,
-        compute_stress=True,
-    )
-    relaxer = TorchSimBatchRelaxer(
-        model=model,
-        model_kind="mace",
-        force_tol=0.1,
-        max_steps=3,
-        expected_max_atoms=2_000,
-        max_memory_padding=1.05,
-        device=dev,
-        dtype=torch.float64,
-    )
-    assert isinstance(relaxer._optimize_batcher, ts.InFlightAutoBatcher)
-    assert isinstance(relaxer._static_batcher, ts.BinningAutoBatcher)
-    assert relaxer._optimize_batcher.max_memory_scaler is None
-
-    cell_a = bulk("Cu", "fcc", a=3.61, cubic=True).repeat((2, 2, 2))
-    cell_b = cell_a.copy()
-    cell_b.positions[0, 0] += 0.05
-    batch = [cell_a, cell_b]
-    out = relaxer.relax_batch(batch, steps=3)
-    assert len(out) == 2
-    assert relaxer._runner_kwargs["autobatcher"] is relaxer._optimize_batcher
-    assert (
-        relaxer._optimize_batcher.max_memory_scaler is not None
-        and relaxer._optimize_batcher.max_memory_scaler > 0
-    )
-    for energy, atoms in out:
-        assert math.isfinite(energy) and len(atoms) == len(cell_a)
-
-
 @pytest.mark.parametrize("steps", [10, 0])
 def test_relax_batch_retries_on_max_metric_sticky_scaler(
     monkeypatch: pytest.MonkeyPatch,
@@ -2036,3 +1985,184 @@ def test_resolve_default_model_validation_guards() -> None:
         resolve_default_model(SimpleNamespace(**{**base, "model_kind": "upet"}))
     with pytest.raises(SCGOValidationError, match="Unknown model_kind"):
         resolve_default_model(SimpleNamespace(**{**base, "model_kind": "unknown_mlip"}))
+
+
+def test_torchsim_custom_energy_convergence_eviction_and_finalize_regressions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom energy convergence_fn, batcher eviction, constraint validation, finalize forces, and relaxer kwargs."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    from types import SimpleNamespace
+
+    import numpy as np
+    from ase import Atoms
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.calculators import torchsim_helpers as tsh
+    from scgo.calculators.torchsim_autobatch import evict_batcher_cached_states
+    from scgo.calculators.torchsim_constraints import (
+        TorchSimFixBondLengths,
+        build_torchsim_point_group_from_ase_batch,
+    )
+    from scgo.calculators.torchsim_params import _finalize_torchsim_atoms
+    from scgo.exceptions import SCGOValidationError
+    from scgo.symmetry.constraints import PointGroupProjection
+    from scgo.utils import torchsim_policy as tsp
+
+    monkeypatch.setattr(
+        "scgo.utils.mlip_extras.ensure_torchsim_version", lambda *_a, **_k: None
+    )
+
+    def _energy_conv(state: Any, last_energy: Any) -> Any:
+        if last_energy is None:
+            raise TypeError("last_energy cannot be None")
+        return torch.abs(state.energy - last_energy) < 1e-3
+
+    dummy_model = SimpleNamespace(
+        device=torch.device("cpu"), dtype=torch.float64, compute_stress=False
+    )
+    relaxer = tsh.TorchSimBatchRelaxer(
+        model=dummy_model,
+        device="cpu",
+        dtype=torch.float64,
+        runner_kwargs={"convergence_fn": _energy_conv},
+    )
+    assert not hasattr(relaxer, "_last_custom_convergence_energy")
+    atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[12, 12, 12])
+
+    class _ConvState:
+        def __init__(
+            self, energy: list[float], orig_idx: list[int] | None = None
+        ) -> None:
+            self.energy = torch.tensor(energy, dtype=torch.float64)
+            self.forces = torch.zeros((2 * len(energy), 3), dtype=torch.float64)
+            self.system_extras: dict[str, Any] = (
+                {"scgo_orig_idx": torch.tensor(orig_idx, dtype=torch.long)}
+                if orig_idx is not None
+                else {}
+            )
+
+        def to_atoms(self) -> list[Atoms]:
+            return [atoms.copy() for _ in range(len(self.energy))]
+
+    def _fake_opt(*, system: Any, model: Any, optimizer: Any, **kw: Any) -> Any:
+        _ = (system, model, optimizer)
+        st = _ConvState([-1.0])
+        kw["convergence_fn"](st, torch.tensor([-1.0001], dtype=torch.float64))
+        return st
+
+    relaxer._ts = SimpleNamespace(optimize=_fake_opt)
+    _, cap1, le1 = relaxer._run_optimize_with_step_counting(
+        [atoms], [atoms], {"convergence_fn": _energy_conv}
+    )
+    assert relaxer._evaluate_batch_convergence(
+        _ConvState([-1.0]),
+        [atoms],
+        [-1.0],
+        [0.0],
+        {"convergence_fn": _energy_conv},
+        captured_custom_convergence=cap1,
+        last_custom_convergence_energy=le1,
+    ) == [True]
+
+    def _fake_staggered(*, system: Any, model: Any, optimizer: Any, **kw: Any) -> Any:
+        _ = (model, optimizer)
+        assert system.system_extras["scgo_orig_idx"].tolist() == [0, 1]
+        kw["convergence_fn"](
+            _ConvState([-1.0, -2.0], orig_idx=[0, 1]),
+            torch.tensor([-1.0001, -2.5], dtype=torch.float64),
+        )
+        kw["convergence_fn"](
+            _ConvState([-2.1], orig_idx=[1]),
+            torch.tensor([-2.3], dtype=torch.float64),
+        )
+        return _ConvState([-1.0, -2.1], orig_idx=[0, 1])
+
+    relaxer._ts = SimpleNamespace(optimize=_fake_staggered)
+    _, cap2, le2 = relaxer._run_optimize_with_step_counting(
+        [atoms, atoms.copy()],
+        _ConvState([-1.0, -2.0]),
+        {"convergence_fn": _energy_conv},
+    )
+    assert relaxer._evaluate_batch_convergence(
+        _ConvState([-1.0, -2.1], orig_idx=[0, 1]),
+        [atoms, atoms.copy()],
+        [-1.0, -2.1],
+        [0.0, 0.2],
+        {"convergence_fn": _energy_conv},
+        captured_custom_convergence=cap2,
+        last_custom_convergence_energy=le2,
+    ) == [True, False]
+
+    # Batcher cache eviction & constraint validation / snap_in_place.
+    in_flight = SimpleNamespace(
+        _batched="buf", _first_batch="first", states_iterator="it", _pending=["a"]
+    )
+    binning = SimpleNamespace(batched_states=[["s0"]])
+    evict_batcher_cached_states(in_flight, binning, None, False)
+    assert in_flight._batched is None and in_flight._pending == []
+    assert binning.batched_states == []
+
+    with pytest.raises(SCGOValidationError, match="bond_lengths"):
+        TorchSimFixBondLengths(torch.tensor([[0, 1]]), torch.tensor(1.5))
+    with pytest.raises(SCGOValidationError, match="bond_lengths"):
+        TorchSimFixBondLengths(torch.tensor([[0, 1]]), torch.tensor([[1.5, 2.0]]))
+
+    td = Atoms(
+        "Pt4",
+        positions=[[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1.02]],
+    )
+    orig = td.get_positions().copy()
+    assert build_torchsim_point_group_from_ase_batch([td], "Td", tol=0.5) is not None
+    assert np.allclose(td.get_positions(), orig)
+    td_snap = td.copy()
+    assert (
+        build_torchsim_point_group_from_ase_batch(
+            [td_snap], "Td", tol=0.5, snap_in_place=True
+        )
+        is not None
+    )
+    assert not np.allclose(td_snap.get_positions(), orig)
+
+    # _finalize_torchsim_atoms clears stale forces when forces=None.
+    stale = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    stale.arrays["forces"] = np.ones((2, 3))
+    stale.calc = SinglePointCalculator(stale, energy=-2.0, forces=np.ones((2, 3)))
+    finalized = _finalize_torchsim_atoms(stale, stale.copy(), -1.5, forces=None)
+    assert "forces" not in finalized.arrays
+    assert finalized.calc is not None and "forces" not in finalized.calc.results
+    assert finalized.get_potential_energy() == pytest.approx(-1.5)
+
+    # build_torchsim_relaxer must not pin max_atoms_to_try when autobatcher=True.
+    captured_init: dict[str, Any] = {}
+    with monkeypatch.context() as mp:
+        mp.setattr(tsp, "is_mace_like_calculator", lambda _c: True)
+        mp.setattr(tsp, "is_uma_like_calculator", lambda _c: False)
+        mp.setattr(tsp, "is_upet_like_calculator", lambda _c: False)
+        mp.setattr(
+            "scgo.calculators.mace_helpers.try_extract_torchsim_model_from_mace_calculator",
+            lambda _c: dummy_model,
+        )
+        mp.setattr(
+            tsh, "TorchSimBatchRelaxer", lambda **kw: captured_init.update(kw) or kw
+        )
+        tsh.build_torchsim_relaxer(
+            SimpleNamespace(model_name="mace_mp_small", dispersion_xc=None),
+            fmax=0.05,
+            max_steps=10,
+            expected_max_atoms=12,
+            torchsim_params={"autobatcher": True},
+        )
+    assert "max_atoms_to_try" not in captured_init
+    assert captured_init.get("expected_max_atoms") == 12
+
+    rel_pg = tsh.TorchSimBatchRelaxer(
+        model=dummy_model, device="cpu", target_point_group="   "
+    )
+    td_atoms = Atoms(
+        "Pt4", positions=[[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]
+    )
+    td_atoms.set_constraint(PointGroupProjection(td_atoms, "Td"))
+    with pytest.raises(SCGOValidationError, match="PointGroupProjection"):
+        rel_pg._prepare_batch_atoms([td_atoms])

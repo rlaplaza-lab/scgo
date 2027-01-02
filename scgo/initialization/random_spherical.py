@@ -234,7 +234,6 @@ def _placement_scale_infeasible(
 
 
 _PACK_MIN_WINDOW_RATIO = 1.07
-_PACK_FILL_FRACTION = SIMPLE_CUBIC_PACKING_FRACTION
 _PACK_MAX_STEPS = 28
 _PACK_STRICT_STEPS = 22
 _PACK_PUSH_GAIN = 0.52
@@ -301,7 +300,7 @@ def _pack_spherical_soft_spheres(
     sphere_r = max(
         r_rms
         * max(scale_eff, clash_scale)
-        * ((n / _PACK_FILL_FRACTION) ** (1.0 / 3.0)),
+        * ((n / SIMPLE_CUBIC_PACKING_FRACTION) ** (1.0 / 3.0)),
         r_rms,
     )
 

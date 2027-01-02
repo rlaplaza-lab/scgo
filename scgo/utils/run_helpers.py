@@ -781,6 +781,14 @@ def prepare_algorithm_kwargs(
     if base_kwargs["fitness_strategy"] == "diversity":
         diversity_params = resolve_diversity_params(algo_params, params, chosen_go)
         base_kwargs.update(diversity_params)
+    else:
+        for div_key in (
+            "diversity_reference_db",
+            "diversity_max_references",
+            "diversity_update_interval",
+        ):
+            if base_kwargs.get(div_key) is None:
+                base_kwargs.pop(div_key, None)
 
     _per_algo_override_keys = frozenset(
         {

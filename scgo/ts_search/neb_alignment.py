@@ -71,7 +71,7 @@ from scgo.utils.geometry_math import (
 from scgo.utils.helpers import (
     extract_energy_from_atoms,
     perform_local_relaxation,
-    temporary_relaxer_preserve_frame,
+    temporary_relaxer_attrs,
 )
 from scgo.utils.logging import (
     get_logger,
@@ -1687,18 +1687,12 @@ def align_and_polish_frozen_core_pair(
                             )
 
     if relaxer is not None:
-        had_ftol = hasattr(relaxer, "force_tol")
-        old_ftol = getattr(relaxer, "force_tol", None)
-        if had_ftol:
-            relaxer.force_tol = polish_fmax
-        try:
-            with temporary_relaxer_preserve_frame(relaxer, True):
-                [(ep_energy, ep_relaxed)] = relaxer.relax_batch(
-                    [prod_ep], steps=_FROZEN_CORE_POLISH_STEPS
-                )
-        finally:
-            if had_ftol:
-                relaxer.force_tol = old_ftol
+        with temporary_relaxer_attrs(
+            relaxer, force_tol=polish_fmax, preserve_frame=True
+        ):
+            [(ep_energy, ep_relaxed)] = relaxer.relax_batch(
+                [prod_ep], steps=_FROZEN_CORE_POLISH_STEPS
+            )
         if is_penalty_energy(float(ep_energy)):
             raise SCGOValidationError(
                 f"Frozen-core product relaxation failed (energy={ep_energy})"

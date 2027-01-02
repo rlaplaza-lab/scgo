@@ -1792,7 +1792,6 @@ def build_torchsim_point_group_from_ase_batch(
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
     n_slab: int = 0,
-    n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
     snap_in_place: bool = False,
 ) -> TorchSimPointGroupProjection | None:
@@ -1819,7 +1818,6 @@ def build_torchsim_point_group_from_ase_batch(
         start, end = resolve_core_bounds(
             atoms,
             n_slab=n_slab,
-            n_core=n_core,
             adsorbate_definition=adsorbate_definition,
         )
         core_zs = [int(z) for z in atoms.get_atomic_numbers()[start:end]]

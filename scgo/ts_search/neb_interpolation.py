@@ -88,7 +88,7 @@ from scgo.utils.geometry_math import (
 )
 from scgo.utils.helpers import (
     extract_energy_from_atoms,
-    temporary_relaxer_preserve_frame,
+    temporary_relaxer_attrs,
 )
 from scgo.utils.logging import (
     get_logger,
@@ -556,8 +556,6 @@ def resolve_neb_band_params_for_cfg(
     product: Atoms | None = None,
     neb_n_images: int | str | None = None,
     neb_spring_constant: float | str | None = None,
-    neb_steps: int | str | None = None,
-    system_type: SystemType | None = None,
     mobile_symbols: Sequence[str] | None = None,
 ) -> tuple[int, float, int]:
     """Resolve ``(n_images, spring_constant, neb_steps)`` from ``neb_cfg`` and optional endpoints."""
@@ -570,8 +568,8 @@ def resolve_neb_band_params_for_cfg(
             if neb_spring_constant is None
             else neb_spring_constant
         ),
-        neb_steps=neb_cfg.neb_steps if neb_steps is None else neb_steps,
-        system_type=neb_cfg.system_type if system_type is None else system_type,
+        neb_steps=neb_cfg.neb_steps,
+        system_type=neb_cfg.system_type,
         n_slab=neb_cfg.n_slab,
         fmax=float(neb_cfg.neb_fmax),
         mobile_symbols=mobile_symbols,
@@ -2010,7 +2008,7 @@ def _forces_from_relaxer(
             clean.append(c)
         else:
             clean.append(img)
-    with temporary_relaxer_preserve_frame(relaxer, True):
+    with temporary_relaxer_attrs(relaxer, preserve_frame=True):
         batch = relaxer.relax_batch(clean, steps=0)
     out: list[np.ndarray] = []
     for _energy, evaluated in batch:

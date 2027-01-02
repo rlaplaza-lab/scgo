@@ -1052,3 +1052,54 @@ def test_project_bh_geometry_use_tags_matches_freeze_adsorbate_flag(
     )
     basinhopping_go._project_bh_geometry(state, atoms)  # type: ignore[arg-type]
     assert seen_use_tags == [freeze_ads]
+
+
+def test_basinhopping_resume_reads_adsorbate_tags_from_bootstrapped_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BH ads_movable derives from the bootstrapped a_current frame tags, not caller atoms."""
+    from ase.calculators.emt import EMT
+
+    from scgo.algorithms import basinhopping_go as bh_mod
+
+    bootstrapped = Atoms(
+        "Pt2OH",
+        positions=[[0, 0, 0], [2.5, 0, 0], [0, 0, 2.0], [0, 0, 2.97]],
+        cell=[12, 12, 12],
+        pbc=False,
+    )
+    bootstrapped.set_tags([0, 0, 1, 1])
+
+    caller_frame = bootstrapped.copy()
+    caller_frame.set_tags([0, 0, 0, 0])
+    caller_frame.calc = EMT()
+
+    orig_bootstrap = bh_mod.bootstrap_unrelaxed_seed_candidate
+
+    def _bootstrap_with_tags(da: Any, _atoms: Any, **kwargs: Any) -> Atoms:
+        cand = orig_bootstrap(da, bootstrapped, **kwargs)
+        cand.set_tags([0, 0, 1, 1])
+        return cand
+
+    captured_ads_movable: list[list[int]] = []
+    orig_bh_state = bh_mod._BHState
+
+    def _spy_bh_state(*args: Any, **kwargs: Any) -> Any:
+        st = orig_bh_state(*args, **kwargs)
+        captured_ads_movable.append(list(st.ads_movable))
+        return st
+
+    monkeypatch.setattr(
+        bh_mod, "bootstrap_unrelaxed_seed_candidate", _bootstrap_with_tags
+    )
+    monkeypatch.setattr(bh_mod, "_BHState", _spy_bh_state)
+    bh_mod.bh_go(
+        caller_frame,
+        output_dir=str(tmp_path),
+        rng=np.random.default_rng(7),
+        niter=1,
+        niter_local_relaxation=1,
+        clean=True,
+        verbosity=0,
+    )
+    assert captured_ads_movable == [[2, 3]]

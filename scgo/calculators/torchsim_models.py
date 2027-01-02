@@ -118,8 +118,6 @@ def load_default_mace_model(
     device: Any,
     dtype: Any,
     mace_model_name: str = MATPES_R2SCAN_MODEL,
-    compute_forces: bool = True,
-    compute_stress: bool = False,
 ) -> Any:
     """Create a TorchSim MACE model given a canonical model identifier."""
     from scgo.calculators.mace_helpers import (
@@ -142,8 +140,8 @@ def load_default_mace_model(
         model=raw_model,
         device=device,
         dtype=dtype,
-        compute_forces=compute_forces,
-        compute_stress=compute_stress,
+        compute_forces=True,
+        compute_stress=False,
     )
 
 
@@ -209,7 +207,6 @@ def load_default_fairchem_model(
     dtype: Any,
     fairchem_model_name: str,
     fairchem_task_name: str | None,
-    compute_stress: bool = False,
 ) -> Any:
     """Create a TorchSim FairChem model for UMA checkpoints."""
     from torch_sim.models.fairchem import FairChemModel  # type: ignore
@@ -219,7 +216,7 @@ def load_default_fairchem_model(
         task_name=fairchem_task_name,
         device=device,
         dtype=dtype,
-        compute_stress=compute_stress,
+        compute_stress=False,
     )
 
 
@@ -249,7 +246,6 @@ def load_default_upet_model(
     upet_version: str | None,
     upet_checkpoint_path: str | None = None,
     upet_non_conservative: bool = False,
-    compute_stress: bool = False,
 ) -> Any:
     """Create a TorchSim MetatomicModel for UPET checkpoints."""
     from metatomic_torchsim import MetatomicModel  # type: ignore
@@ -273,7 +269,7 @@ def load_default_upet_model(
         atomistic,
         device=device,
         non_conservative=upet_non_conservative,
-        compute_stress=compute_stress,
+        compute_stress=False,
     )
 
 

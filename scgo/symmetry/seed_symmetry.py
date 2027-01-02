@@ -116,7 +116,6 @@ _MAX_SEED_ASSEMBLY_LBFGS_SOLVES = 16
 _MAX_SEED_PRODUCT_VISITS = 2000
 _ORIGIN_OCCUPANCY_RADIUS_FRAC = 0.30
 _COSET_MIN_RADIUS_FRAC = 0.15
-_ORBIT_MIN_RADIUS_FRAC = _WYCKOFF_MIN_RADIUS_SCALE
 _INVARIANCE_TOL_FLOOR = 1e-2
 
 __all__ = [
@@ -1379,7 +1378,7 @@ def _append_delta_orbit_blocks(
                     inv_basis,
                     rng,
                     atoms_per_copy=1,
-                    min_radius=_ORBIT_MIN_RADIUS_FRAC * target_nn,
+                    min_radius=_WYCKOFF_MIN_RADIUS_SCALE * target_nn,
                     max_span=max_span,
                     r_init=r_init,
                     add_polar=True,

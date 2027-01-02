@@ -310,7 +310,6 @@ def _mobile_indices_touch_slab(
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     use_mic: bool,
     surface_normal_axis: int,
-    stacking_cutoff_a: float | None = None,
     layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> tuple[bool, float]:
     """Whether any mobile atom contacts the exposed top slab layer.
@@ -328,7 +327,7 @@ def _mobile_indices_touch_slab(
         surface_normal_axis=surface_normal_axis,
         layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
-    return _contact_touches(d_top, pair_thresh_top, stacking_cutoff_a)
+    return _contact_touches(d_top, pair_thresh_top, None)
 
 
 def _vdw_stacking_ceiling(

@@ -220,3 +220,20 @@ def test_package_version_at_least(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(importlib.metadata, "version", _missing)
     assert mlip_extras.package_version_at_least("torch-sim-atomistic", "0.7.0") is None
+
+
+def test_ensure_torchsim_version_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from scgo.exceptions import SCGOConfigurationError
+
+    monkeypatch.setattr(mlip_extras, "package_version_at_least", lambda _d, _m: False)
+    monkeypatch.setattr(mlip_extras.importlib.metadata, "version", lambda _d: "0.6.1")
+    fake_real = SimpleNamespace(
+        __file__="/fake/torch_sim/__init__.py", __version__="0.6.1"
+    )
+    monkeypatch.setitem(mlip_extras.sys.modules, "torch_sim", fake_real)
+    with pytest.raises(SCGOConfigurationError, match="0.7.0"):
+        mlip_extras.ensure_torchsim_version("0.7.0")
+    monkeypatch.setattr(mlip_extras, "package_version_at_least", lambda _d, _m: True)
+    mlip_extras.ensure_torchsim_version("0.7.0")

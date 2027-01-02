@@ -698,7 +698,6 @@ def preserves_mobile_connectivity(
     use_mic: bool,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    parent_is_connected: bool | None = None,
     same_moiety_mask: np.ndarray | None = None,
 ) -> bool:
     """True when the mutant is connected, or the parent was already disconnected."""
@@ -709,8 +708,6 @@ def preserves_mobile_connectivity(
         same_moiety_mask=same_moiety_mask,
     ):
         return True
-    if parent_is_connected is not None:
-        return not parent_is_connected
     return not mobile_is_connected(
         parent_mobile,
         use_mic=use_mic,

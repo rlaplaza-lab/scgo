@@ -249,14 +249,12 @@ def validate_system_type_settings(
 def resolve_and_validate_surface_config(
     system_type: SystemType,
     sources: Sequence[tuple[str, Any]],
-    *,
-    validate_settings: bool = True,
 ) -> SurfaceSystemConfig | None:
     """Resolve and validate ``surface_config`` across one or more labeled sources.
 
     Every non-``None`` source must be a
-    :class:`~scgo.surface.config.SurfaceSystemConfig` and all non-``None``
-    sources must agree. When ``validate_settings`` is True, also calls
+    :class:`~scgo.surface.config.SurfaceSystemConfig`, all non-``None`` sources
+    must agree, and the resolved config must satisfy
     :func:`validate_system_type_settings`.
     """
     resolved: SurfaceSystemConfig | None = None
@@ -274,11 +272,10 @@ def resolve_and_validate_surface_config(
             resolved_label = label
         elif candidate != resolved:
             raise SCGOValidationError(f"{resolved_label} and {label} disagree.")
-    if validate_settings:
-        validate_system_type_settings(
-            system_type=system_type,
-            surface_config=resolved,
-        )
+    validate_system_type_settings(
+        system_type=system_type,
+        surface_config=resolved,
+    )
     return resolved
 
 

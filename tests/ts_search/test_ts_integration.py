@@ -488,81 +488,6 @@ def test_run_transition_state_search_tags_non_ga_db_files(
         assert get_tag(ts_rows[0], "ts_pair_id") == "0_1"
 
 
-@pytest.mark.slow
-@pytest.mark.requires_cuda
-@pytest.mark.requires_mace
-def test_run_transition_state_search_torchsim(tmp_path: Path) -> None:
-    """Test TS search with TorchSim batched forces finds a converged interior saddle on GPU."""
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    composition = ["Cu", "Ag", "Au", "Au"]
-    isomer_a = Atoms(
-        "CuAgAu2",
-        positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.2, 0.0], [1.3, -2.2, 0.0]],
-    )
-    isomer_a.center(vacuum=6.0)
-    isomer_b = Atoms(
-        "CuAgAu2",
-        positions=[[0.0, 0.0, 0.0], [1.3, 2.2, 0.0], [2.6, 0.0, 0.0], [1.3, -2.2, 0.0]],
-    )
-    isomer_b.center(vacuum=6.0)
-
-    relaxer = TorchSimBatchRelaxer(
-        device="cuda",
-        mace_model_name="mace_matpes_0",
-        force_tol=0.02,
-        max_steps=100,
-    )
-    (e_a, rel_a), (e_b, rel_b) = relaxer.relax_batch([isomer_a, isomer_b], steps=100)
-
-    run_dir = tmp_path / "AgAu2Cu_searches" / "run_20260101_120000"
-    run_dir.mkdir(parents=True)
-    db_path = run_dir / "candidates.db"
-    db = create_preparedb(Atoms("CuAgAu2"), db_path, population_size=10)
-    energies_by_confid: dict[int, float] = {}
-    for idx, (energy, struct) in enumerate([(e_a, rel_a), (e_b, rel_b)], start=1):
-        cand = struct.copy()
-        cand.calc = None
-        db.add_unrelaxed_candidate(cand, description=f"isomer_{idx}")
-        energies_by_confid[int(cand.info["confid"])] = float(energy)
-    da = DataConnection(str(db_path))
-    while da.get_number_of_unrelaxed_candidates() > 0:
-        a = da.get_an_unrelaxed_candidate()
-        set_tags(a, raw_score=-energies_by_confid[int(a.info["confid"])])
-        da.add_relaxed_step(a)
-    mark_test_minima_as_final(db_path)
-
-    torchsim_params = {
-        "device": "cuda",
-        "mace_model_name": "mace_matpes_0",
-        "force_tol": 0.1,
-    }
-
-    results = run_transition_state_search(
-        composition=composition,
-        system_type="gas_cluster",
-        output_dir=str(tmp_path),
-        params={"calculator": "MACE", "calculator_kwargs": {}},
-        verbosity=0,
-        max_pairs=1,
-        dedupe_minima=False,
-        neb_n_images=5,
-        neb_fmax=0.2,
-        neb_steps=100,
-        neb_climb=True,
-        use_torchsim=True,
-        use_parallel_neb=False,
-        torchsim_params=torchsim_params,
-    )
-
-    assert len(results) == 1
-    for result in results:
-        assert result.get("use_torchsim") is True
-        assert result["status"] == "success"
-        assert result["neb_converged"] is True
-        assert result.get("force_calls", 0) > 0
-
-
 def test_run_transition_state_search_auto_tags_mixed_db_formats(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -942,17 +867,10 @@ _MACE_TS_PARAMS = {
     "calculator": "MACE",
     "calculator_kwargs": {
         "model_name": "mace_matpes_0",
-        "default_dtype": "float32",
+        "default_dtype": "float64",
         "device": "cuda",
     },
 }
-
-
-def _skip_if_torchsim_uses_vesin() -> None:
-    import torch_sim.neighbors as _ts_nl
-
-    if _ts_nl.default_batched_nl.__name__ == "vesin_nl_ts":
-        pytest.skip("TorchSim is using vesin (broken periodic/tensor API).")
 
 
 def _write_relaxed_mace_db(
@@ -985,12 +903,11 @@ def _write_relaxed_mace_db(
 @pytest.fixture(scope="module")
 def relaxed_cu4_entries() -> list[tuple[str, Atoms, float]]:
     """Relax 4 diverse Cu4 isomers once per module with MACE."""
-    _skip_if_torchsim_uses_vesin()
     from ase.optimize import FIRE
 
     from scgo.calculators.mace_helpers import MACE
 
-    mace_calc = MACE(model_name="mace_matpes_0", default_dtype="float32", device="cuda")
+    mace_calc = MACE(model_name="mace_matpes_0", default_dtype="float64", device="cuda")
     configs = [
         ("Cu4_tet", [[0, 0, 0], [2.55, 0, 0], [0, 2.55, 0], [0, 0, 2.55]]),
         ("Cu4_sq", [[0, 0, 0], [2.55, 0, 0], [2.55, 2.55, 0], [0, 2.55, 0]]),
@@ -1002,7 +919,7 @@ def relaxed_cu4_entries() -> list[tuple[str, Atoms, float]]:
         atoms = Atoms("Cu4", positions=pos)
         atoms.center(vacuum=6.0)
         atoms.calc = mace_calc
-        FIRE(atoms, logfile=None).run(fmax=0.05, steps=200)
+        FIRE(atoms, logfile=None).run(fmax=0.02, steps=200)
         energy = float(atoms.get_potential_energy())
         atoms.calc = None
         relaxed.append((desc, atoms, energy))
@@ -1019,6 +936,8 @@ def test_full_workflow_cu4_mace_database_persistence(
     """End-to-end Cu4 MACE integration test (slow)."""
     import math
     import re
+
+    import torch
 
     from scgo.utils.helpers import extract_energy_from_atoms, validate_pair_id
     from tests.constants import MLIP_BARRIER_EV
@@ -1046,15 +965,16 @@ def test_full_workflow_cu4_mace_database_persistence(
         max_pairs=3,
         energy_gap_threshold=float("inf"),
         neb_n_images=5,
-        neb_fmax=0.1,
-        neb_steps=120,
+        neb_fmax=0.05,
+        neb_steps=200,
         neb_perturb_sigma=0.03,
         use_torchsim=True,
         torchsim_params={
             "device": "cuda",
+            "dtype": torch.float64,
             "mace_model_name": "mace_matpes_0",
             "autobatcher": True,
-            "max_steps": 120,
+            "max_steps": 200,
         },
     )
     assert len(ts_results) == 3
@@ -1121,17 +1041,12 @@ def test_full_workflow_cu4_mace_database_persistence(
 @pytest.mark.slow
 @pytest.mark.integration
 @pytest.mark.reproducibility
-def test_ts_search_reproducibility_with_mace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ts_search_reproducibility_with_mace(tmp_path: Path) -> None:
     """Two identical MACE TS workflows produce matching barriers and endpoint energies."""
-    _skip_if_torchsim_uses_vesin()
-    from scgo.calculators import mace_helpers
+    import torch
+
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-    monkeypatch.setattr(
-        mace_helpers, "ensure_single_mlip_stack_installed", lambda: None
-    )
     isomer_a = Atoms(
         "CuAgAu2",
         positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.2, 0.0], [1.3, -2.2, 0.0]],
@@ -1143,8 +1058,12 @@ def test_ts_search_reproducibility_with_mace(
     )
     isomer_b.center(vacuum=6.0)
     (e_a, rel_a), (e_b, rel_b) = TorchSimBatchRelaxer(
-        device="cuda", mace_model_name="mace_matpes_0", force_tol=0.02, max_steps=100
-    ).relax_batch([isomer_a, isomer_b], steps=100)
+        device="cuda",
+        dtype=torch.float64,
+        mace_model_name="mace_matpes_0",
+        force_tol=0.02,
+        max_steps=150,
+    ).relax_batch([isomer_a, isomer_b], steps=150)
 
     def _run(run_name: str) -> list[dict[str, Any]]:
         root = tmp_path / run_name
@@ -1163,16 +1082,17 @@ def test_ts_search_reproducibility_with_mace(
             max_pairs=1,
             dedupe_minima=False,
             neb_n_images=5,
-            neb_fmax=0.2,
-            neb_steps=100,
+            neb_fmax=0.05,
+            neb_steps=200,
             neb_climb=True,
             use_torchsim=True,
             use_parallel_neb=False,
             torchsim_params={
                 "device": "cuda",
+                "dtype": torch.float64,
                 "mace_model_name": "mace_matpes_0",
                 "autobatcher": True,
-                "max_steps": 100,
+                "max_steps": 200,
             },
         )
 

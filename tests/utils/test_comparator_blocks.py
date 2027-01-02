@@ -350,3 +350,33 @@ def test_block_weights_must_retain_at_least_one_weighted_distance_pair() -> None
                 component_weights={"deposit": 0.0, "adsorbate": 1.0}
             ),
         )
+
+
+def test_filter_unique_minima_blocks_only_and_single_zero_weight_block() -> None:
+    """filter_unique_minima accepts blocks without n_top; 1-atom zero-weight block fails."""
+    from scgo.utils.helpers import filter_unique_minima
+
+    a1 = Atoms("Pt4", positions=[[0, 0, 0], [2.5, 0, 0], [0, 2.5, 0], [2.5, 2.5, 0]])
+    a2 = Atoms("Pt4", positions=[[0, 0, 0], [2.5, 0, 0], [0, 2.5, 0], [2.5, 2.5, 2.5]])
+    blocks = ComparatorBlocks(
+        blocks=(
+            ComparatorBlock(role="mobile_slab", indices=(0, 1)),
+            ComparatorBlock(role="deposit", indices=(2, 3)),
+        )
+    )
+    unique = filter_unique_minima(
+        [(0.0, a1), (0.01, a2)],
+        energy_tolerance=0.1,
+        blocks=blocks,
+        component_weights={"mobile_slab": 0.0, "deposit": 1.0},
+        cross_weight=1.0,
+    )
+    assert len(unique) == 2
+
+    single_block = ComparatorBlocks(
+        blocks=(ComparatorBlock(role="deposit", indices=(0,)),)
+    )
+    with pytest.raises(SCGOValidationError, match="weight > 0"):
+        PureInteratomicDistanceComparator(
+            n_top=None, blocks=single_block, component_weights={"deposit": 0.0}
+        )

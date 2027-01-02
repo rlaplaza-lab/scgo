@@ -61,8 +61,8 @@ def test_surface_adsorbate_full_slab_weight_and_generic_gates() -> None:
     )
 
 
-def test_bare_surface_type_has_single_role_no_blocks() -> None:
-    cfg, _part = prepare_slab_search_surface_config(
+def test_bare_surface_type_includes_fixed_substrate_registry_block() -> None:
+    cfg, part = prepare_slab_search_surface_config(
         SurfaceSystemConfig(
             slab=build_layered_slab(),
             fix_all_slab_atoms=False,
@@ -74,7 +74,13 @@ def test_bare_surface_type_has_single_role_no_blocks() -> None:
         n_atoms=len(cfg.slab),
         surface_config=cfg,
     )
-    assert geo.blocks is None
+    assert geo.blocks is not None
+    assert [b.role for b in geo.blocks.blocks] == ["fixed_slab", "mobile_slab"]
+    assert len(geo.blocks.blocks[1].indices) == part.n_mobile_slab
+    assert geo.component_weights["fixed_slab"] == pytest.approx(
+        DEFAULT_SUPPORTED_SLAB_WEIGHT
+    )
+    assert geo.component_weights["mobile_slab"] == 1.0
 
 
 def test_slab_target_ranges_uses_reordered_suffix_when_config_slab_unreordered() -> (

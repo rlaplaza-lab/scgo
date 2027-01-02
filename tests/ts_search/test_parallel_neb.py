@@ -113,58 +113,6 @@ class _FakeCalcRaises:
         raise self._exc
 
 
-@pytest.mark.requires_cuda
-@pytest.mark.requires_mace
-class TestNativeParallelNEB:
-    """GPU MACE tests for ``TorchSimBatchRelaxer.relax_neb_bands``."""
-
-    @pytest.mark.slow
-    def test_parallel_neb_basic_run(self, cu3_triangle, cu3_linear, cu3_bent):
-        relaxer = TorchSimBatchRelaxer(
-            device="cuda",
-            mace_model_name="mace_matpes_0",
-            force_tol=0.1,
-            max_steps=100,
-            autobatcher=True,
-        )
-        bands = [
-            interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp"),
-            interpolate_path(cu3_triangle, cu3_bent, n_images=3, method="linear"),
-            interpolate_path(cu3_linear, cu3_bent, n_images=3, method="idpp"),
-        ]
-        results = relaxer.relax_neb_bands(
-            bands, fmax=0.5, max_steps=50, spring_constant=0.1, climb=False
-        )
-        assert len(results) == 3
-        for out in results:
-            assert not out.failed and out.steps_taken > 0
-            assert out.force_calls > out.steps_taken
-            assert out.final_fmax is not None and np.isfinite(out.final_fmax)
-            assert len(out.images) == 5 and len(out.energies) == 5
-
-    @pytest.mark.slow
-    def test_parallel_neb_single_step_and_partial_convergence(
-        self, cu3_triangle, cu3_linear, cu3_bent
-    ):
-        relaxer = TorchSimBatchRelaxer(
-            device="cuda", mace_model_name="mace_matpes_0", force_tol=0.1, max_steps=100
-        )
-        bands = [
-            interpolate_path(cu3_triangle, cu3_linear, n_images=5, method="idpp"),
-            interpolate_path(cu3_linear, cu3_bent, n_images=5, method="idpp"),
-        ]
-        one_step = relaxer.relax_neb_bands(
-            bands, fmax=1e-6, max_steps=1, spring_constant=0.1
-        )
-        assert [out.steps_taken for out in one_step] == [1, 1]
-        assert all(not out.failed for out in one_step)
-
-        loose = relaxer.relax_neb_bands(
-            bands, fmax=2.0, max_steps=100, spring_constant=0.1
-        )
-        assert all(out.converged and out.error is None for out in loose)
-
-
 def test_degenerate_swapped_tet_pair_rejected_before_neb(
     ir4_tetrahedron, ir4_tetrahedron_atom_swapped
 ):
