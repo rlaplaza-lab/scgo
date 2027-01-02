@@ -27,6 +27,8 @@ from scgo.system_types.policy import (
 from scgo.system_types.structure_validation import StructureValidationPolicy
 from scgo.utils.validation import format_symbols_preview, validation_context_prefix
 
+_UNREORDERED_SLAB_GAP_MARGIN_A: float = 1e-3
+
 
 def _n_slab_for_mobile(
     *,
@@ -174,7 +176,7 @@ def validate_structure_for_system_type(
         else BLMIN_RATIO_DEFAULT
     )
     if policy.uses_surface and surface_config is not None:
-        from scgo.utils.geometry_math import in_plane_pbc_mask
+        from scgo.utils.geometry_math import mask_in_plane_pbc_copy
 
         template_slab = surface_config.slab
         atoms_for_surface = atoms
@@ -207,23 +209,11 @@ def validate_structure_for_system_type(
                     gap_unreordered = float(
                         np.mean(pos_ax[mob_idx]) - np.mean(pos_ax[fixed_idx])
                     )
-                    if gap_unreordered > gap_reordered + 1e-3:
+                    if gap_unreordered > gap_reordered + _UNREORDERED_SLAB_GAP_MARGIN_A:
                         atoms_for_surface = atoms[order + list(range(n_s, len(atoms)))]
         use_mic = resolve_physical_mic(
             system_type, surface_config, atoms=atoms_for_surface
         )
-
-        def _mask_surface_pbc(struct: Atoms) -> Atoms:
-            if not use_mic:
-                return struct
-            eff = in_plane_pbc_mask(
-                struct.cell, struct.pbc, surface_config.surface_normal_axis
-            )
-            if np.array_equal(struct.pbc, eff):
-                return struct
-            masked = struct.copy()
-            masked.set_pbc(eff)
-            return masked
 
         if policy.needs_supported_deposit_validation or (
             policy.slab_is_search_target and n_slab_deposit is not None
@@ -347,7 +337,11 @@ def validate_structure_for_system_type(
                     and n_mobile_slab_search == 0
                     and n_slab_full >= 2
                 ):
-                    slab_slice = _mask_surface_pbc(atoms_for_surface[:n_slab_full])
+                    slab_slice, _ = mask_in_plane_pbc_copy(
+                        atoms_for_surface[:n_slab_full],
+                        surface_config.surface_normal_axis,
+                        use_mic=use_mic,
+                    )
                     slab_diag = get_structure_diagnostics(
                         slab_slice,
                         min_dist_factor,
@@ -380,8 +374,13 @@ def validate_structure_for_system_type(
         elif system_type == "surface" and len(atoms) >= 2:
             # Bare surface with all slab atoms fixed:
             # still enforce steric clash checks under in-plane MIC so fused slabs fail fast.
+            masked_surf, _ = mask_in_plane_pbc_copy(
+                atoms_for_surface,
+                surface_config.surface_normal_axis,
+                use_mic=use_mic,
+            )
             diagnostics = get_structure_diagnostics(
-                _mask_surface_pbc(atoms_for_surface),
+                masked_surf,
                 min_dist_factor,
                 cf,
                 use_mic=use_mic,
@@ -457,7 +456,7 @@ def validate_structure_for_system_type(
                     )
                 )
             n_components = diagnostics.n_components
-        if n_components != 1:
+        if n_components != 1 and not flags.allow_cluster_fragmentation:
             raise SCGOValidationError(not_connected_message(n_components))
 
         if (

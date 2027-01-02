@@ -48,6 +48,7 @@ from scgo.metadata.atoms import (
     pop_tags,
     set_tags,
 )
+from scgo.utils.combine_atoms import STALE_FINAL_KVP_KEYS
 from scgo.utils.comparators import (
     ComparatorBlocks,
     UniquenessSettings,
@@ -60,6 +61,12 @@ from scgo.utils.validation import (
     extract_fixatoms_indices,
     validate_positive,
     validate_safe_path_segment,
+)
+from scgo.utils.vibrations import (
+    eval_raw_fd_forces,
+    finite_difference_hessian,
+    frequencies_from_mobile_hessian,
+    try_analytical_hessian,
 )
 
 logger = get_logger(__name__)
@@ -470,12 +477,7 @@ def prepare_atoms_for_xyz_export(atoms: Atoms, *, copy: bool = True) -> Atoms:
         # and strip DB-internal provenance tags so re-imported XYZs never carry stale
         # final-minimum / row-id flags.
         exported_kvp = dict(get_tags(out))
-        for stale_key in (
-            "final_unique_minimum",
-            "final_rank",
-            "final_written",
-            "systems_row_id",
-        ):
+        for stale_key in (*STALE_FINAL_KVP_KEYS, "systems_row_id"):
             exported_kvp.pop(stale_key, None)
         out.info["key_value_pairs"] = exported_kvp
     for key, value in list(out.info.items()):
@@ -701,34 +703,6 @@ def resolve_energy_tolerance(
     )
 
 
-def _try_analytical_hessian(
-    atoms_check: Atoms,
-    calculator: Calculator,
-) -> np.ndarray | None:
-    """Return a ``(3N, 3N)`` analytical Hessian from ``calculator.get_hessian``, or None."""
-    get_hessian_fn = getattr(calculator, "get_hessian", None)
-    if not callable(get_hessian_fn):
-        return None
-    with contextlib.suppress(
-        AttributeError,
-        NotImplementedError,
-        TypeError,
-    ):
-        raw_h = get_hessian_fn(atoms_check)
-        if raw_h is None:
-            return None
-        n_total = len(atoms_check)
-        h_arr = np.asarray(raw_h, dtype=np.float64)
-        if h_arr.size == (3 * n_total) ** 2:
-            if not np.all(np.isfinite(h_arr)):
-                logger.warning(
-                    "Analytical Hessian contains non-finite entries; falling back to finite differences."
-                )
-                return None
-            return h_arr.reshape(3 * n_total, 3 * n_total)
-    return None
-
-
 @contextlib.contextmanager
 def temporary_relaxer_preserve_frame(
     relaxer: Any, value: bool = True
@@ -745,66 +719,21 @@ def temporary_relaxer_preserve_frame(
             relaxer.preserve_frame = old_preserve
 
 
-def hessian_eigval_to_ev() -> float:
-    """Conversion factor from ``sqrt(eV / (Å^2 * amu))`` Hessian eigenvalues to eV."""
-    import ase.units as units
-
-    return float(units._hbar * 1e10 / math.sqrt(units._e * units._amu))
-
-
-def _frequencies_from_mobile_hessian(
-    atoms_check: Atoms,
-    h_sub: np.ndarray,
-    vib_indices: list[int],
-) -> np.ndarray | None:
-    """Convert a ``(3M, 3M)`` mobile Cartesian Hessian into complex cm-1 frequencies."""
-    h_sym = 0.5 * (h_sub + h_sub.T)
-    if not np.all(np.isfinite(h_sym)):
-        return None
-    masses = np.asarray(atoms_check.get_masses(), dtype=np.float64)[vib_indices]
-    if np.any(masses <= 0.0):
-        return None
-    inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
-    dyn_mat = h_sym * np.outer(inv_sqrt_m, inv_sqrt_m)
-    eigvals = np.linalg.eigvalsh(dyn_mat)
-    import ase.units as units
-
-    factor_cm1 = hessian_eigval_to_ev() / units.invcm
-    freqs = np.empty(len(eigvals), dtype=np.complex128)
-    pos_mask = eigvals >= 0.0
-    freqs[pos_mask] = np.sqrt(eigvals[pos_mask]) * factor_cm1
-    freqs[~pos_mask] = 1j * np.sqrt(-eigvals[~pos_mask]) * factor_cm1
-    return freqs
-
-
 def _frequencies_from_analytical_hessian(
     atoms_check: Atoms,
     calculator: Calculator,
     vib_indices: list[int],
 ) -> np.ndarray | None:
     """Compute mobile-subspace frequencies (cm-1, complex ASE convention) via ``calculator.get_hessian``."""
-    h_2d = _try_analytical_hessian(atoms_check, calculator)
+    h_2d = try_analytical_hessian(atoms_check, calculator)
     if h_2d is None:
         return None
     dof_idx = np.array(
         [3 * int(a) + k for a in vib_indices for k in range(3)], dtype=int
     )
-    return _frequencies_from_mobile_hessian(
+    return frequencies_from_mobile_hessian(
         atoms_check, h_2d[np.ix_(dof_idx, dof_idx)], vib_indices
     )
-
-
-def _eval_raw_fd_forces(
-    calculator: Calculator, displaced: list[Atoms]
-) -> list[np.ndarray]:
-    """Evaluate unconstrained forces on displaced FD images in memory."""
-    out_f: list[np.ndarray] = []
-    for disp_img in displaced:
-        disp_img.calc = calculator
-        out_f.append(
-            np.asarray(disp_img.get_forces(apply_constraint=False), dtype=float)
-        )
-    return out_f
 
 
 def is_true_minimum(
@@ -938,20 +867,17 @@ def is_true_minimum(
         isinstance(con, ASEFixBondLengths) for con in atoms_check.constraints
     )
     if has_fix_bonds:
-        from scgo.ts_search.neb_surface import (
-            constrained_vibrational_spectrum,
-            finite_difference_hessian,
-        )
+        from scgo.ts_search.neb_surface import constrained_vibrational_spectrum
 
         def _compute_constrained_spec() -> dict[str, Any]:
             raw_forces = np.asarray(
                 atoms_check.get_forces(apply_constraint=False), dtype=float
             )
-            hess_for_spec = _try_analytical_hessian(atoms_check, calculator)
+            hess_for_spec = try_analytical_hessian(atoms_check, calculator)
             if hess_for_spec is None:
                 hess_for_spec = finite_difference_hessian(
                     atoms_check,
-                    lambda displaced: _eval_raw_fd_forces(calculator, displaced),
+                    lambda displaced: eval_raw_fd_forces(calculator, displaced),
                     n_slab=0,
                     delta=DEFAULT_FD_HESSIAN_DELTA_A,
                 )
@@ -1000,16 +926,14 @@ def is_true_minimum(
     else:
         # In-memory central finite-difference Hessian (same 0.002 Å delta as
         # constrained/TS checks, avoiding temporary Vibrations JSON files).
-        from scgo.ts_search.neb_surface import finite_difference_hessian
-
         def _run_fd_hessian() -> np.ndarray | None:
             h_sub = finite_difference_hessian(
                 atoms_check,
-                lambda displaced: _eval_raw_fd_forces(calculator, displaced),
+                lambda displaced: eval_raw_fd_forces(calculator, displaced),
                 n_slab=0,
                 delta=DEFAULT_FD_HESSIAN_DELTA_A,
             )
-            return _frequencies_from_mobile_hessian(atoms_check, h_sub, vib_indices)
+            return frequencies_from_mobile_hessian(atoms_check, h_sub, vib_indices)
 
         ok, fd_freqs = _run_hessian_guard("Vibrational analysis", _run_fd_hessian)
         if not ok or fd_freqs is None:

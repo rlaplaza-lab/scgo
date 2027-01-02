@@ -13,14 +13,12 @@ from scgo.cluster_adsorbate.sites import (
     SiteType,
     SurfaceSiteCandidate,
     count_site_candidates,
-)
-from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
-from scgo.surface.deposition import (
     exposed_deposited_core_sites,
     outward_slab_site_candidates,
     slab_surface_layer,
     unwrap_core_for_hull_sites,
 )
+from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
 from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc, copy_atoms
 
 

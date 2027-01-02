@@ -73,7 +73,7 @@ class _MutationContext:
     parent_pos: np.ndarray = field(
         default_factory=lambda: np.empty((0, 3), dtype=float)
     )
-    parent_mobile_template: Atoms | None = None
+    parent_mobile_template: Atoms = field(default_factory=Atoms)
     _parent_connected: bool | None = None
     _projectable_cache: dict[bool, bool] = field(default_factory=dict)
     _req_matrix_cache: np.ndarray | None = None
@@ -127,23 +127,13 @@ class _MutationContext:
 
     def build_mobile(self, pos: np.ndarray, *, tags: np.ndarray | None = None) -> Atoms:
         """Clone parent mobile template with new positions, preserving per-atom arrays."""
-        if self.parent_mobile_template is not None and len(
-            self.parent_mobile_template
-        ) == len(pos):
-            out = self.parent_mobile_template.copy()
-            out.set_positions(pos, apply_constraint=False)
-            out.set_cell(self.cell, scale_atoms=False)
-            out.set_pbc(self.pbc)
-            if tags is not None:
-                out.set_tags(tags)
-            return out
-        return Atoms(
-            self.num,
-            positions=pos,
-            cell=self.cell,
-            pbc=self.pbc,
-            tags=self.tags if tags is None else tags,
-        )
+        out = self.parent_mobile_template.copy()
+        out.set_positions(pos, apply_constraint=False)
+        out.set_cell(self.cell, scale_atoms=False)
+        out.set_pbc(self.pbc)
+        if tags is not None:
+            out.set_tags(tags)
+        return out
 
     def req_matrix(self) -> np.ndarray:
         if self._req_matrix_cache is None:
@@ -594,10 +584,6 @@ def _rescue_best_candidate(
 def _try_swap_with_local_relief(
     ctx: _MutationContext,
     pos: np.ndarray,
-    num: np.ndarray,
-    cell: Any,
-    pbc: Any,
-    orig_tags: np.ndarray,
     left_indices: np.ndarray | tuple[np.ndarray, ...],
     right_indices: np.ndarray | tuple[np.ndarray, ...],
     *,
@@ -607,7 +593,7 @@ def _try_swap_with_local_relief(
     """Accept a swapped geometry, running one bounded local relief pass on clash."""
     if not ctx.mobile_clashes_pos(pos, already_gathered=already_gathered):
         if ctx.preserves_connectivity_pos(pos):
-            return ctx.build_mobile(pos, tags=orig_tags)
+            return ctx.build_mobile(pos, tags=ctx.tags)
         return None
     if not can_local_relax:
         return None

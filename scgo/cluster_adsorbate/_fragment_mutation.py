@@ -92,6 +92,7 @@ class _FragmentMutation(MutationOperator):
         surface_normal_axis: int = 2,
         layer_cluster_threshold_ang: float | str | None = "auto",
         adsorption_height_min: float | None = None,
+        adsorption_height_max: float | None = None,
         allow_cluster_fragmentation: bool = False,
         allow_adsorbate_surface_detachment: bool = False,
         enforce_adsorbate_subgraph_integrity: bool = True,
@@ -112,6 +113,7 @@ class _FragmentMutation(MutationOperator):
         self.surface_normal_axis = surface_normal_axis
         self.layer_cluster_threshold_ang = layer_cluster_threshold_ang
         self.adsorption_height_min = adsorption_height_min
+        self.adsorption_height_max = adsorption_height_max
         self.allow_cluster_fragmentation = bool(allow_cluster_fragmentation)
         self.allow_adsorbate_surface_detachment = bool(
             allow_adsorbate_surface_detachment
@@ -119,6 +121,33 @@ class _FragmentMutation(MutationOperator):
         self.enforce_adsorbate_subgraph_integrity = bool(
             enforce_adsorbate_subgraph_integrity
         )
+        if (
+            self._policy.uses_surface
+            and self.adsorption_height_min is not None
+            and (base_ca := resolve_cluster_adsorbate_config(cluster_adsorbate_config))
+            is not None
+        ):
+            eff_min = (
+                base_ca.height_min
+                if base_ca.height_min is not None
+                else float(self.adsorption_height_min)
+            )
+            eff_max = (
+                base_ca.height_max
+                if base_ca.height_max is not None
+                else (
+                    float(self.adsorption_height_max)
+                    if self.adsorption_height_max is not None
+                    else None
+                )
+            )
+            if eff_max is not None and eff_max < eff_min:
+                from scgo.exceptions import SCGOValidationError
+
+                raise SCGOValidationError(
+                    "Empty fragment placement height window: resolved height_min "
+                    f"({eff_min}) exceeds height_max ({eff_max})."
+                )
 
     def _resolve_physical_mic(self, atoms: Atoms) -> bool:
         """Resolve physical MIC from system type and actual cell periodicity."""
@@ -224,12 +253,11 @@ class _FragmentMutation(MutationOperator):
             "structure_min_distance_factor": base.effective_min_distance_factor,
             "structure_connectivity_factor": cf,
         }
-        if (
-            apply_slab_height_min
-            and base.height_min is None
-            and self.adsorption_height_min is not None
-        ):
-            overrides["height_min"] = float(self.adsorption_height_min)
+        if apply_slab_height_min:
+            if base.height_min is None and self.adsorption_height_min is not None:
+                overrides["height_min"] = float(self.adsorption_height_min)
+            if base.height_max is None and self.adsorption_height_max is not None:
+                overrides["height_max"] = float(self.adsorption_height_max)
         if structure_check_connectivity is not None:
             overrides["structure_check_connectivity"] = structure_check_connectivity
         return replace(base, **overrides)  # type: ignore[arg-type]

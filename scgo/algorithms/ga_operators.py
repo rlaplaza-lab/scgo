@@ -107,7 +107,6 @@ def create_ga_pairing(
     composition: list[str] | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
     exploratory_crossover_probability: float = 0.2,
-    exploratory_minfrac: float | None = None,
     surface_normal_axis: int = 2,
     blmin: dict | None = None,
     connectivity_factor: ConnectivityFactorInput
@@ -218,13 +217,9 @@ def create_ga_pairing(
             )
 
     split_core_tag = use_partition_tags and pairing_target_tags is None
-    expl_minfrac = (
-        float(exploratory_minfrac)
-        if exploratory_minfrac is not None
-        else max(
-            _EXPLORATORY_MINFRAC_FLOOR,
-            min_parent_fraction - _EXPLORATORY_MINFRAC_DELTA,
-        )
+    expl_minfrac = max(
+        _EXPLORATORY_MINFRAC_FLOOR,
+        min_parent_fraction - _EXPLORATORY_MINFRAC_DELTA,
     )
     eff_expl_prob = (
         0.0
@@ -399,15 +394,7 @@ _BREATHING_SCALE_MIN: float = 0.82
 _BREATHING_SCALE_MAX: float = 1.22
 
 
-def _register_cluster_shape_ops(
-    reg: _MutationRegistrar,
-    *,
-    flattening_thickness_factor: float,
-    flattening_max_inner_attempts: int,
-    rotational_max_inner_attempts: int,
-    mirror_max_tries: int,
-    breathing_max_inner_attempts: int,
-) -> None:
+def _register_cluster_shape_ops(reg: _MutationRegistrar) -> None:
     core_only_tags = [0] if reg.use_tags else None
     include_ads = not reg.freeze_ads and len(reg.ads_tags) >= 2
     reg.register_partitioned(
@@ -415,18 +402,13 @@ def _register_cluster_shape_ops(
         FlatteningMutation,
         include_core=not reg.freeze_core,
         include_ads=include_ads,
-        variant_kw=lambda v: {
-            "thickness_factor": flattening_thickness_factor,
-            "max_inner_attempts": flattening_max_inner_attempts,
-            "use_tags": reg.use_tags and v == "ads",
-        },
+        variant_kw=lambda _v: {},
     )
     if not reg.freeze_core:
         reg.register(
             "rotational",
             RotationalMutation,
             target_tags=core_only_tags,
-            max_inner_attempts=rotational_max_inner_attempts,
         )
         if reg.use_tags or uses_surface(reg.system_type):
             reg.register(
@@ -434,7 +416,6 @@ def _register_cluster_shape_ops(
                 MirrorMutation,
                 reflect=True,
                 target_tags=core_only_tags,
-                max_tries=mirror_max_tries,
             )
 
     def _breathing_kw(variant: str) -> dict[str, typing.Any]:
@@ -442,8 +423,6 @@ def _register_cluster_shape_ops(
         return {
             "scale_min": 1.0 - (1.0 - _BREATHING_SCALE_MIN) * scale,
             "scale_max": 1.0 + (_BREATHING_SCALE_MAX - 1.0) * scale,
-            "max_inner_attempts": breathing_max_inner_attempts,
-            "use_tags": reg.use_tags and variant == "ads",
         }
 
     reg.register_partitioned(
@@ -459,43 +438,34 @@ def _register_surface_ops(
     reg: _MutationRegistrar,
     *,
     composition: Sequence[str],
-    in_plane_slide_max_inner_attempts: int,
-    in_plane_slide_max_displacement: float | None,
     cell: typing.Any = None,
 ) -> None:
-    if in_plane_slide_max_displacement is None:
-        mobile_zs = {int(atomic_numbers[s]) for s in composition}
-        mob_blmin = [
-            float(v)
-            for (z1, z2), v in reg.blmin.items()
-            if int(z1) in mobile_zs and int(z2) in mobile_zs
-        ]
-        avg_blmin = (
-            float(np.mean(mob_blmin))
-            if mob_blmin
-            else (float(np.mean(list(reg.blmin.values()))) if reg.blmin else 1.0)
-        )
-        default_max_disp = _SLIDE_MAX_DISP_RADIUS_MULT * (
-            reg.n_top ** (1.0 / 3.0) * avg_blmin
-        )
-        slide_floor = _SLIDE_MAX_DISP_FLOOR_BOND_MULT * mean_covalent_bond_length(
-            composition
-        )
-        slide_max = max(slide_floor, default_max_disp)
-        if cell is not None:
-            cell_arr = np.asarray(cell, dtype=float)
-            if cell_arr.shape == (3, 3):
-                in_plane = [i for i in range(3) if i != reg.surface_normal_axis]
-                spans = [float(np.linalg.norm(cell_arr[i])) for i in in_plane]
-                pos_spans = [s for s in spans if s > 1e-6]
-                if pos_spans:
-                    slide_max = min(slide_max, 0.5 * min(pos_spans))
-    else:
-        slide_max = float(in_plane_slide_max_displacement)
-    slide_kw = {
-        "max_inner_attempts": in_plane_slide_max_inner_attempts,
-        "max_displacement": slide_max,
-    }
+    mobile_zs = {int(atomic_numbers[s]) for s in composition}
+    mob_blmin = [
+        float(v)
+        for (z1, z2), v in reg.blmin.items()
+        if int(z1) in mobile_zs and int(z2) in mobile_zs
+    ]
+    avg_blmin = (
+        float(np.mean(mob_blmin))
+        if mob_blmin
+        else (float(np.mean(list(reg.blmin.values()))) if reg.blmin else 1.0)
+    )
+    default_max_disp = _SLIDE_MAX_DISP_RADIUS_MULT * (
+        reg.n_top ** (1.0 / 3.0) * avg_blmin
+    )
+    slide_floor = _SLIDE_MAX_DISP_FLOOR_BOND_MULT * mean_covalent_bond_length(
+        composition
+    )
+    slide_max = max(slide_floor, default_max_disp)
+    if cell is not None:
+        cell_arr = np.asarray(cell, dtype=float)
+        if cell_arr.shape == (3, 3):
+            in_plane = [i for i in range(3) if i != reg.surface_normal_axis]
+            spans = [float(np.linalg.norm(cell_arr[i])) for i in in_plane]
+            pos_spans = [s for s in spans if s > 1e-6]
+            if pos_spans:
+                slide_max = min(slide_max, 0.5 * min(pos_spans))
     slab_target_ads = bool(
         (reg.slab_is_search_target or reg.freeze_core) and reg.use_tags and reg.ads_tags
     )
@@ -503,7 +473,7 @@ def _register_surface_ops(
         "in_plane_slide",
         InPlaneSlideMutation,
         target_tags=reg.ads_tags if slab_target_ads else None,
-        **slide_kw,
+        max_displacement=slide_max,
     )
     if reg.system_type != "surface":
         reg.register(
@@ -525,6 +495,7 @@ def _register_fragment_and_symmetry_ops(
     enforce_adsorbate_subgraph_integrity: bool = True,
     layer_cluster_threshold_ang: float | str | None = "auto",
     adsorption_height_min: float | None = None,
+    adsorption_height_max: float | None = None,
     base_sym_kw: dict[str, typing.Any],
 ) -> None:
     if reg.use_tags and adsorbate_definition is not None:
@@ -538,6 +509,7 @@ def _register_fragment_and_symmetry_ops(
             "surface_normal_axis": reg.surface_normal_axis,
             "layer_cluster_threshold_ang": layer_cluster_threshold_ang,
             "adsorption_height_min": adsorption_height_min,
+            "adsorption_height_max": adsorption_height_max,
             "allow_cluster_fragmentation": allow_cluster_fragmentation,
             "enforce_adsorbate_subgraph_integrity": enforce_adsorbate_subgraph_integrity,
         }
@@ -576,16 +548,6 @@ def create_mutation_operators(
     *,
     n_slab: int = 0,
     surface_normal_axis: int = 2,
-    rattle_strength: float | str = "auto",
-    anisotropic_in_plane_strength: float | str = "auto",
-    anisotropic_normal_strength: float | str = "auto",
-    flattening_thickness_factor: float = 0.5,
-    flattening_max_inner_attempts: int = 6,
-    rotational_max_inner_attempts: int = 24,
-    mirror_max_tries: int = 12,
-    breathing_max_inner_attempts: int = 8,
-    in_plane_slide_max_inner_attempts: int = 12,
-    in_plane_slide_max_displacement: float | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
     freeze_adsorbate_internal_geometry: bool = False,
     freeze_core_geometry: bool = False,
@@ -599,6 +561,7 @@ def create_mutation_operators(
     enforce_adsorbate_subgraph_integrity: bool = True,
     layer_cluster_threshold_ang: float | str | None = "auto",
     adsorption_height_min: float | None = None,
+    adsorption_height_max: float | None = None,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
@@ -685,7 +648,7 @@ def create_mutation_operators(
     reg.register(
         "rattle",
         RattleMutation,
-        rattle_strength=_scale_auto_strength(rattle_strength, shared_move_scale),
+        rattle_strength=_scale_auto_strength("auto", shared_move_scale),
         rattle_prop=min(_DEFAULT_RATTLE_PROP, _DEFAULT_RATTLE_PROP * shared_move_scale),
         target_tags=ads_only_rattle_tags,
         move_scale=shared_move_scale,
@@ -693,12 +656,8 @@ def create_mutation_operators(
     reg.register(
         "anisotropic_rattle",
         AnisotropicRattleMutation,
-        in_plane_strength=_scale_auto_strength(
-            anisotropic_in_plane_strength, shared_move_scale
-        ),
-        normal_strength=_scale_auto_strength(
-            anisotropic_normal_strength, shared_move_scale
-        ),
+        in_plane_strength=_scale_auto_strength("auto", shared_move_scale),
+        normal_strength=_scale_auto_strength("auto", shared_move_scale),
         rattle_prop=min(
             _DEFAULT_ANISO_RATTLE_PROP,
             _DEFAULT_ANISO_RATTLE_PROP * shared_move_scale,
@@ -726,22 +685,9 @@ def create_mutation_operators(
         reg.register("shell_swap", ShellSwapMutation, **alloy_kw)
 
     if not policy.slab_is_search_target:
-        _register_cluster_shape_ops(
-            reg,
-            flattening_thickness_factor=flattening_thickness_factor,
-            flattening_max_inner_attempts=flattening_max_inner_attempts,
-            rotational_max_inner_attempts=rotational_max_inner_attempts,
-            mirror_max_tries=mirror_max_tries,
-            breathing_max_inner_attempts=breathing_max_inner_attempts,
-        )
+        _register_cluster_shape_ops(reg)
     if uses_surface(system_type) and n_slab > 0:
-        _register_surface_ops(
-            reg,
-            composition=composition,
-            in_plane_slide_max_inner_attempts=in_plane_slide_max_inner_attempts,
-            in_plane_slide_max_displacement=in_plane_slide_max_displacement,
-            cell=cell,
-        )
+        _register_surface_ops(reg, composition=composition, cell=cell)
     _register_fragment_and_symmetry_ops(
         reg,
         n_slab=n_slab,
@@ -753,6 +699,7 @@ def create_mutation_operators(
         enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
         layer_cluster_threshold_ang=layer_cluster_threshold_ang,
         adsorption_height_min=adsorption_height_min,
+        adsorption_height_max=adsorption_height_max,
         base_sym_kw=base_sym_kw,
     )
 

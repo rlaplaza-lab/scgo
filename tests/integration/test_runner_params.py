@@ -44,7 +44,6 @@ from scgo.system_types import (
     resolve_connectivity_factor,
 )
 from scgo.system_types.policy import resolve_and_validate_surface_config
-from scgo.ts_search.transition_state_run import run_transition_state_campaign
 from scgo.utils.validation import as_int_like
 from tests.helpers import capture_logger_records, make_pt111_surface_config
 
@@ -485,50 +484,6 @@ def test_run_ts_campaign_exc_info_respects_verbosity(
 # ---------------------------------------------------------------------------
 # TS campaign params handling and runner forwarding
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("explicit_params", "ts_kwargs", "expected_calc"),
-    [
-        pytest.param(
-            None,
-            {"params": {"calculator": "EMT", "calculator_kwargs": {}}},
-            "EMT",
-            id="params_in_ts_kwargs",
-        ),
-        pytest.param(
-            {"calculator": "EMT", "calculator_kwargs": {}},
-            {"params": {"calculator": "MACE"}},
-            "EMT",
-            id="explicit_params_wins",
-        ),
-        pytest.param(
-            {"calculator": "EMT", "calculator_kwargs": {}},
-            {"system_type": "gas_cluster"},
-            "EMT",
-            id="system_type_in_ts_kwargs",
-        ),
-    ],
-)
-def test_campaign_ts_kwargs_precedence_and_immutability(
-    captured_search: list[dict[str, Any]],
-    explicit_params: dict[str, Any] | None,
-    ts_kwargs: dict[str, Any],
-    expected_calc: str,
-) -> None:
-    """``ts_kwargs`` params/system_type are accepted without mutating caller dict."""
-    snapshot = dict(ts_kwargs)
-    call_kw: dict[str, Any] = {"verbosity": 0, "ts_kwargs": ts_kwargs}
-    if explicit_params is not None:
-        call_kw["params"] = explicit_params
-    results = run_transition_state_campaign(
-        [["Pt", "Pt", "Pt"]], "gas_cluster", **call_kw
-    )
-    assert results == {"Pt3": []}
-    assert len(captured_search) == 1
-    assert captured_search[0]["params"]["calculator"] == expected_calc
-    assert captured_search[0]["system_type"] == "gas_cluster"
-    assert ts_kwargs == snapshot
 
 
 def test_run_ts_campaign_forwards_calculator_params(

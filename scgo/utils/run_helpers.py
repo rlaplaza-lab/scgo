@@ -672,21 +672,6 @@ def resolve_auto_params(
     return resolved
 
 
-def _normalize_optimizer_class(optimizer: str | type) -> type:
-    """Convert an optimizer name string to its ASE class; return classes unchanged."""
-    return get_optimizer_class(optimizer) if isinstance(optimizer, str) else optimizer
-
-
-def _resolve_fitness_strategy(
-    algo_params: dict[str, Any], params: dict[str, Any]
-) -> str:
-    """Resolve validated fitness strategy (slot override > top-level default)."""
-    return resolve_fitness_strategy(
-        algo_params.get("fitness_strategy"),
-        inherit_from=params.get("fitness_strategy", "low_energy"),
-    )
-
-
 def resolve_diversity_params(
     algo_params: dict[str, Any],
     params: dict[str, Any],
@@ -785,10 +770,13 @@ def prepare_algorithm_kwargs(
             )
         base_kwargs["niter_local_relaxation"] = nlr
 
-    if "optimizer" in base_kwargs:
-        base_kwargs["optimizer"] = _normalize_optimizer_class(base_kwargs["optimizer"])
+    if "optimizer" in base_kwargs and isinstance(base_kwargs["optimizer"], str):
+        base_kwargs["optimizer"] = get_optimizer_class(base_kwargs["optimizer"])
 
-    base_kwargs["fitness_strategy"] = _resolve_fitness_strategy(algo_params, params)
+    base_kwargs["fitness_strategy"] = resolve_fitness_strategy(
+        algo_params.get("fitness_strategy"),
+        inherit_from=params.get("fitness_strategy", "low_energy"),
+    )
 
     if base_kwargs["fitness_strategy"] == "diversity":
         diversity_params = resolve_diversity_params(algo_params, params, chosen_go)
@@ -946,8 +934,10 @@ def log_configuration(
 
         if key == "temperature" and isinstance(value, float):
             # BH Metropolis energy scale (eV), not a physical temperature.
-            fmt = "%0.6g" if 0.0 < abs(value) < 1e-4 else "%0.6f"
-            logger.info(f"SCGO optimizer: %s={fmt} eV", key, value)
+            if 0.0 < abs(value) < 1e-4:
+                logger.info("SCGO optimizer: %s=%0.6g eV", key, value)
+            else:
+                logger.info("SCGO optimizer: %s=%0.6f eV", key, value)
         elif isinstance(value, float) and 0.0 < abs(value) < 1e-4:
             logger.info("SCGO optimizer: %s=%.6g", key, value)
         elif isinstance(value, float) and abs(value) < 0.001:

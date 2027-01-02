@@ -9,19 +9,15 @@ from __future__ import annotations
 import itertools
 import math
 from collections import defaultdict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any, Literal, overload
 
 import numpy as np
 from ase import Atoms, units
-from ase.constraints import FixAtoms
 from ase.data import chemical_symbols
 
-from scgo.constants import (
-    DEFAULT_FD_HESSIAN_DELTA_A,
-    is_auto_sentinel,
-)
-from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.constants import is_auto_sentinel
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.initialization.geometry_helpers import (
     bonded_pairs,
@@ -39,14 +35,20 @@ from scgo.utils.geometry_math import (
     find_mic_fast,
     gauss_reduce_2d_vectors,
     in_plane_pbc_mask,
+    mic_displacement,
     pairwise_distances,
     unwrap_connected_pbc,
 )
-from scgo.utils.helpers import hessian_eigval_to_ev, mass_frequency_scale
+from scgo.utils.helpers import mass_frequency_scale
 from scgo.utils.logging import get_logger
 from scgo.utils.validation import (
     extract_fixatoms_indices,
     extract_fixbondlengths_pairs,
+)
+from scgo.utils.vibrations import (
+    hessian_eigval_to_ev,
+    mobile_hessian_indices,
+    signed_frequencies_cm_from_omega2,
 )
 
 # Symmetry-aligned product single-point may not match the GO minimum.
@@ -54,7 +56,6 @@ SYMMETRY_DRIFT_EV: float = 0.1
 # Finite-difference / analytical Hessian cutoff for imaginary-mode count.
 # Once rigid-body Eckart and constraint nullspaces are projected out, -15 cm^-1
 # separates heavy-metal (Pt/Au ~ -28..-47 cm^-1) reaction modes from numerical drift.
-FD_DELTA_A: float = DEFAULT_FD_HESSIAN_DELTA_A
 IMAGINARY_CUTOFF_CM: float = -15.0
 # Same-layer vertical band (Å) used to seed slab sublattice symmetry translations.
 _SYMMETRY_SAME_LAYER_TOL_A: float = 0.45
@@ -1048,49 +1049,6 @@ def classify_band(
     )
 
 
-def _mobile_hessian_indices(atoms: Atoms, *, n_slab: int = 0) -> list[int]:
-    """Unfixed atom indices; falls back to ``>= n_slab`` only when no ``FixAtoms`` is attached."""
-    has_fixatoms = any(isinstance(c, FixAtoms) for c in atoms.constraints)
-    if has_fixatoms:
-        fixed = extract_fixatoms_indices(atoms)
-        return [i for i in range(len(atoms)) if i not in fixed]
-    n_slab_i = max(0, int(n_slab))
-    return list(range(n_slab_i, len(atoms)))
-
-
-def displaced_mobile_images(
-    atoms: Atoms,
-    *,
-    n_slab: int = 0,
-    delta: float = FD_DELTA_A,
-) -> list[Atoms]:
-    """``6 * n_mobile`` unconstrained copies for central-difference Hessian."""
-    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab)
-    out: list[Atoms] = []
-    pos0 = atoms.get_positions()
-    for idx in mobile:
-        for c in range(3):
-            for sign in (+1.0, -1.0):
-                img = atoms.copy()
-                img.set_constraint([])
-                img.info.pop("scgo_target_point_group", None)
-                pos = pos0.copy()
-                pos[idx, c] += sign * float(delta)
-                img.set_positions(pos, apply_constraint=False)
-                out.append(img)
-    return out
-
-
-def _signed_frequencies_cm_from_omega2(omega2: np.ndarray) -> np.ndarray:
-    """Convert mass-weighted Hessian eigenvalues ``omega2`` to signed cm^-1 (ASE convention)."""
-    energies = _HBAR_TO_ENERGY * np.asarray(omega2, dtype=complex) ** 0.5
-    freqs = energies / units.invcm
-    return np.asarray(
-        np.where(np.abs(freqs.imag) > 1e-8, -np.abs(freqs.imag), freqs.real),
-        dtype=float,
-    )
-
-
 def _resolve_imaginary_cutoff_cm(
     cutoff_cm: float | str,
     masses: np.ndarray | Sequence[float] | None,
@@ -1108,45 +1066,6 @@ def _resolve_imaginary_cutoff_cm(
         )
         return float(IMAGINARY_CUTOFF_CM) * scale
     return float(cutoff_cm)
-
-
-def finite_difference_hessian(
-    atoms: Atoms,
-    force_fn: Callable[[list[Atoms]], list[np.ndarray]],
-    *,
-    n_slab: int = 0,
-    delta: float = FD_DELTA_A,
-) -> np.ndarray:
-    """Symmetrized Cartesian Hessian on mobile atoms from central differences of forces.
-
-    ``H[:, j] = (F(x - d e_j) - F(x + d e_j)) / (2d)`` so a restoring force
-    ``F = -k x`` yields positive curvature.
-    """
-    n_slab_i = max(0, int(n_slab))
-    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab_i)
-    if not mobile:
-        return np.zeros((0, 0), dtype=float)
-    n_dof = 3 * len(mobile)
-    displaced = displaced_mobile_images(atoms, n_slab=n_slab_i, delta=delta)
-    force_list = force_fn(displaced)
-    if len(force_list) != len(displaced):
-        raise SCGORuntimeError(
-            f"force_fn returned {len(force_list)} force arrays for "
-            f"{len(displaced)} displaced images"
-        )
-    h = np.zeros((n_dof, n_dof), dtype=float)
-    # displaced_mobile_images order: atom, component, (+, -).
-    pair = 0
-    for m_i in range(len(mobile)):
-        for c in range(3):
-            f_plus = np.asarray(force_list[pair], dtype=float).reshape(-1, 3)
-            f_minus = np.asarray(force_list[pair + 1], dtype=float).reshape(-1, 3)
-            pair += 2
-            col = m_i * 3 + c
-            fp = f_plus[mobile].ravel()
-            fm = f_minus[mobile].ravel()
-            h[:, col] = (fm - fp) / (2.0 * float(delta))
-    return 0.5 * (h + h.T)
 
 
 def _central_band_tangent(
@@ -1190,11 +1109,13 @@ def _apply_holonomic_bond_curvature(
     for a_g, b_g in extract_fixbondlengths_pairs(atoms):
         if a_g in fixed_set and b_g in fixed_set:
             continue
-        r_ab = pos[b_g] - pos[a_g]
-        if cell_arr is not None and pbc_eff is not None:
-            r_ab = find_mic_fast(r_ab.reshape(1, 3), cell=cell_arr, pbc=pbc_eff)[
-                0
-            ].reshape(3)
+        r_ab = mic_displacement(
+            pos[a_g],
+            pos[b_g],
+            cell_arr,
+            pbc_eff,
+            use_mic=(cell_arr is not None and pbc_eff is not None),
+        )
         dist = float(np.linalg.norm(r_ab))
         if dist < 1e-12:
             continue
@@ -1321,7 +1242,7 @@ def constrained_vibrational_spectrum(
         "lowest_mode_cartesian": None,
     }
     n_total, n_slab_i = len(atoms), max(0, int(n_slab))
-    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab_i)
+    mobile = mobile_hessian_indices(atoms, n_slab=n_slab_i)
     if not mobile:
         return empty
 
@@ -1380,7 +1301,7 @@ def constrained_vibrational_spectrum(
 
     h_sub = q_basis.T @ h_mw @ q_basis
     omega2, vecs_sub = np.linalg.eigh(0.5 * (h_sub + h_sub.T))
-    freqs_cm = _signed_frequencies_cm_from_omega2(omega2)
+    freqs_cm = signed_frequencies_cm_from_omega2(omega2)
     eff_cutoff_cm = _resolve_imaginary_cutoff_cm(cutoff_cm, masses, mass_scale=m_scale)
     n_imag = int(np.sum(freqs_cm < eff_cutoff_cm))
     imag_freq = (
@@ -1405,8 +1326,11 @@ def constrained_vibrational_spectrum(
         and 0 < int(ts_index) < len(band_images) - 1
         and vecs_sub.shape[1] > 0
     ):
+        tau_use_mic = bool(has_pbc) and not bool(
+            band_images[-1].info.get("scgo_moiety_breaks_mic")
+        )
         tau_cart = _central_band_tangent(
-            band_images, int(ts_index), use_mic=has_pbc, n_slab=n_slab_i
+            band_images, int(ts_index), use_mic=tau_use_mic, n_slab=n_slab_i
         )[mobile]
         tau_sub = q_basis.T @ (tau_cart * (masses[:, None] ** 0.5)).ravel()
         norm_tau = float(np.linalg.norm(tau_sub))

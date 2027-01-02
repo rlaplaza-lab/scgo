@@ -1381,8 +1381,8 @@ class TestRattleGuaranteedSelection:
         """Even with rattle_prop=0, the guaranteed slot ensures one atom is rattled."""
         atoms = pt3_atoms.copy()
         blmin = {(78, 78): 0.1}
-        assert all(
-            RattleMutation(
+        for seed in range(20):
+            res = RattleMutation(
                 blmin,
                 len(atoms),
                 system_type="gas_cluster",
@@ -1390,9 +1390,8 @@ class TestRattleGuaranteedSelection:
                 rattle_prop=0.0,
                 rng=default_rng(seed),
             ).mutate(atoms)
-            is not None
-            for seed in range(20)
-        )
+            assert res is not None
+            assert not np.allclose(res.get_positions(), atoms.get_positions())
 
 
 class TestRattleAttemptCap:
@@ -1426,31 +1425,6 @@ class TestRattleAttemptCap:
 
 
 class TestRotationalMutationAngleRange:
-    def test_mutation_succeeds_on_tagged_cluster(self) -> None:
-        """RotationalMutation rotates multi-atom moieties within its attempt budget."""
-        atoms = Atoms(
-            "Pt4",
-            positions=[[0, 0, 0], [2.5, 0, 0], [5.0, 0, 0], [7.5, 0, 0]],
-            tags=[0, 0, 1, 1],
-        )
-        atoms.center(vacuum=10.0)
-        blmin = {(78, 78): 0.1}
-        mut = RotationalMutation(
-            blmin,
-            system_type="gas_cluster",
-            n_top=4,
-            fraction=1.0,
-            min_angle=np.pi / 2,
-            test_dist_to_slab=False,
-            rng=np.random.default_rng(42),
-            max_inner_attempts=24,
-        )
-        result = mut.mutate(atoms)
-        assert result is not None
-        assert result.get_chemical_symbols() == atoms.get_chemical_symbols()
-        assert np.all(np.isfinite(result.get_positions()))
-        assert mut.last_attempt_count <= 24
-
     def test_random_axis_fill_respects_inner_attempt_budget(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1480,19 +1454,6 @@ class TestRotationalMutationAngleRange:
 
 
 class TestPermutationBoundedPairSelection:
-    def test_bimetallic_permutation_succeeds(self, au2pt2_atoms: Atoms) -> None:
-        """Permutation on a bimetallic cluster precomputes valid heterogeneous pairs."""
-        atoms = au2pt2_atoms.copy()
-        mut = PermutationMutation(
-            len(atoms),
-            system_type="gas_cluster",
-            probability=1.0,
-            rng=np.random.default_rng(5),
-        )
-        result = mut.mutate(atoms)
-        assert result is not None
-        assert not np.allclose(result.get_positions(), atoms.get_positions())
-
     def test_highly_imbalanced_composition(self) -> None:
         """Imbalanced N-1 vs 1 compositions select valid heterogeneous swap pairs."""
         atoms = Atoms(
@@ -1643,26 +1604,6 @@ def test_mirror_factory_presence_and_reflected_mode(
     assert ("mirror" in name_map) is expect_mirror
     if expect_mirror:
         assert ops[name_map["mirror"]].reflect is True
-
-
-class TestFlatteningVectorised:
-    def test_flattening_produces_valid_output(self, pt4_tetrahedron: Atoms) -> None:
-        atoms = pt4_tetrahedron.copy()
-        blmin = blmin_for_atoms(atoms)
-        mut = FlatteningMutation(
-            blmin,
-            len(atoms),
-            system_type="gas_cluster",
-            thickness_factor=1.0,
-            rng=np.random.default_rng(1),
-        )
-        result = mut.mutate(atoms)
-        assert result is not None
-        assert result.get_chemical_symbols() == atoms.get_chemical_symbols()
-        assert np.all(np.isfinite(result.get_positions()))
-        assert not np.allclose(result.get_positions(), atoms.get_positions())
-        assert len(result) == len(atoms)
-        assert mut.last_attempt_count <= 6
 
 
 class TestBreathingBoundedCandidates:

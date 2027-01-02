@@ -608,9 +608,10 @@ def test_ga_run_metadata_extras_and_set_tags(pt_slab_small: Atoms) -> None:
     assert get_tag(combined, "run_id") == "run_test"
 
 
-def test_in_plane_slide_max_displacement_honors_explicit_small_cap() -> None:
-    """Explicit in_plane_slide_max_displacement overrides the bond-length auto default."""
+def test_in_plane_slide_max_displacement_uses_bond_length_floor() -> None:
+    """in_plane_slide_max_displacement auto-scales from the mean covalent bond length."""
     from scgo.algorithms.ga_operators import create_mutation_operators
+    from scgo.ase_ga_patches.mutations.in_plane_slide import InPlaneSlideMutation
     from scgo.initialization.atomic_radii import mean_covalent_bond_length
 
     blmin = {(78, 78): 1.9}
@@ -627,18 +628,14 @@ def test_in_plane_slide_max_displacement_honors_explicit_small_cap() -> None:
         expected_floor - 1e-6
     )
 
-    ops_capped, names_capped = create_mutation_operators(
-        ["Pt", "Pt", "Pt"],
-        n_to_optimize=3,
-        blmin=blmin,
-        rng=np.random.default_rng(0),
+    capped = InPlaneSlideMutation(
+        blmin,
+        n_top=3,
         system_type="surface_cluster",
-        n_slab=4,
-        in_plane_slide_max_displacement=2.5,
+        rng=np.random.default_rng(0),
+        max_displacement=2.5,
     )
-    assert ops_capped[names_capped["in_plane_slide"]].max_displacement == pytest.approx(
-        2.5
-    )
+    assert capped.max_displacement == pytest.approx(2.5)
 
 
 @pytest.mark.parametrize(("prior_best", "epoch_max"), [(0.2, 0.85), (0.9, 0.4)])

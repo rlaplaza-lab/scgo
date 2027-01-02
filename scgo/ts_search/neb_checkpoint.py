@@ -6,7 +6,7 @@ import contextlib
 import json
 import math
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -124,29 +124,22 @@ class UnexpectedPairErrorTracker:
         self.raise_if_all_failed(n_attempted, label=label)
 
 
-def is_verified_first_order_saddle(
-    result: Mapping[str, Any],
-    *,
-    min_tangent_overlap: float | None = DEFAULT_MIN_TS_MODE_TANGENT_OVERLAP,
-) -> bool:
+def is_verified_first_order_saddle(result: Mapping[str, Any]) -> bool:
     """Return True iff ``result`` is a verified first-order saddle.
 
     Requires ``n_imaginary_modes == 1`` and, when present and finite, a
-    ``ts_mode_tangent_overlap`` meeting ``min_tangent_overlap``. Strictly rejects
-    ``None``, ``bool``, non-integer values, and any integer count other than ``1``.
-    Missing/``None`` tangent overlap remains permissive for single-point or legacy
-    results without a band tangent.
+    ``ts_mode_tangent_overlap`` meeting ``DEFAULT_MIN_TS_MODE_TANGENT_OVERLAP``.
+    Strictly rejects ``None``, ``bool``, non-integer values, and any integer
+    count other than ``1``. Missing/``None`` tangent overlap remains permissive
+    for single-point or legacy results without a band tangent.
     """
     n_imag = result.get("n_imaginary_modes")
     if isinstance(n_imag, bool) or not isinstance(n_imag, (int, np.integer)):
         return False
     if int(n_imag) != 1:
         return False
-    if min_tangent_overlap is not None:
-        overlap = _finite_float_or_none(result.get("ts_mode_tangent_overlap"))
-        if overlap is not None and overlap < float(min_tangent_overlap):
-            return False
-    return True
+    overlap = _finite_float_or_none(result.get("ts_mode_tangent_overlap"))
+    return overlap is None or overlap >= float(DEFAULT_MIN_TS_MODE_TANGENT_OVERLAP)
 
 
 def _validate_neb_endpoint_species(
@@ -573,6 +566,19 @@ def load_completed_neb_result(
         )
         return None
 
+    # Preserve absence of band-definition keys so _band_definition_matches fails
+    # closed on incomplete metadata rather than matching fabricated defaults.
+    for band_key in (
+        "interpolation_method",
+        "climb",
+        "align_endpoints",
+        "perturb_sigma",
+        "neb_interpolation_mic",
+        "neb_tangent_method",
+    ):
+        if band_key not in metadata or metadata[band_key] is None:
+            result.pop(band_key, None)
+
     result["neb_backend"] = neb_backend
 
     result["status"] = "success"
@@ -925,6 +931,11 @@ def resume_completed_pair(
         return None
     if eff_require_saddle and not is_verified_first_order_saddle(resumed):
         return None
+    eff_max_barrier = _pick(_UNSET, "neb_max_spurious_barrier")
+    if eff_max_barrier is not None:
+        saved_barrier = _finite_float_or_none(resumed.get("barrier_height"))
+        if saved_barrier is not None and saved_barrier > float(eff_max_barrier):
+            return None
     if bool(resumed.get("freeze_core_geometry", False)) != eff_freeze_core:
         return None
     eff_target = effective_cluster_adsorbate_target_mode(
@@ -985,12 +996,9 @@ def record_pair_result(
     system_type: SystemType,
     verbosity: int = 1,
     save: bool = True,
-    save_fn: Callable[..., None] | None = None,
 ) -> None:
-    """Stamp ``system_type`` + minima traceability; ``save_fn`` lets runners keep test patches."""
+    """Stamp ``system_type`` + minima traceability and optionally persist the pair result."""
     result["system_type"] = system_type
     attach_minima_traceability(result, minima, i, j)
     if save:
-        (save_fn or save_neb_result)(
-            result, str(pair_dir), pair_id, verbosity=verbosity
-        )
+        save_neb_result(result, str(pair_dir), pair_id, verbosity=verbosity)

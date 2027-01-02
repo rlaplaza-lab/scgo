@@ -58,11 +58,9 @@ from scgo.ts_search.neb_interpolation import (
     _image_potential_energy,
     build_ts_torchsim_relaxer,
     build_validated_neb_band_from_cfg,
-    interpolate_path,
     neb_stage1_schedule,
     neb_stage2_step_budget,
     resolve_neb_band_params_for_cfg,
-    validate_initial_neb_path,
 )
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.helpers import extract_energy_from_atoms
@@ -241,6 +239,15 @@ def find_transition_state(
     )
 
     if use_torchsim:
+        if (
+            str(eff_cfg.neb_tangent_method).strip().lower()
+            != DEFAULT_NEB_TANGENT_METHOD.lower()
+        ):
+            raise SCGOValidationError(
+                f"TorchSim NEB does not support custom neb_tangent_method="
+                f"{eff_cfg.neb_tangent_method!r} (only {DEFAULT_NEB_TANGENT_METHOD!r} "
+                "is supported; set use_torchsim=False for ASE NEB tangent methods)."
+            )
         if is_uma_like_calculator(calculator):
             require_torchsim_fairchem()
         elif is_upet_like_calculator(calculator):
@@ -359,8 +366,6 @@ def find_transition_state(
             calculator=None if use_torchsim else calculator,
             prebuilt_band=prebuilt_images,
             prepare_endpoints=False,
-            interpolate_fn=interpolate_path,
-            validate_path_fn=validate_initial_neb_path,
         )
         polished_prod_e = (
             images[-1].info.get("scgo_frozen_core_product_energy") if images else None

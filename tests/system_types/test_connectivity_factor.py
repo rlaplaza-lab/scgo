@@ -44,7 +44,7 @@ def test_normalize_numpy_float64() -> None:
 def test_normalize_element_dict() -> None:
     n = normalize_connectivity_factor({"Pt": 1.8, "C": 1.4})
     assert n.global_factor is None
-    assert n.element_factors == {"C": 1.4, "Pt": 1.8}
+    assert dict(n.element_items) == {"C": 1.4, "Pt": 1.8}
     r_pt, r_c, r_o = (
         get_covalent_radius("Pt"),
         get_covalent_radius("C"),
@@ -140,8 +140,7 @@ def test_normalized_connectivity_factor_invariants_and_pickle() -> None:
     spec = normalize_connectivity_factor({"Pt": 1.5, "Pt-C": 2.0})
     assert hash(spec) == hash(pickle.loads(pickle.dumps(spec)))
     assert pickle.loads(pickle.dumps(spec)) == spec
-    with pytest.raises(TypeError):
-        spec.element_factors["Au"] = 1.0  # type: ignore[index]
+    assert isinstance(spec.element_items, tuple) and isinstance(spec.pair_items, tuple)
 
 
 def test_same_element_pair_override_and_vectorized_1d_and_cross() -> None:

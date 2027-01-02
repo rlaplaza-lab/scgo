@@ -251,6 +251,11 @@ _CHAMBER_INFO_CACHE: BoundedLRUCache[
 ] = BoundedLRUCache(_CHAMBER_INFO_CACHE_MAX)
 
 
+def clear_chamber_info_cache() -> None:
+    """Clear the cached Wyckoff site chamber metadata."""
+    _CHAMBER_INFO_CACHE.clear()
+
+
 def _cached_site_chamber_info(
     site: Any,
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray | None, float]:
@@ -274,7 +279,22 @@ def _cached_site_chamber_info(
             vec = projector @ vec
         nrm = float(np.linalg.norm(vec))
         if nrm > 1e-12:
-            c0 = vec / nrm
+            c0_vec = vec / nrm
+            # A 1-wall 2-dof chamber (e.g. D_{odd}h sigma_v mirror plane) has its
+            # sole half-space normal along the C_n axis; mix an in-plane orthogonal
+            # vector from Im(projector) so deterministic fallback stays off-axis.
+            if dof == 2 and chamber.shape[0] == 1 and projector.size:
+                u_p, s_p, _ = np.linalg.svd(projector)
+                for col_i in range(min(2, len(s_p))):
+                    if s_p[col_i] <= 1e-6:
+                        continue
+                    orth = u_p[:, col_i] - float(np.dot(u_p[:, col_i], c0_vec)) * c0_vec
+                    orth_nrm = float(np.linalg.norm(orth))
+                    if orth_nrm > 1e-6:
+                        c0_vec = c0_vec + 0.5 * (orth / orth_nrm)
+                        c0_vec = c0_vec / float(np.linalg.norm(c0_vec))
+                        break
+            c0 = c0_vec
             mu0 = float((chamber @ c0).min())
             c0.setflags(write=False)
     projector_ro = projector.copy()
@@ -410,7 +430,7 @@ def pack_affine_symmetric_basis(
     rigid_group_ids: np.ndarray | None = None,
     clash_weight: float = 4.0,
     allow_uniform_rescale: bool = False,
-    on_feasible_params: Callable[[np.ndarray, float, np.ndarray], np.ndarray]
+    on_feasible_params: Callable[[np.ndarray, float, np.ndarray], np.ndarray | None]
     | None = None,
     max_iter: int = 40,
     ftol: float = 1e-8,
@@ -472,9 +492,9 @@ def pack_affine_symmetric_basis(
             cand_xyz = xyz * alpha
             if on_feasible_params is not None:
                 reassembled = on_feasible_params(t_opt, alpha, cand_xyz)
-                if _is_feasible_xyz(reassembled):
-                    return reassembled
-                return cand_xyz if _is_feasible_xyz(cand_xyz) else None
+                if reassembled is None:
+                    return None
+                return reassembled if _is_feasible_xyz(reassembled) else None
             return cand_xyz
         if bool(np.any(d < hard_clash)):
             return None
@@ -482,9 +502,9 @@ def pack_affine_symmetric_basis(
             return None
         if on_feasible_params is not None:
             reassembled = on_feasible_params(t_opt, 1.0, xyz)
-            if _is_feasible_xyz(reassembled):
-                return reassembled
-            return xyz
+            if reassembled is None:
+                return None
+            return reassembled if _is_feasible_xyz(reassembled) else None
         return xyz
 
     if not bounds:
@@ -748,29 +768,52 @@ def _pack_wyckoff_plan_connected(
         try:
             x_ref = _assemble_at(s_ref)
             basis_list: list[np.ndarray] = []
+            frame_jump_failed = False
             for k in range(n_free):
-                step_vec = s_ref.copy()
-                step_vec[k] += delta_probe
-                basis_list.append((_assemble_at(step_vec) - x_ref) / delta_probe)
+                col_vec: np.ndarray | None = None
+                for step_delta in (
+                    delta_probe,
+                    -delta_probe,
+                    0.25 * delta_probe,
+                    -0.25 * delta_probe,
+                ):
+                    if s_ref[k] + step_delta <= 1e-4:
+                        continue
+                    step_vec = s_ref.copy()
+                    step_vec[k] += step_delta
+                    x_step = _assemble_at(step_vec)
+                    diff = x_step - x_ref
+                    # In a fixed symmetry frame, shifting a single unit-direction
+                    # orbit by step_delta moves each orbit atom by |step_delta| and
+                    # all other atoms by 0; larger jumps indicate an inertia-frame flip.
+                    max_disp = float(np.max(np.linalg.norm(diff, axis=1)))
+                    if max_disp <= 1.05 * abs(step_delta) + 1e-6:
+                        col_vec = diff / step_delta
+                        break
+                if col_vec is None:
+                    frame_jump_failed = True
+                    break
+                basis_list.append(col_vec)
+            if frame_jump_failed:
+                continue
             basis = np.stack(basis_list, axis=0)  # (K, N, 3)
             x_zero = x_ref - np.einsum("k,kni->ni", s_ref, basis)  # (N, 3)
+            if float(np.max(np.abs(x_zero))) > 1e-5:
+                continue
         except (RuntimeError, ValueError, SCGOValidationError):
             continue
 
         def _reassemble_exact(
             s_opt: np.ndarray,
             alpha: float,
-            fallback_xyz: np.ndarray,
+            _fallback_xyz: np.ndarray,
             _asm: Callable[[np.ndarray], np.ndarray] = _assemble_at,
-        ) -> np.ndarray:
+        ) -> np.ndarray | None:
             try:
                 return _asm(s_opt * alpha)
             except (RuntimeError, ValueError, SCGOValidationError) as exc:
-                logger.debug(
-                    "Wyckoff exact re-assemble fallback to linear basis: %s",
-                    exc,
-                )
-                return fallback_xyz
+                logger.debug("Wyckoff exact re-assemble failed: %s", exc)
+                return None
 
         cand_xyz = pack_affine_symmetric_basis(
             x_zero,

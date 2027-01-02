@@ -148,12 +148,13 @@ def _finalize_torchsim_atoms(
         else:
             out.arrays.pop("forces", None)
             out.calc = None
-    elif (
-        energy_finite
-        and positions_finite
-        and ("forces" in out.arrays or out.calc is not None)
-    ):
-        ensure_float64_forces(out)
+    else:
+        out.arrays.pop("forces", None)
+        out.calc = (
+            SinglePointCalculator(out, energy=energy)
+            if (energy_finite and positions_finite)
+            else None
+        )
     if (
         final_fmax is None
         and energy_finite

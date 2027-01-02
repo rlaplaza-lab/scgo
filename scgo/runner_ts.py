@@ -13,7 +13,11 @@ from time import perf_counter
 from typing import Any
 
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.metadata.run_dir import get_run_directories, get_run_id_from_dir
+from scgo.metadata.run_dir import (
+    ensure_run_id,
+    get_run_directories,
+    get_run_id_from_dir,
+)
 from scgo.runner_composition import CompositionInput
 from scgo.runner_go import _run_go_trials
 from scgo.runner_params import (
@@ -385,6 +389,7 @@ def run_go_ts_campaign(
         go_mat = prepared.go_mat
         ts_kwargs = prepared.ts_kwargs
         rng = ensure_rng(prepared.seed)
+        campaign_run_id = ensure_run_id(run_id, verbosity=verbosity, logger=logger)
 
         full_compositions, composition_adsorbate = _resolve_campaign_compositions(
             compositions,
@@ -431,7 +436,7 @@ def run_go_ts_campaign(
                 adsorbate_definition=ads_def,
                 seed=derive_child_seed(rng),
                 verbosity=verbosity,
-                run_id=run_id,
+                run_id=campaign_run_id,
                 output_dir=campaign_root,
                 timing_filename=f"{path_key}_{GO_TS_TIMING_JSON_FILENAME}",
                 _user_go_params=user_go_params_copy,

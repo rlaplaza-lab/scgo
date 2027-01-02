@@ -35,7 +35,16 @@ _AU_RECORD_CACHE: BoundedLRUCache[tuple[bytes, bytes, str, float], AuRecord | No
 )
 _PAIRED_RMSD_CACHE: BoundedLRUCache[
     tuple[_RecordKey, _RecordKey, str, float], float
-] = BoundedLRUCache(1024)
+] = BoundedLRUCache(4096)
+
+
+def clear_symmetry_caches() -> None:
+    """Clear symmetry AU-record, paired-RMSD, and Wyckoff-chamber LRU caches."""
+    from scgo.symmetry.assembly import clear_chamber_info_cache
+
+    _AU_RECORD_CACHE.clear()
+    _PAIRED_RMSD_CACHE.clear()
+    clear_chamber_info_cache()
 
 
 def _freeze(arr: np.ndarray) -> np.ndarray:

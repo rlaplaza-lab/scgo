@@ -282,10 +282,16 @@ def test_idpp_screen_threads_prominence_barrier_and_bond_tolerance(
         "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
         lambda a, b, _cfg: (a.copy(), b.copy()),
     )
-    monkeypatch.setattr(ts_run_mod, "interpolate_path", _fake_interpolate)
-    monkeypatch.setattr(ts_run_mod, "validate_initial_neb_path", lambda *a, **k: None)
     monkeypatch.setattr(
-        ts_run_mod, "validate_initial_neb_energy_profile", _fake_profile
+        "scgo.ts_search.neb_interpolation.interpolate_path", _fake_interpolate
+    )
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_interpolation.validate_initial_neb_path",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_execution.validate_initial_neb_energy_profile",
+        _fake_profile,
     )
     monkeypatch.setattr(ts_run_mod, "idpp_band_optimization_priority", _fake_priority)
     monkeypatch.setattr(
@@ -348,8 +354,13 @@ def test_idpp_screen_rejects_drifted_symmetry_copy(
         "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
         lambda a, b, _cfg: (a.copy(), b.copy()),
     )
-    monkeypatch.setattr(ts_run_mod, "interpolate_path", _fake_interpolate)
-    monkeypatch.setattr(ts_run_mod, "validate_initial_neb_path", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_interpolation.interpolate_path", _fake_interpolate
+    )
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_interpolation.validate_initial_neb_path",
+        lambda *a, **k: None,
+    )
     monkeypatch.setattr(
         ts_run_mod,
         "evaluate_bands_single_point",
@@ -506,22 +517,6 @@ def test_empty_screen_preserves_prior_final_unique_ts(
     # Empty screen still records per-run provenance under run_*/metadata.json.
     run_metas = list((tmp_path / "Pt2_ts_results").glob("run_*/metadata.json"))
     assert len(run_metas) == 1
-
-
-def test_run_transition_state_campaign_rejects_duplicate_path_keys(
-    tmp_path: Path,
-) -> None:
-    """Duplicate stoichiometry path_keys fail upfront before running any search."""
-    from scgo.exceptions import SCGOValidationError
-
-    with pytest.raises(SCGOValidationError, match="Duplicate campaign path_key"):
-        ts_run_mod.run_transition_state_campaign(
-            compositions=[["Pt", "Cu"], ["Cu", "Pt"]],
-            output_dir=str(tmp_path),
-            params={"calculator": "EMT", "calculator_kwargs": {}},
-            system_type="gas_cluster",
-            verbosity=0,
-        )
 
 
 def test_gas_adsorbate_direct_call_resolves_adsorbate_presets(

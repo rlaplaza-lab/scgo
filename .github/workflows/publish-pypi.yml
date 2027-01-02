@@ -111,8 +111,10 @@ jobs:
               metadata = zf.read(f"scgo-{version}.dist-info/METADATA").decode()
               assert "Requires-Python: >=3.12" in metadata
               assert "License-Expression: MIT" in metadata
+              from packaging.requirements import Requirement
+
               for dep in pyproject["project"]["dependencies"]:
-                  pkg = dep.split(">=")[0].split("<")[0].strip()
+                  pkg = Requirement(dep).name
                   assert f"Requires-Dist: {pkg}" in metadata, (
                       f"Wheel METADATA missing dependency {pkg!r}"
                   )

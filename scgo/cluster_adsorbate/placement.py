@@ -556,21 +556,22 @@ def _prepare_site_candidates_for_fragment(
             continue
         entries: list[tuple[SurfaceSiteCandidate, tuple[float, float]]] = []
         kept_rows: list[int] = []
-        cand_anchors = np.array([c.anchor for c in cand_list], dtype=float)
+        known_indices = [_known_site_index(c, site_pos) for c in cand_list]
+        skip_dists = st == "vertex" and all(k is not None for k in known_indices)
         cand_dists_mat = (
-            _geom_pairwise_distances(
-                cand_anchors,
+            np.empty((len(cand_list), 0), dtype=float)
+            if (len(site_pos) == 0 or skip_dists)
+            else _geom_pairwise_distances(
+                np.array([c.anchor for c in cand_list], dtype=float),
                 site_pos,
                 cell=site_cell,
                 pbc=site_pbc,
                 use_mic=site_use_mic,
             )
-            if len(site_pos) > 0
-            else np.empty((len(cand_list), 0), dtype=float)
         )
         for c_i, cand in enumerate(cand_list):
-            known = _known_site_index(cand, site_pos)
-            c_dists = cand_dists_mat[c_i] if len(site_pos) > 0 else None
+            known = known_indices[c_i]
+            c_dists = cand_dists_mat[c_i] if cand_dists_mat.shape[1] > 0 else None
             sidx = (
                 known
                 if known is not None

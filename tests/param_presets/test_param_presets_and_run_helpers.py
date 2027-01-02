@@ -29,8 +29,6 @@ from scgo.runner_params import (
     _EXTRA_ACCEPTED_TOP_LEVEL_KEYS,
 )
 from scgo.utils.run_helpers import (
-    _normalize_optimizer_class,
-    _resolve_fitness_strategy,
     diff_param_overrides,
     get_calculator_class,
     initialize_params,
@@ -89,11 +87,9 @@ def test_direct_helper_auto_defaults_contract() -> None:
     from scgo.minima_search.core import run_trials
     from scgo.surface.constraints import attach_slab_constraints
     from scgo.surface.partition import resolve_slab_search_partition
+    from scgo.ts_search.neb_interpolation import validate_initial_neb_path
     from scgo.ts_search.transition_state_io import write_final_unique_ts
-    from scgo.ts_search.transition_state_run import (
-        run_transition_state_search,
-        validate_initial_neb_path,
-    )
+    from scgo.ts_search.transition_state_run import run_transition_state_search
     from scgo.utils.helpers import filter_unique_minima, is_true_minimum
 
     expected: list[tuple[Any, dict[str, Any]]] = [
@@ -586,35 +582,6 @@ class TestResolveAutoParams:
         assert any(
             "below the recommended minimum" in rec.message for rec in caplog.records
         )
-
-
-def test_normalize_optimizer_class() -> None:
-    from ase.optimize import LBFGS
-
-    assert _normalize_optimizer_class("LBFGS") is LBFGS
-    assert _normalize_optimizer_class(LBFGS) is LBFGS
-
-
-@pytest.mark.parametrize(
-    ("algo_params", "params", "expected"),
-    [
-        ({}, {"fitness_strategy": "high_energy"}, "high_energy"),
-        (
-            {"fitness_strategy": None},
-            {"fitness_strategy": "high_energy"},
-            "high_energy",
-        ),
-        (
-            {"fitness_strategy": "diversity"},
-            {"fitness_strategy": "high_energy"},
-            "diversity",
-        ),
-    ],
-)
-def test_resolve_fitness_strategy(
-    algo_params: dict[str, Any], params: dict[str, Any], expected: str
-) -> None:
-    assert _resolve_fitness_strategy(algo_params, params) == expected
 
 
 @pytest.mark.parametrize(

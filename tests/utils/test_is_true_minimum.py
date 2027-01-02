@@ -17,11 +17,11 @@ from ase.constraints import FixAtoms
 from ase.optimize import LBFGS
 
 from scgo.utils.helpers import (
-    _frequencies_from_mobile_hessian,
     is_true_minimum,
     perform_local_relaxation,
     resolve_imag_freq_threshold,
 )
+from scgo.utils.vibrations import frequencies_from_mobile_hessian
 
 # (symbol, initial bond length, relax?) — relaxed dimers are true minima,
 # the compressed unrelaxed one fails the force check.
@@ -87,10 +87,10 @@ def _patch_mock_mobile_freqs(
         return freq_arr
 
     monkeypatch.setattr(
-        "scgo.ts_search.neb_surface.finite_difference_hessian", _fake_fd_hessian
+        "scgo.utils.helpers.finite_difference_hessian", _fake_fd_hessian
     )
     monkeypatch.setattr(
-        "scgo.utils.helpers._frequencies_from_mobile_hessian", _fake_mobile_freqs
+        "scgo.utils.helpers.frequencies_from_mobile_hessian", _fake_mobile_freqs
     )
     return state
 
@@ -155,8 +155,7 @@ def test_is_true_minimum_hessian_skipped() -> None:
 def test_is_true_minimum_real_hessian(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from scgo.ts_search.neb_surface import finite_difference_hessian
-    from scgo.utils.helpers import _eval_raw_fd_forces
+    from scgo.utils.vibrations import eval_raw_fd_forces, finite_difference_hessian
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
@@ -186,9 +185,9 @@ def test_is_true_minimum_real_hessian(
     assert set(tmp_path.iterdir()) == before_entries
 
     h_sub = finite_difference_hessian(
-        atoms, lambda imgs: _eval_raw_fd_forces(calc, imgs), n_slab=0
+        atoms, lambda imgs: eval_raw_fd_forces(calc, imgs), n_slab=0
     )
-    freqs = _frequencies_from_mobile_hessian(atoms, h_sub, [0, 1])
+    freqs = frequencies_from_mobile_hessian(atoms, h_sub, [0, 1])
     assert freqs is not None
 
     moi = atoms.get_moments_of_inertia(vectors=False)
@@ -303,10 +302,10 @@ def test_is_true_minimum_passes_explicit_vibration_indices(
         atoms_check: Atoms, h_sub: np.ndarray, vib_indices: list[int]
     ) -> np.ndarray | None:
         seen.append((list(vib_indices), tuple(h_sub.shape)))
-        return _frequencies_from_mobile_hessian(atoms_check, h_sub, vib_indices)
+        return frequencies_from_mobile_hessian(atoms_check, h_sub, vib_indices)
 
     monkeypatch.setattr(
-        "scgo.utils.helpers._frequencies_from_mobile_hessian", _spy_mobile_freqs
+        "scgo.utils.helpers.frequencies_from_mobile_hessian", _spy_mobile_freqs
     )
 
     is_min = is_true_minimum(

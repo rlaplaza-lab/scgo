@@ -250,9 +250,9 @@ def test_run_transition_state_search_parallel_neb_executes_and_forwards_rng(
         lambda *_a, **_k: (True, True),
     )
 
-    import scgo.ts_search.transition_state as ts_mod
+    import scgo.ts_search.neb_interpolation as interp_mod
 
-    real_interp = ts_mod.interpolate_path
+    real_interp = interp_mod.interpolate_path
     captured: list[dict[str, Any]] = []
 
     def wrapper(
@@ -261,7 +261,7 @@ def test_run_transition_state_search_parallel_neb_executes_and_forwards_rng(
         captured.append(kwargs)
         return real_interp(a1, a2, n_images=n_images, method=method, **kwargs)
 
-    monkeypatch.setattr("scgo.ts_search.parallel_neb.interpolate_path", wrapper)
+    monkeypatch.setattr(interp_mod, "interpolate_path", wrapper)
 
     neb_pert = 0.05
     results = run_transition_state_search(
@@ -1130,7 +1130,7 @@ def test_ts_search_reproducibility_with_mace(
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     monkeypatch.setattr(
-        mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
+        mace_helpers, "ensure_single_mlip_stack_installed", lambda: None
     )
     isomer_a = Atoms(
         "CuAgAu2",

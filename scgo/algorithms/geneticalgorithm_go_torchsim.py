@@ -220,6 +220,14 @@ _GA_RETRY_RATIO_MAX: float = 0.95
 _GA_MIN_DELTA_ENERGY_FLOOR_EV: float = 1e-3
 _GA_MIN_DELTA_ENERGY_TOL_FRAC: float = 0.05
 _GA_MIN_DELTA_FITNESS: float = 1e-4
+_GA_BEST_IMPROVED_CREDIT: float = 1.5
+_GA_IMPROVED_CREDIT: float = 1.0
+_GA_IMPROVED_UNIQUE_CREDIT: float = 0.5
+_GA_MIN_ATTEMPTS: int = 10
+_GA_DEFAULT_ATTEMPT_MULT: int = 10
+_GA_MIN_SELECTION_MISSES: int = 20
+_GA_SELECTION_MISS_MULT: int = 2
+_ADS_REPOSITION_SITES_PER_CORE: int = 4
 
 
 def _mobile_only_copy(atoms: Atoms, n_frozen_prefix: int) -> Atoms:
@@ -1089,9 +1097,15 @@ def _credit_unique_operators(
                 bucket["unique"] = float(bucket.get("unique", 0.0)) + 1.0
                 bucket["raw_unique"] = int(bucket.get("raw_unique", 0)) + 1
             else:
-                bonus = 1.5 if (cid is not None and cid == best_confid) else 1.0
+                bonus = (
+                    _GA_BEST_IMPROVED_CREDIT
+                    if (cid is not None and cid == best_confid)
+                    else _GA_IMPROVED_CREDIT
+                )
                 bucket["improved"] = float(bucket.get("improved", 0.0)) + bonus
-                bucket["unique"] = float(bucket.get("unique", 0.0)) + 0.5
+                bucket["unique"] = (
+                    float(bucket.get("unique", 0.0)) + _GA_IMPROVED_UNIQUE_CREDIT
+                )
 
 
 def _update_population_and_credit(
@@ -1137,7 +1151,6 @@ def _commit_relaxed_batch(
     relaxed_results: list[tuple[float, Atoms]],
     *,
     write_ctx: GAWriteContext,
-    population: Population | None = None,
     generation: int | None = None,
     run_id: str | None = None,
     profiling: dict[str, float] | None = None,
@@ -1145,7 +1158,7 @@ def _commit_relaxed_batch(
     eligible_out: list[Atoms] | None = None,
     is_initial: bool = False,
 ) -> tuple[int, int, dict[str, int]]:
-    """Write relaxed results to the DB and optionally update the population.
+    """Write relaxed results to the DB (must run on the SQLite-owning thread).
 
     Must run on the main (SQLite-owning) thread. Structures that fail validation
     are persisted but marked ineligible for GA evolution.
@@ -1222,10 +1235,6 @@ def _commit_relaxed_batch(
             bucket["raw_trials"] = int(bucket.get("raw_trials", 0)) + 1
     if eligible_out is not None:
         eligible_out.extend(eligible_relaxed)
-    if population is not None:
-        _update_population_and_credit(
-            population, eligible_relaxed, operator_credit, profiling
-        )
 
     return (successful_count, ineligible_count, ineligible_reasons)
 
@@ -1288,7 +1297,6 @@ def _relax_unrelaxed_candidates(
             batch,
             relaxed_results,
             write_ctx=write_ctx,
-            population=None,
             generation=generation,
             run_id=run_id,
             profiling=profiling,
@@ -1810,7 +1818,6 @@ class _PipelineGenerationHooks:
             self.da,
             result.originals,
             result.relaxed_results,
-            population=None,
             profiling=self.profile_timings,
             generation=self.generation,
             eligible_out=self.eligible_relaxed,
@@ -2035,7 +2042,7 @@ def _initialize_and_relax_ga_population(
         "symmetry_tol": ctx.validation.symmetry_tol,
         "symmetry_rmsd_max": ctx.validation.symmetry_rmsd_max,
         "sites_per_core": (
-            4
+            _ADS_REPOSITION_SITES_PER_CORE
             if not ctx.freeze_core_geometry
             and resolved_go_target == "adsorbate_repositioning"
             else 1
@@ -2190,7 +2197,6 @@ def _initialize_and_relax_ga_population(
             batch,
             relaxed,
             write_ctx=ctx,
-            population=None,
             generation=0,
             run_id=run_id,
             is_initial=True,
@@ -2274,14 +2280,14 @@ def _run_ga_generation_step(
     """Produce, relax, commit, and record metrics for one GA generation."""
     verbosity = telemetry.verbosity
     retry_enabled, floor_mult, ceil_mult = retry_cfg
-    max_attempts = max(10, n_offspring * 10)
+    max_attempts = max(_GA_MIN_ATTEMPTS, n_offspring * _GA_DEFAULT_ATTEMPT_MULT)
     if retry_enabled:
         recent_ratio = (
             float(np.mean(recent_acceptance_ratios[-_GA_RETRY_WINDOW:]))
             if recent_acceptance_ratios
             else _GA_RETRY_DEFAULT_ACCEPTANCE_RATIO
         )
-        floor_att = max(10, n_offspring * int(floor_mult))
+        floor_att = max(_GA_MIN_ATTEMPTS, n_offspring * int(floor_mult))
         ceil_att = max(floor_att, n_offspring * int(ceil_mult))
         max_attempts = max(
             floor_att,
@@ -2298,7 +2304,9 @@ def _run_ga_generation_step(
     wave_state = _OffspringWaveState(
         max_attempts=max_attempts,
         n_offspring=n_offspring,
-        max_parent_selection_misses=max(20, 2 * n_offspring),
+        max_parent_selection_misses=max(
+            _GA_MIN_SELECTION_MISSES, _GA_SELECTION_MISS_MULT * n_offspring
+        ),
     )
     log_phase_subheader(logger, f"Generation {generation}", verbosity=verbosity)
     n_workers = (
@@ -2931,6 +2939,9 @@ def ga_go(
         adsorption_height_min=(
             surface_config.adsorption_height_min if surface_config is not None else None
         ),
+        adsorption_height_max=(
+            surface_config.adsorption_height_max if surface_config is not None else None
+        ),
         target_point_group=target_point_group,
         symmetry_tol=symmetry_tol,
         symmetry_rmsd_max=symmetry_rmsd_max,
@@ -2968,7 +2979,7 @@ def ga_go(
     ga_write_ctx = _build_ga_write_context(
         n_slab=n_slab,
         n_frozen_prefix=n_fixed,
-        composition=composition,
+        composition=part_plan.deposit_composition,
         adsorbate_definition=adsorbate_definition,
         system_type=system_type,
         surface_mode=surface_mode,
@@ -3147,7 +3158,7 @@ def ga_go(
         offspring_ctx = OffspringBuildContext(
             atoms_template=copy_atoms(atoms_template),
             n_to_optimize=n_to_optimize,
-            composition=composition,
+            composition=part_plan.deposit_composition,
             blmin=blmin,
             system_type=system_type,
             n_slab=n_slab,

@@ -163,7 +163,6 @@ def build_torchsim_relaxer(
         "force_tol": fmax,
         "max_steps": max_steps,
         "expected_max_atoms": expected_max_atoms,
-        "max_atoms_to_try": expected_max_atoms,
     }
     calc_device = getattr(calculator, "device", None)
     if calc_device is not None:
@@ -441,12 +440,6 @@ class TorchSimBatchRelaxer:
                         "mace_model_name."
                     )
                 self._supplied_model = False
-                self.dispersion_xc = resolve_relaxer_dispersion_xc(
-                    model_kind=effective_model_kind,
-                    mace_model_name=resolved_mace_name,
-                    dispersion_xc=raw_dispersion_xc,
-                    supplied_model=False,
-                )
                 self.model = resolve_default_model(self)
             else:
                 self.model = wrapped
@@ -619,27 +612,43 @@ class TorchSimBatchRelaxer:
         allow_point_group: bool = True,
     ) -> tuple[list[Atoms], Any]:
         """Prepare ASE atoms for TorchSim (constraints + FairChem extras)."""
+        from scgo.symmetry.policy import normalize_point_group
+
+        norm_target_pg = (
+            normalize_point_group(self.target_point_group)
+            if self.target_point_group is not None
+            else None
+        )
         use_pg = (
             include_constraints
             and allow_point_group
-            and self.target_point_group is not None
+            and norm_target_pg is not None
             and not self.surface_mode
         )
         atoms_seq = [copy_atoms(a) for a in atoms_list] if use_pg else list(atoms_list)
 
-        if include_constraints and not use_pg and any(a.constraints for a in atoms_seq):
+        if include_constraints and any(a.constraints for a in atoms_seq):
             from scgo.symmetry.constraints import PointGroupProjection
 
-            if any(
-                isinstance(c, PointGroupProjection)
+            attached_pgs = [
+                c
                 for a in atoms_seq
                 for c in a.constraints
-            ):
+                if isinstance(c, PointGroupProjection)
+            ]
+            if attached_pgs and not use_pg:
                 raise SCGOValidationError(
                     "Attached PointGroupProjection constraint cannot be enforced "
                     "by TorchSim when target_point_group is unset, "
                     "surface_mode=True, or point-group projection is disabled."
                 )
+            for pg_con in attached_pgs:
+                con_pg = normalize_point_group(pg_con.point_group)
+                if con_pg is not None and con_pg != norm_target_pg:
+                    raise SCGOValidationError(
+                        f"Attached PointGroupProjection({con_pg!r}) does not match "
+                        f"relaxer target_point_group={norm_target_pg!r}."
+                    )
 
         dev: Any = self.device
         dt: Any = self.dtype
@@ -666,7 +675,7 @@ class TorchSimBatchRelaxer:
             if use_pg:
                 ts_pg = build_torchsim_point_group_from_ase_batch(
                     atoms_seq,
-                    self.target_point_group,
+                    norm_target_pg,
                     tol=float(self.symmetry_tol),
                     device=dev,
                     dtype=dt,
@@ -712,21 +721,54 @@ class TorchSimBatchRelaxer:
 
         self.last_batch_relax_steps = [0] * len(atoms_seq)
         self.last_batch_converged = []
-        results: list[tuple[float, Atoms]] = []
-        for idx, prop in enumerate(props):
+        energy_tensors: list[Any] = []
+        force_tensors: list[Any] = []
+        all_have_forces = True
+        for prop in props:
             energy_t = prop.get("potential_energy")
             if energy_t is None:
                 raise SCGORuntimeError(
                     "TorchSim static did not return potential_energy"
                 )
-            energy = float(energy_t.detach().cpu().reshape(-1)[0])
-            out = copy_atoms(atoms_seq[idx])
+            energy_tensors.append(energy_t.detach().reshape(-1)[:1])
             forces_t = prop.get("forces")
-            forces = (
-                np.asarray(forces_t.detach().cpu().numpy(), dtype=np.float64)
-                if forces_t is not None
-                else None
+            if forces_t is None:
+                all_have_forces = False
+            else:
+                force_tensors.append(forces_t.detach())
+
+        if energy_tensors:
+            energies_host = [
+                float(v)
+                for v in torch.cat(energy_tensors, dim=0).cpu().reshape(-1).tolist()
+            ]
+        else:
+            energies_host = []
+
+        forces_by_idx: list[np.ndarray | None]
+        if all_have_forces and force_tensors:
+            counts = [int(ft.shape[0]) for ft in force_tensors]
+            flat_forces = np.asarray(
+                torch.cat(force_tensors, dim=0).cpu().numpy(), dtype=np.float64
             )
+            forces_by_idx = []
+            offset = 0
+            for cnt in counts:
+                forces_by_idx.append(flat_forces[offset : offset + cnt])
+                offset += cnt
+        else:
+            forces_by_idx = [
+                np.asarray(ft.detach().cpu().numpy(), dtype=np.float64)
+                if (ft := prop.get("forces")) is not None
+                else None
+                for prop in props
+            ]
+
+        results: list[tuple[float, Atoms]] = []
+        for idx, (energy, forces) in enumerate(
+            zip(energies_host, forces_by_idx, strict=True)
+        ):
+            out = copy_atoms(atoms_seq[idx])
             _finalize_torchsim_atoms(
                 out,
                 atoms_seq[idx],
@@ -737,21 +779,20 @@ class TorchSimBatchRelaxer:
             results.append((energy, out))
         return results
 
-    def _single_point_batch(
+    def _run_static_props(
         self,
-        atoms_list: Sequence[Atoms],
-    ) -> list[tuple[float, Atoms]]:
-        """True single-point PES eval via ``ts.static``."""
+        system_in: Any,
+        *,
+        cal_target: Any,
+        label: str = "single-point",
+    ) -> Sequence[dict[str, Any]]:
+        """Run ``ts.static`` with VRAM calibration, max-metric retry, and cache eviction."""
         static_arg = self._static_batcher if self._static_batcher is not None else False
-        atoms_seq, system_in = self._prepare_batch_atoms(
-            atoms_list, always_state=False, include_constraints=False
-        )
-        logger.debug("Running TorchSim single-point evaluation via static()")
 
-        def _static_once(state_arg: Any = system_in):
+        def _static_once(state_arg: Any = system_in) -> Any:
             self._maybe_calibrate_batcher_vram(
                 static_arg,
-                atoms_seq,
+                cal_target,
                 self.model,
                 probe_cap=self._autobatcher_probe_cap(),
                 prebuilt_state=state_arg if hasattr(state_arg, "n_groups") else None,
@@ -761,22 +802,32 @@ class TorchSimBatchRelaxer:
             )
 
         try:
-            props = self._run_with_max_metric_retry(
+            return self._run_with_max_metric_retry(
                 "single-point",
                 _static_once,
                 max_metric_warning=(
-                    "Cached/sticky max_memory_scaler too tight for this single-point "
+                    f"Cached/sticky max_memory_scaler too tight for this {label} "
                     "batch (%s); resetting batchers and re-probing GPU memory"
                 ),
             )
-            return self._results_from_static_props(
-                props,
-                atoms_seq=atoms_seq,
-            )
         finally:
             evict_batcher_cached_states(
-                self._optimize_batcher, self._static_batcher, static_arg
+                getattr(self, "_optimize_batcher", None),
+                getattr(self, "_static_batcher", None),
+                static_arg,
             )
+
+    def _single_point_batch(
+        self,
+        atoms_list: Sequence[Atoms],
+    ) -> list[tuple[float, Atoms]]:
+        """True single-point PES eval via ``ts.static``."""
+        atoms_seq, system_in = self._prepare_batch_atoms(
+            atoms_list, always_state=False, include_constraints=False
+        )
+        logger.debug("Running TorchSim single-point evaluation via static()")
+        props = self._run_static_props(system_in, cal_target=atoms_seq)
+        return self._results_from_static_props(props, atoms_seq=atoms_seq)
 
     def _run_with_max_metric_retry(
         self,
@@ -933,7 +984,7 @@ class TorchSimBatchRelaxer:
             elif batcher is self._static_batcher:
                 self._announced_autobatcher_kinds.discard("single-point")
             else:
-                self._announced_autobatcher_kinds.clear()
+                self._announced_autobatcher_kinds.discard("neb")
         cal_target = prebuilt_state if prebuilt_state is not None else system_in
         calibrated, clamped_at, min_group_scaler = calibrate_vram_with_meta(
             self._ts,
@@ -1340,9 +1391,7 @@ class TorchSimBatchRelaxer:
             runner_kwargs.get("steps_between_swaps", _DEFAULT_STEPS_BETWEEN_SWAPS)
         )
         if sbs <= 0 or max_steps_now % sbs != 0:
-            runner_kwargs["steps_between_swaps"] = (
-                1 if max_steps_now < sbs else math.gcd(max_steps_now, max(1, sbs))
-            )
+            runner_kwargs["steps_between_swaps"] = math.gcd(max_steps_now, max(1, sbs))
 
         atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
         state, captured_conv, last_conv_energy = self._run_optimize_with_step_counting(

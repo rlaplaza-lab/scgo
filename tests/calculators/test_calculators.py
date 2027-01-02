@@ -246,7 +246,7 @@ def test_mace_calculator_stores_resolved_device(
         return MagicMock(name="mace_calc")
 
     monkeypatch.setattr(
-        mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
+        mace_helpers, "ensure_single_mlip_stack_installed", lambda: None
     )
     monkeypatch.setattr(mace_helpers, "mace_mp", _fake_mace_mp)
 
@@ -431,7 +431,7 @@ def test_mace_get_hessian_and_finalize_cuda_cleanup(
             n = 3 * len(atoms)
             return np.eye(n, dtype=np.float64)
 
-    monkeypatch.setattr(mh, "ensure_mace_uma_not_both_installed", lambda: None)
+    monkeypatch.setattr(mh, "ensure_single_mlip_stack_installed", lambda: None)
     monkeypatch.setattr(mh, "mace_mp", lambda **_kw: Calculator())
     calc_no_h = mh.MACE(model_name="mace_mp_small", device="cpu")
     assert calc_no_h.get_hessian(Atoms()).shape == (0, 0)

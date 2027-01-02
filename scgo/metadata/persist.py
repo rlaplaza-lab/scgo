@@ -12,11 +12,12 @@ from scgo.database.constants import DEFAULT_FINAL_ID_BATCH_SIZE, SYSTEMS_JSON_CO
 from scgo.exceptions import SCGODatabaseError, SCGOFileError, SCGOValidationError
 from scgo.metadata.atoms import _decode_tag_value, _encode_tag_value, get_tag
 from scgo.metadata.run_dir import resolve_run_id_from_db_path
+from scgo.utils.combine_atoms import STALE_FINAL_KVP_KEYS
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_STALE_FINAL_KEYS = ["final_unique_minimum", "final_rank", "final_written"]
+_STALE_FINAL_KEYS = list(STALE_FINAL_KVP_KEYS)
 
 
 def _sql_tag_candidates(key: str, values: Sequence[str]) -> list[str]:
@@ -138,75 +139,111 @@ def _row_matches_desired_final_tags(
     return kv_dict.get("final_written") == fw_val
 
 
-def _needs_mark_transaction(
+def _plan_mark_updates(
+    conn: sqlite3.Connection,
+    db_updates: list[dict[str, Any]],
+    *,
+    scoped_run_ids: set[str | None] | None = None,
+    log_missing_db: Path | None = None,
+) -> tuple[list[tuple[int, dict[str, Any], list[str]]], list[int], int]:
+    """Plan row updates, stale-row clears, and already-current row count."""
+    kvp = SYSTEMS_JSON_COLUMN
+    kept_row_ids: set[int] = set()
+    to_update: list[tuple[int, dict[str, Any], list[str]]] = []
+    rows_already_current = 0
+
+    if db_updates:
+        rows_by_fid = _fetch_rows_by_final_ids(
+            conn, kvp=kvp, final_ids=[u["final_id"] for u in db_updates]
+        )
+        for update in db_updates:
+            entry = _select_matching_row_entry(
+                rows_by_fid.get(update["final_id"], []),
+                update["run_id"],
+            )
+            if entry is None:
+                if log_missing_db is not None:
+                    logger.warning(
+                        "No matching relaxed DB row for final_id=%r (run_id=%r) in %s",
+                        update["final_id"],
+                        update["run_id"],
+                        log_missing_db,
+                    )
+                continue
+            row_id, row_kv = entry
+            if row_id in kept_row_ids:
+                continue
+            kept_row_ids.add(row_id)
+
+            run_id = update["run_id"]
+            rank = update["rank"]
+            fw_val = (
+                os.path.basename(str(update["final_written"]))
+                if update["final_written"] is not None
+                else None
+            )
+            if _row_matches_desired_final_tags(
+                row_kv, run_id=run_id, rank=rank, fw_val=fw_val
+            ):
+                rows_already_current += 1
+                continue
+
+            tag_updates: dict[str, Any] = {
+                "final_unique_minimum": True,
+                "final_id": _encode_tag_value("final_id", update["final_id"]),
+            }
+            delete_on_keep: list[str] = []
+            if run_id is not None:
+                tag_updates["run_id"] = _encode_tag_value("run_id", run_id)
+            if rank is not None:
+                tag_updates["final_rank"] = int(rank)
+            else:
+                delete_on_keep.append("final_rank")
+            if fw_val is not None:
+                tag_updates["final_written"] = _encode_tag_value(
+                    "final_written", fw_val
+                )
+            else:
+                delete_on_keep.append("final_written")
+            to_update.append((row_id, tag_updates, delete_on_keep))
+
+    marked_rows = conn.execute(
+        f"SELECT id, json_extract({kvp}, '$.run_id') "
+        f"FROM systems WHERE json_extract({kvp}, '$.final_unique_minimum') = 1"
+    ).fetchall()
+    stale_row_ids: list[int] = []
+    for raw_id, raw_rid in marked_rows:
+        old_row_id = int(raw_id)
+        if old_row_id in kept_row_ids:
+            continue
+        if scoped_run_ids is not None:
+            norm_rid = str(_decode_tag_value(raw_rid)) if raw_rid is not None else None
+            if norm_rid not in scoped_run_ids:
+                continue
+        stale_row_ids.append(old_row_id)
+
+    return to_update, stale_row_ids, rows_already_current
+
+
+def _check_mark_transaction(
     db: Any,
     db_updates: list[dict[str, Any]],
     *,
     scoped_run_ids: set[str | None] | None = None,
-) -> bool:
-    """Cheap read-only check before opening a write transaction.
-
-    Avoids acquiring a write lock (and failing on read-only DB files) when a DB
-    has neither matching ``final_id`` rows to update nor in-scope stale
-    ``final_unique_minimum`` tags to clear.
-    """
+) -> tuple[bool, int]:
+    """Cheap read-only check returning ``(needs_write_tx, rows_already_current)``."""
     from scgo.database.sync import database_retry
 
-    final_ids = [u["final_id"] for u in db_updates]
-
-    def _check() -> bool:
+    def _check() -> tuple[bool, int]:
         with db.c.managed_connection() as conn:
-            kept_row_ids: set[int] = set()
-            if final_ids:
-                rows_by_fid = _fetch_rows_by_final_ids(
-                    conn, kvp=SYSTEMS_JSON_COLUMN, final_ids=final_ids
-                )
-                for u in db_updates:
-                    entry = _select_matching_row_entry(
-                        rows_by_fid.get(u["final_id"], []),
-                        u["run_id"],
-                    )
-                    if entry is None:
-                        continue
-                    row_id, row_kv = entry
-                    if row_id in kept_row_ids:
-                        continue
-                    kept_row_ids.add(row_id)
-                    fw_val = (
-                        os.path.basename(str(u["final_written"]))
-                        if u["final_written"] is not None
-                        else None
-                    )
-                    if not _row_matches_desired_final_tags(
-                        row_kv,
-                        run_id=u["run_id"],
-                        rank=u["rank"],
-                        fw_val=fw_val,
-                    ):
-                        return True
+            to_update, stale_row_ids, n_current = _plan_mark_updates(
+                conn, db_updates, scoped_run_ids=scoped_run_ids
+            )
+            return bool(to_update or stale_row_ids), n_current
 
-            marked_rows = conn.execute(
-                f"SELECT id, json_extract({SYSTEMS_JSON_COLUMN}, '$.run_id') "
-                "FROM systems "
-                f"WHERE json_extract({SYSTEMS_JSON_COLUMN}, '$.final_unique_minimum') = 1"
-            ).fetchall()
-            for raw_id, raw_rid in marked_rows:
-                if int(raw_id) in kept_row_ids:
-                    continue
-                if scoped_run_ids is None:
-                    return True
-                norm_rid = (
-                    str(_decode_tag_value(raw_rid)) if raw_rid is not None else None
-                )
-                if norm_rid in scoped_run_ids:
-                    return True
-            return False
-
-    return bool(
-        database_retry(
-            _check,
-            operation_name="check pending final minima updates",
-        )
+    return database_retry(
+        _check,
+        operation_name="check pending final minima updates",
     )
 
 
@@ -247,6 +284,7 @@ def mark_final_minima_in_db(
     from scgo.database.sync import retry_transaction
 
     total_rows_updated = 0
+    total_rows_already_current = 0
     total_rows_cleared = 0
     dbs_touched: set[str] = set()
     details: dict[str, int] = {}
@@ -403,123 +441,48 @@ def mark_final_minima_in_db(
             scoped_run_ids = {str(r) if r is not None else None for r in raw_runs}
         try:
             with get_connection(db_path) as db:
-                if not _needs_mark_transaction(
+                needs_write, n_current_ro = _check_mark_transaction(
                     db, db_updates, scoped_run_ids=scoped_run_ids
-                ):
+                )
+                if not needs_write:
+                    total_rows_already_current += n_current_ro
                     continue
 
                 def _mark_rows(
                     conn: sqlite3.Connection,
                     updates: list[dict[str, Any]] = db_updates,
                     target_runs: set[str | None] | None = scoped_run_ids,
-                    target_db: Any = db_path,
-                ) -> tuple[int, int]:
-                    kvp = SYSTEMS_JSON_COLUMN
-                    rows_by_fid = _fetch_rows_by_final_ids(
+                    target_db: Path = db_path,
+                ) -> tuple[int, int, int]:
+                    to_update, stale_row_ids, n_current = _plan_mark_updates(
                         conn,
-                        kvp=kvp,
-                        final_ids=[u["final_id"] for u in updates],
+                        updates,
+                        scoped_run_ids=target_runs,
+                        log_missing_db=target_db,
                     )
-                    kept_row_ids: set[int] = set()
-                    rows_updated_this_db = 0
-                    for update in updates:
-                        entry = _select_matching_row_entry(
-                            rows_by_fid.get(update["final_id"], []),
-                            update["run_id"],
-                        )
-                        if entry is None:
-                            logger.warning(
-                                "No matching relaxed DB row for final_id=%r (run_id=%r) in %s",
-                                update["final_id"],
-                                update["run_id"],
-                                target_db,
-                            )
-                            continue
-                        row_id, row_kv = entry
-                        if row_id in kept_row_ids:
-                            continue
-
-                        kept_row_ids.add(row_id)
-
-                        run_id = update["run_id"]
-                        rank = update["rank"]
-                        final_written = update["final_written"]
-                        fid = update["final_id"]
-
-                        fw_val = (
-                            os.path.basename(str(final_written))
-                            if final_written is not None
-                            else None
-                        )
-                        if _row_matches_desired_final_tags(
-                            row_kv,
-                            run_id=run_id,
-                            rank=rank,
-                            fw_val=fw_val,
-                        ):
-                            continue
-                        tag_updates: dict[str, Any] = {
-                            "final_unique_minimum": True,
-                            "final_id": _encode_tag_value("final_id", fid),
-                        }
-                        delete_on_keep: list[str] = []
-                        if run_id is not None:
-                            tag_updates["run_id"] = _encode_tag_value("run_id", run_id)
-                        if rank is not None:
-                            tag_updates["final_rank"] = int(rank)
-                        else:
-                            delete_on_keep.append("final_rank")
-                        if fw_val is not None:
-                            tag_updates["final_written"] = _encode_tag_value(
-                                "final_written", fw_val
-                            )
-                        else:
-                            delete_on_keep.append("final_written")
-
+                    for row_id, tag_updates, delete_on_keep in to_update:
                         if delete_on_keep:
                             db.c.update(
                                 row_id, delete_keys=delete_on_keep, **tag_updates
                             )
                         else:
                             db.c.update(row_id, **tag_updates)
-                        rows_updated_this_db += 1
-
-                    stale_rows = conn.execute(
-                        f"SELECT id, json_extract({kvp}, '$.run_id') FROM systems "
-                        f"WHERE json_extract({kvp}, '$.final_unique_minimum') = 1"
-                    ).fetchall()
-                    rows_cleared_this_db = 0
-                    for old_id, old_run_id in stale_rows:
-                        old_row_id = int(old_id)
-                        if old_row_id in kept_row_ids:
-                            continue
-                        decoded_old_run = (
-                            _decode_tag_value(old_run_id)
-                            if old_run_id is not None
-                            else None
-                        )
-                        normalized_old_run = (
-                            str(decoded_old_run)
-                            if decoded_old_run is not None
-                            else None
-                        )
-                        if (
-                            target_runs is not None
-                            and normalized_old_run not in target_runs
-                        ):
-                            continue
+                    for old_row_id in stale_row_ids:
                         db.c.update(old_row_id, delete_keys=_STALE_FINAL_KEYS)
-                        rows_cleared_this_db += 1
-
-                    return rows_updated_this_db, rows_cleared_this_db
+                    return len(to_update), len(stale_row_ids), n_current
 
                 # IMMEDIATE is advisory when ASE already has an open transaction.
-                rows_updated_this_db, rows_cleared_this_db = retry_transaction(
+                (
+                    rows_updated_this_db,
+                    rows_cleared_this_db,
+                    rows_current_this_db,
+                ) = retry_transaction(
                     db,
                     _mark_rows,
                     operation_name="mark_final_minima",
                     isolation_level="IMMEDIATE",
                 )
+                total_rows_already_current += rows_current_this_db
                 if rows_updated_this_db > 0:
                     total_rows_updated += rows_updated_this_db
                     dbs_touched.add(db_key)
@@ -542,6 +505,7 @@ def mark_final_minima_in_db(
     return {
         "dbs_touched": len(dbs_touched),
         "rows_updated": total_rows_updated,
+        "rows_already_current": total_rows_already_current,
         "rows_cleared": total_rows_cleared,
         "details": details,
         "cleared_details": cleared_details,

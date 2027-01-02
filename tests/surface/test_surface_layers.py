@@ -8,7 +8,6 @@ from ase import Atoms
 from ase.build import fcc111
 
 from scgo.exceptions import SCGOValidationError
-from scgo.surface import layers as layers_mod
 from scgo.surface.layers import (
     clear_exposed_top_layer_cache,
     detect_slab_layer_count,
@@ -34,22 +33,6 @@ def _rotated_slab(axis: int) -> Atoms:
     out.set_positions(slab.positions[:, perm])
     out.set_pbc(tuple(bool(slab.pbc[p]) for p in perm))
     return out
-
-
-def test_layers_all_matches_public_functions() -> None:
-    expected = {
-        "clear_exposed_top_layer_cache",
-        "detect_slab_layer_count",
-        "effective_layer_cluster_threshold",
-        "resolve_layer_cluster_threshold",
-        "resolve_slab_mobile_or_fixed_indices",
-        "slab_exposed_top_layer_indices",
-        "support_registry_layer_indices",
-        "top_slab_layer_indices",
-        "validate_slab_layer_count_bounds",
-        "validate_slab_layer_policy",
-    }
-    assert set(layers_mod.__all__) == expected
 
 
 def test_resolve_and_effective_layer_cluster_threshold() -> None:

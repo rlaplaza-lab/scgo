@@ -188,7 +188,7 @@ def test_build_adsorbate_definition_allows_shared_oxygen_in_core_and_adsorbate()
     """Oxide nanoparticle cores may contain O while adsorbates also include O."""
     from ase import Atoms
 
-    from scgo.system_types import build_adsorbate_definition_from_inputs
+    from scgo.system_types.composition import build_adsorbate_definition_from_inputs
 
     core = ["Ru", "W", "O", "O"]
     oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])

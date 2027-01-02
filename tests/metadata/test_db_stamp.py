@@ -10,8 +10,8 @@ import pytest
 from scgo.exceptions import SCGODatabaseError
 from scgo.metadata import db_stamp
 from scgo.metadata.db_stamp import (
+    _read_db_stamp,
     clear_db_stamp_cache,
-    get_db_stamp,
     is_scgo_db,
     stamp_db,
 )
@@ -25,12 +25,12 @@ def test_db_stamp_handles_special_uri_characters_in_path(tmp_path: Path) -> None
     sqlite3.connect(str(db_path)).close()
 
     clear_db_stamp_cache()
-    assert get_db_stamp(db_path) == {}
+    assert _read_db_stamp(db_path) == ({}, True)
     assert is_scgo_db(db_path) is False
 
     stamp_db(db_path)
-    meta = get_db_stamp(db_path)
-    assert meta["created_by"] == "scgo"
+    meta, ok = _read_db_stamp(db_path)
+    assert ok is True and meta["created_by"] == "scgo"
     assert is_scgo_db(db_path) is True
 
 

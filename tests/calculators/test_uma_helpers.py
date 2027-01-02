@@ -17,7 +17,7 @@ def test_uma_class_and_registry() -> None:
 
     assert issubclass(UMA, Calculator)
     assert get_calculator_class("UMA") is UMA
-    assert "[upet]" in _MISSING_FAIRCHEM_MSG
+    assert "[uma]" in _MISSING_FAIRCHEM_MSG
 
 
 def test_get_default_uma_params() -> None:
@@ -88,7 +88,7 @@ def test_uma_calculator_stores_resolved_device_and_inference_settings(
         monkeypatch,
         {"fairchem.core": {"FAIRChemCalculator": _FakeFairChemCalculator}},
     )
-    monkeypatch.setattr(uh, "ensure_mace_uma_not_both_installed", lambda: None)
+    monkeypatch.setattr(uh, "ensure_single_mlip_stack_installed", lambda: None)
 
     calc = uh.UMA(
         model_name="uma-s-1p2",
@@ -457,7 +457,6 @@ def test_borrowed_fairchem_model_forward_delegates_and_casts_float64() -> None:
     import torch
 
     from scgo.calculators import uma_helpers as uh
-    from scgo.exceptions import SCGOConfigurationError
 
     super_calls: list[str] = []
 
@@ -480,13 +479,3 @@ def test_borrowed_fairchem_model_forward_delegates_and_casts_float64() -> None:
     assert out["energy"].dtype == torch.float64
     assert out["forces"].dtype == torch.float64
     assert float(out["energy"].item()) == pytest.approx(1.0)
-
-    class _NoForwardFairChemModel(torch.nn.Module):
-        pass
-
-    cls_no_fwd = uh._borrowed_fairchem_model_cls(_NoForwardFairChemModel)
-    m_no_fwd = cls_no_fwd(
-        predictor=SimpleNamespace(), task_name="oc25", device=torch.device("cpu")
-    )
-    with pytest.raises(SCGOConfigurationError, match="fairchem-core>=2.27.0"):
-        m_no_fwd.forward(fake_state)

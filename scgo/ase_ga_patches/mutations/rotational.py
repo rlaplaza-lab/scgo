@@ -77,11 +77,12 @@ class RotationalMutation(MutationOperator):
                 positions - np.mean(positions, axis=0)
             ):
                 _append_unique_unit_vector(candidates, axis)
-        for _ in range(max(1, int(self.max_inner_attempts))):
-            if len(candidates) >= 3:
+        max_axes = max(3, (max(1, int(self.max_inner_attempts)) + 4) // 5)
+        for _ in range(max_axes * 2):
+            if len(candidates) >= max_axes:
                 break
             _append_unique_unit_vector(candidates, _random_unit_vector(self.rng))
-        return candidates[:3]
+        return candidates[:max_axes]
 
     def _candidate_angles(self) -> list[float]:
         ma = self.min_angle
@@ -96,17 +97,18 @@ class RotationalMutation(MutationOperator):
             for tag in chosen_tags
         }
         angles = self._candidate_angles()
+        n_axes = max((len(v) for v in axis_sets.values()), default=0)
         configs = [
             {
                 tag: (axis_sets[tag][ai], ang)
                 for tag in chosen_tags
                 if len(axis_sets[tag]) > ai
             }
-            for ai in range(3)
+            for ai in range(n_axes)
             for ang in angles
         ]
         configs = [c for c in configs if len(c) == len(chosen_tags)]
-        return configs[: max(1, min(int(self.max_inner_attempts), 24))]
+        return configs[: max(1, int(self.max_inner_attempts))]
 
     def _apply_rotation_config(
         self,
@@ -314,7 +316,9 @@ class RotationalMutation(MutationOperator):
         )
         center = np.mean(positions[eligible_indices], axis=0)
         angles = self._twist_angles()
-        n_normals = max(1, min(4, int(self.max_inner_attempts) // len(angles)))
+        n_normals = max(
+            1, (max(1, int(self.max_inner_attempts)) + len(angles) - 1) // len(angles)
+        )
         normals = _geometry_candidate_directions(
             unit_centers, center, slab, self.rng, n_normals
         )

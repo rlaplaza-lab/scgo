@@ -37,6 +37,7 @@ from scgo.database.constants import DEFAULT_DB_GLOB
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization import create_initial_cluster, create_initial_cluster_batch
 from scgo.initialization.atomic_radii import (
+    blmin_matrix,
     build_blmin_from_zs,
     mean_covalent_bond_length,
 )
@@ -523,6 +524,14 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
         self._blmin = build_blmin_from_zs(self.slab.numbers, ratio=BLMIN_RATIO_DEFAULT)
         self._use_mic = bool(np.any(self.slab.pbc))
         self._mobile_numbers = self.slab.numbers[self.n_fixed :]
+        self._mob_req = blmin_matrix(self._mobile_numbers, self._blmin)
+        self._slab_req = (
+            blmin_matrix(
+                self._mobile_numbers, self._blmin, self.slab.numbers[: self.n_fixed]
+            )
+            if self.n_fixed > 0
+            else None
+        )
         mobile_template = self.slab[self.n_fixed :]
         self._check_mobile_clashes = not self._mobile_self_clashes(
             mobile_template.positions
@@ -595,6 +604,8 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
             max_steps=DEFAULT_SOFT_RELIEF_MAX_STEPS,
             margin=DEFAULT_LOCAL_RELIEF_MARGIN,
             rng=self.rng,
+            req_matrix=self._mob_req,
+            req_cross_mov=self._slab_req,
         )
         pos[self.n_fixed :] = projected
         cand.set_positions(pos, apply_constraint=False)
@@ -602,7 +613,12 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
 
     def _mobile_self_clashes(self, mobile_pos: np.ndarray) -> bool:
         return mobile_self_clash_arrays(
-            self._mobile_numbers, mobile_pos, self.slab.pbc, self.slab.cell, self._blmin
+            self._mobile_numbers,
+            mobile_pos,
+            self.slab.pbc,
+            self.slab.cell,
+            self._blmin,
+            req_matrix=self._mob_req,
         )
 
     def _mobile_candidate_ok(self, atoms: Atoms, mobile_pos: np.ndarray) -> bool:

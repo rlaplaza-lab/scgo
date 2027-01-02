@@ -293,10 +293,7 @@ def mobile_self_clash_arrays(
     if same_u is not None and bool(np.any(same_u)):
         same_vecs = pos_raw[ju[same_u]] - pos_raw[iu[same_u]]
         max_span = float(np.sqrt(np.max(np.einsum("ij,ij->i", same_vecs, same_vecs))))
-    if (
-        not mic_cell.use_ase_fallback
-        and max_span + max_req + 1e-9 <= mic_cell.min_shift_len
-    ):
+    if max_span + max_req + 1e-9 <= mic_cell.min_shift_len:
         act_i, act_j = (iu[~same_u], ju[~same_u]) if same_u is not None else (iu, ju)
         if act_i.size == 0:
             return False

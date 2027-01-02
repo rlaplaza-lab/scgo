@@ -9,7 +9,10 @@ import numpy as np
 from ase import Atoms
 from ase.constraints import FixAtoms, FixBondLengths
 
-from scgo.cluster_adsorbate.helpers import resolve_adsorbate_slice_layout
+from scgo.cluster_adsorbate.helpers import (
+    is_int_not_bool,
+    resolve_adsorbate_slice_layout,
+)
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.geometry_math import unwrap_connected_pbc
 from scgo.utils.validation import extract_fixatoms_indices, normalize_atom_index
@@ -41,19 +44,24 @@ def attach_fix_bond_lengths(
     ]
     pairs: list[tuple[int, int]] = []
     for a, b in bond_pairs:
-        if not (0 <= a < n and 0 <= b < n):
+        if not (is_int_not_bool(a) and is_int_not_bool(b)):
             raise SCGOValidationError(
-                f"Invalid bond pair ({a}, {b}) for structure with {n} atoms"
+                f"Invalid bond pair ({a!r}, {b!r}): indices must be integers"
             )
-        if a == b:
+        ai, bi = int(a), int(b)
+        if not (0 <= ai < n and 0 <= bi < n):
             raise SCGOValidationError(
-                f"bond pair ({a}, {b}) must be two distinct atoms"
+                f"Invalid bond pair ({ai}, {bi}) for structure with {n} atoms"
             )
-        key = (min(a, b), max(a, b))
+        if ai == bi:
+            raise SCGOValidationError(
+                f"bond pair ({ai}, {bi}) must be two distinct atoms"
+            )
+        key = (min(ai, bi), max(ai, bi))
         if key in seen:
             raise SCGOValidationError(f"duplicate bond pair {key}")
         seen.add(key)
-        pairs.append((int(a), int(b)))
+        pairs.append((ai, bi))
     if pairs:
         new_constraints.append(FixBondLengths(pairs))
     atoms.set_constraint(new_constraints)
@@ -288,22 +296,17 @@ def prepare_atoms_for_local_relax(
             "requires surface_config so slab FixAtoms constraints are attached"
         )
     c = atoms.copy()
-    if surface_mode and surface_config is not None:
-        if n_slab < 0 or n_slab > len(surface_config.slab):
+    if surface_mode and surface_config is not None and n_slab > 0:
+        if n_slab != len(surface_config.slab):
             raise SCGOValidationError(
-                f"prepare_atoms_for_local_relax: n_slab={n_slab} must be in "
-                f"[0, {len(surface_config.slab)}] for surface_config.slab"
+                f"prepare_atoms_for_local_relax: n_slab={n_slab} must equal "
+                f"len(surface_config.slab)={len(surface_config.slab)}"
             )
-        if n_slab > 0:
-            if n_slab == len(surface_config.slab):
-                attach_slab_constraints_from_surface_config(c, surface_config)
-            else:
-                if n_slab > len(c):
-                    raise SCGOValidationError(
-                        f"prepare_atoms_for_local_relax: n_slab={n_slab} exceeds "
-                        f"len(atoms)={len(c)}"
-                    )
-                merge_fixatoms(c, range(n_slab), replace_below=n_slab)
+        attach_slab_constraints_from_surface_config(c, surface_config)
+    elif surface_mode and n_slab < 0:
+        raise SCGOValidationError(
+            f"prepare_atoms_for_local_relax: n_slab must be >= 0, got {n_slab}"
+        )
     if freeze_core_geometry and adsorbate_definition is not None:
         attach_core_fixatoms(
             c,

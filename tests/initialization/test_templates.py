@@ -32,10 +32,8 @@ from scgo.initialization.initialization_config import (
     SYMMETRY_TEMPLATE_BASE_WEIGHT,
     TEMPLATE_BASE_WEIGHTS,
 )
-from scgo.initialization.initializers import (
-    _calculate_template_weight,
-    _try_template_generation,
-)
+from scgo.initialization.initializers import _try_template_generation
+from scgo.initialization.strategy_allocation import _calculate_template_weight
 from scgo.initialization.templates import (
     _VALID_TEMPLATE_TYPES_CACHE_NS,
     _find_valid_template_types,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import math
-import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -13,7 +12,7 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 
-from scgo.calculators.torch_device import is_cuda_device, torch
+from scgo.calculators.torch_device import _TensorVersionCache, is_cuda_device, torch
 from scgo.calculators.torchsim_autobatch import (
     OOM_SCALER_BACKOFF_STEPS,
     evict_batcher_cached_states,
@@ -158,15 +157,9 @@ def _tracked_neb_model_cls() -> type[Any]:
                 if n_tot is not None
                 else None
             )
-            self._role_mask_cache: (
-                tuple[
-                    tuple[Any, ...],
-                    weakref.ReferenceType[Any],
-                    weakref.ReferenceType[Any],
-                    tuple[Any, Any, Any, Any],
-                ]
-                | None
-            ) = None
+            self._role_mask_cache = _TensorVersionCache()
+            self._endpoint_reuse_cache = _TensorVersionCache()
+            self._endpoint_cache_epoch = 0
 
         def reset_step_tracking(self) -> None:
             self.band_steps.zero_()
@@ -176,43 +169,53 @@ def _tracked_neb_model_cls() -> type[Any]:
             if self._last_raw_forces_buf is not None:
                 self._last_raw_forces_buf.zero_()
                 self._has_raw_forces.zero_()
-            self._role_mask_cache = None
+            self._role_mask_cache.clear()
+            self._endpoint_reuse_cache.clear()
+            self._endpoint_cache_epoch += 1
 
         def _get_role_masks(
             self, band_roles: Any, system_idx: Any
         ) -> tuple[Any, Any, Any, Any]:
             key = (
                 getattr(band_roles, "_version", None),
-                id(band_roles),
                 band_roles.shape,
                 getattr(system_idx, "_version", None),
-                id(system_idx),
                 system_idx.shape,
             )
-            cached = self._role_mask_cache
-            if (
-                cached is not None
-                and cached[0] == key
-                and cached[1]() is band_roles
-                and cached[2]() is system_idx
-            ):
-                return cached[3]
+            objs = (band_roles, system_idx)
+            hit, cached = self._role_mask_cache.get(key, objs)
+            if hit:
+                return cast(tuple[Any, Any, Any, Any], cached)
             interior_mask = band_roles == 0
             interior_sys_idx = torch.nonzero(interior_mask, as_tuple=False).reshape(-1)
             interior_atom_mask = interior_mask[system_idx]
-            r_mask = band_roles == -1
-            p_mask = band_roles == 1
-            val = (interior_sys_idx, interior_atom_mask, r_mask, p_mask)
-            try:
-                self._role_mask_cache = (
-                    key,
-                    weakref.ref(band_roles),
-                    weakref.ref(system_idx),
-                    val,
-                )
-            except TypeError:
-                self._role_mask_cache = None
-            return val
+            val = (
+                interior_sys_idx,
+                interior_atom_mask,
+                band_roles == -1,
+                band_roles == 1,
+            )
+            return self._role_mask_cache.put(key, objs, val)
+
+        def _bands_endpoints_cached(self, band_ids: Any) -> bool:
+            if self._all_endpoints_cached:
+                return True
+            key = (
+                self._endpoint_cache_epoch,
+                getattr(band_ids, "_version", None),
+                band_ids.shape,
+            )
+            objs = (band_ids,)
+            hit, cached = self._endpoint_reuse_cache.get(key, objs)
+            if hit:
+                return bool(cached)
+            ready = bool(
+                (
+                    self._has_reactant[band_ids].all()
+                    & self._has_product[band_ids].all()
+                ).item()
+            )
+            return bool(self._endpoint_reuse_cache.put(key, objs, ready))
 
         def _record_raw_forces(
             self,
@@ -282,14 +285,9 @@ def _tracked_neb_model_cls() -> type[Any]:
             ):
                 role_masks = self._get_role_masks(band_roles, state.system_idx)
                 interior_sys_idx, interior_atom_mask, r_mask, p_mask = role_masks
-                can_reuse_endpoints = interior_sys_idx.numel() > 0 and (
-                    self._all_endpoints_cached
-                    or bool(
-                        (
-                            self._has_reactant[band_ids].all()
-                            & self._has_product[band_ids].all()
-                        ).item()
-                    )
+                can_reuse_endpoints = (
+                    interior_sys_idx.numel() > 0
+                    and self._bands_endpoints_cached(band_ids)
                 )
                 if can_reuse_endpoints:
                     bare_state = SimState(
@@ -356,6 +354,7 @@ def _tracked_neb_model_cls() -> type[Any]:
                         e_flat[p_mask].detach().to(self._dtype)
                     )
                     self._has_product[p_ids] = True
+                    self._endpoint_cache_epoch += 1
                     if not self._all_endpoints_cached and bool(
                         (self._has_reactant.all() & self._has_product.all()).item()
                     ):
@@ -904,40 +903,9 @@ def relax_neb_subset_once(
     uniform_caps = len(set(band_max_steps)) <= 1
 
     if max_steps_max <= 0:
-        static_arg = (
-            relaxer._static_batcher if relaxer._static_batcher is not None else False
+        props = relaxer._run_static_props(
+            initial_state, cal_target=initial_state, label="NEB single-point"
         )
-
-        def _static_once(state_arg: Any = initial_state) -> Any:
-            relaxer._maybe_calibrate_batcher_vram(
-                static_arg,
-                state_arg,
-                relaxer.model,
-                probe_cap=relaxer._autobatcher_probe_cap(),
-                prebuilt_state=state_arg,
-            )
-            return relaxer._ts.static(  # type: ignore[call-arg]
-                system=state_arg,
-                model=relaxer.model,
-                autobatcher=static_arg,
-            )
-
-        try:
-            props = relaxer._run_with_max_metric_retry(
-                "single-point",
-                _static_once,
-                max_metric_warning=(
-                    "Cached/sticky max_memory_scaler too tight for this NEB "
-                    "single-point batch (%s); resetting batchers and re-probing "
-                    "GPU memory"
-                ),
-            )
-        finally:
-            evict_batcher_cached_states(
-                getattr(relaxer, "_optimize_batcher", None),
-                getattr(relaxer, "_static_batcher", None),
-                static_arg,
-            )
 
         if len(props) != len(atoms_seq):
             raise SCGORuntimeError(

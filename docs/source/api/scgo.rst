@@ -20,7 +20,7 @@ dedicated subpages linked below:
 - **Configs & types** (:doc:`/api/surface`, :doc:`/api/cluster_adsorbate`,
   :doc:`/api/system_types`): ``SurfaceSystemConfig``,
   ``ClusterAdsorbateConfig``, ``SystemType``, ``CompositionInput``,
-  ``combine_core_adsorbate``, ``place_fragment_on_cluster``,
+  ``place_fragment_on_cluster``,
   ``relax_metal_cluster_with_adsorbate``, ``attach_fix_bond_lengths``
 - **Exceptions** (:doc:`/api/exceptions`): ``SCGOError``,
   ``SCGOConfigurationError``, ``SCGOValidationError``, ``SCGODatabaseError``,

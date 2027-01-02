@@ -96,10 +96,6 @@ EMT_E2E_CASES = [
             "max_pairs": 1,
             "neb_n_images": 5,
         },
-        # Gas-cluster CI budget legitimately yields no interior saddle for the
-        # selected pair (its highest-energy image is an endpoint), so this case
-        # keeps require_ts_candidates=False — matching the GPU matrix gas cases.
-        # Only surface-cluster cases opt into the "trial of fire" success bar.
         require_ts_candidates=True,
         barrier_range=PT4_EMT_BARRIER_EV,
     ),

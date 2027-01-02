@@ -21,14 +21,11 @@ from scgo.ts_search.neb_interpolation import (
     interpolate_path,
     validate_initial_neb_path,
 )
-from scgo.ts_search.neb_surface import (
-    _mobile_hessian_indices,
-    constrained_vibrational_spectrum,
-    finite_difference_hessian,
-)
+from scgo.ts_search.neb_surface import constrained_vibrational_spectrum
 from scgo.ts_search.transition_state_io import select_structure_pairs
 from scgo.ts_search.transition_state_run import _prioritize_adsorbate_pairs_by_idpp
 from scgo.utils.helpers import is_true_minimum
+from scgo.utils.vibrations import finite_difference_hessian, mobile_hessian_indices
 from tests.ts_search.neb_fixtures import _gas_neb_cfg, pt_slab
 
 
@@ -148,7 +145,7 @@ def test_mobile_hessian_indices_include_unfrozen_top_slab_layers_on_surface_clus
     combined = slab.copy() + adatom
     attach_slab_constraints_from_surface_config(combined, cfg)
 
-    mob = _mobile_hessian_indices(combined, n_slab=n_slab)
+    mob = mobile_hessian_indices(combined, n_slab=n_slab)
     # Bottom 4 slab atoms are in FixAtoms; top 4 slab atoms + 1 cluster atom = 5 mobile Hessian atoms!
     assert len(mob) == 5
     assert 8 in mob
@@ -157,7 +154,7 @@ def test_mobile_hessian_indices_include_unfrozen_top_slab_layers_on_surface_clus
     cfg_all = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
     combined_all = slab.copy() + adatom
     attach_slab_constraints_from_surface_config(combined_all, cfg_all)
-    assert _mobile_hessian_indices(combined_all, n_slab=n_slab) == [8]
+    assert mobile_hessian_indices(combined_all, n_slab=n_slab) == [8]
 
 
 def test_is_true_minimum_accounts_for_compressed_fixbondlengths_riemannian_curvature() -> (

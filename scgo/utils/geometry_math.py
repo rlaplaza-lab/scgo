@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from ase.geometry import find_mic, minkowski_reduce, wrap_positions
+from ase.geometry import minkowski_reduce, wrap_positions
 from numpy.random import Generator
 from scipy.spatial.distance import cdist
 
@@ -67,6 +67,22 @@ def in_plane_pbc_mask(cell: Any, pbc: Any, surface_normal_axis: int = 2) -> np.n
     return eff
 
 
+def mask_in_plane_pbc_copy(
+    atoms: Any, surface_normal_axis: int = 2, *, use_mic: bool = True
+) -> tuple[Any, bool]:
+    """Return ``(atoms_or_copy, eff_use_mic)`` with the surface-normal PBC axis blanked."""
+    if not use_mic:
+        return atoms, False
+    pbc_eff = in_plane_pbc_mask(atoms.get_cell(), atoms.get_pbc(), surface_normal_axis)
+    if not bool(np.any(pbc_eff)):
+        return atoms, False
+    if bool(atoms.pbc[int(surface_normal_axis)]):
+        masked = atoms.copy()
+        masked.set_pbc(pbc_eff)
+        return masked, True
+    return atoms, True
+
+
 def atoms_has_periodic_cell(atoms: Any) -> bool:
     """Return True if *atoms* has any periodic axis with a non-zero cell vector."""
     return bool(np.any(effective_pbc_mask(atoms.get_cell(), atoms.get_pbc())))
@@ -100,7 +116,6 @@ class _ReducedMicCell:
 
     has_pbc: bool
     n_pbc: int
-    use_ase_fallback: bool
     is_orthogonal: bool
     basis: np.ndarray  # (n_pbc, 3) for 1D/2D/3D reduced periodic basis
     proj_inv: np.ndarray  # (3, n_pbc) mapping Cartesian deltas -> fractional coords
@@ -173,14 +188,12 @@ def _make_1d_mic_cell(vec: np.ndarray, empty: np.ndarray) -> _ReducedMicCell:
     l_sq = float(np.dot(vec, vec))
     if l_sq <= _ZERO_VEC_TOL_SQ:
         return _ReducedMicCell(
-            False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+            False, 0, True, empty, empty.T, empty, float("inf"), float("inf")
         )
     l_min = math.sqrt(l_sq)
     basis = vec.reshape(1, 3).copy()
     proj_inv = (vec / l_sq).reshape(3, 1).copy()
-    return _ReducedMicCell(
-        True, 1, False, True, basis, proj_inv, empty, l_min, 0.25 * l_sq
-    )
+    return _ReducedMicCell(True, 1, True, basis, proj_inv, empty, l_min, 0.25 * l_sq)
 
 
 def _make_2d_mic_cell(vecs_2d: np.ndarray, empty: np.ndarray) -> _ReducedMicCell:
@@ -193,7 +206,7 @@ def _make_2d_mic_cell(vecs_2d: np.ndarray, empty: np.ndarray) -> _ReducedMicCell
         nonzero = [i for i in range(2) if float(norms_sq[i]) > _ZERO_VEC_TOL_SQ]
         if not nonzero:
             return _ReducedMicCell(
-                False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+                False, 0, True, empty, empty.T, empty, float("inf"), float("inf")
             )
         best_i = min(nonzero, key=lambda i: float(norms_sq[i]))
         return _make_1d_mic_cell(b_red[best_i], empty)
@@ -201,7 +214,6 @@ def _make_2d_mic_cell(vecs_2d: np.ndarray, empty: np.ndarray) -> _ReducedMicCell
     return _ReducedMicCell(
         True,
         2,
-        False,
         is_ortho,
         b_red.copy(),
         proj_inv,
@@ -229,7 +241,7 @@ def _make_degenerate_3d_mic_cell(
     nonzero = [i for i in range(3) if float(norms_sq[i]) > _ZERO_VEC_TOL_SQ]
     if not nonzero:
         return _ReducedMicCell(
-            False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+            False, 0, True, empty, empty.T, empty, float("inf"), float("inf")
         )
     best_i = min(nonzero, key=lambda i: float(norms_sq[i]))
     return _make_1d_mic_cell(cell_arr[best_i], empty)
@@ -240,7 +252,7 @@ def _get_reduced_mic_cell(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> _Reduced
     if cell_arr.shape != (3, 3) or pbc_arr.size != 3:
         empty = np.zeros((0, 3), dtype=np.float64)
         return _ReducedMicCell(
-            False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+            False, 0, True, empty, empty.T, empty, float("inf"), float("inf")
         )
 
     pbc_tuple = (bool(pbc_arr[0]), bool(pbc_arr[1]), bool(pbc_arr[2]))
@@ -256,7 +268,7 @@ def _get_reduced_mic_cell(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> _Reduced
 
     if n_pbc == 0:
         entry = _ReducedMicCell(
-            False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+            False, 0, True, empty, empty.T, empty, float("inf"), float("inf")
         )
     elif n_pbc == 1:
         entry = _make_1d_mic_cell(cell_arr[pbc_axes[0]], empty)
@@ -299,7 +311,6 @@ def _get_reduced_mic_cell(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> _Reduced
                 entry = _ReducedMicCell(
                     True,
                     3,
-                    False,
                     is_ortho,
                     rcell,
                     rcell_inv,
@@ -434,9 +445,6 @@ def find_mic_fast(
     mic_cell = _get_reduced_mic_cell(cell_arr, pbc_arr)
     if not mic_cell.has_pbc:
         return vecs.copy(), np.linalg.norm(vecs, axis=1)
-    if mic_cell.use_ase_fallback:
-        mic_v, dists = find_mic(vecs, cell_arr, pbc_arr)
-        return np.asarray(mic_v, dtype=np.float64), np.asarray(dists, dtype=np.float64)
 
     best_vec, dists = _eval_mic_base(vecs, mic_cell, return_vectors=True)
     if best_vec is None:
@@ -455,9 +463,6 @@ def _mic_lengths_fast(
     mic_cell = _get_reduced_mic_cell(cell_arr, pbc_arr)
     if not mic_cell.has_pbc:
         return np.linalg.norm(vectors, axis=1)
-    if mic_cell.use_ase_fallback:
-        _, dists = find_mic(vectors, cell_arr, pbc_arr)
-        return np.asarray(dists, dtype=np.float64)
 
     _, dists = _eval_mic_base(vectors, mic_cell, return_vectors=False)
     return dists
@@ -713,15 +718,17 @@ def unwrap_fragment_positions(
     pbc: Any,
     *,
     use_mic: bool = True,
+    anchor_row: int = 0,
 ) -> np.ndarray:
-    """Unwrap ``positions`` around ``positions[0]`` via minimum-image displacements."""
+    """Unwrap ``positions`` around ``positions[anchor_row]`` via minimum-image displacements."""
     arr = np.asarray(positions, dtype=float)
     if len(arr) <= 1 or not use_mic or pbc is None or cell is None or not np.any(pbc):
         return arr.copy()
-    unwrapped = arr.copy()
-    origin = arr[0]
-    mic_deltas, _ = find_mic_fast(arr[1:] - origin, cell, pbc)
-    unwrapped[1:] = origin + mic_deltas
+    idx = int(anchor_row)
+    origin = arr[idx]
+    mic_deltas, _ = find_mic_fast(arr - origin, cell, pbc)
+    unwrapped = origin + mic_deltas
+    unwrapped[idx] = origin
     return unwrapped
 
 
@@ -1077,7 +1084,7 @@ def unwrap_connected_pbc(
     if not mic_cell.has_pbc:
         return pos.copy()
 
-    if mic_cell.safe_radius_sq > 0.0 and not mic_cell.use_ase_fallback:
+    if mic_cell.safe_radius_sq > 0.0:
         proj_pos = (
             pos if mic_cell.n_pbc == 3 else (pos @ mic_cell.proj_inv) @ mic_cell.basis
         )

@@ -114,7 +114,7 @@ def _ray_cast_dock_seed(
             hi = max(u_ceil, t_ceil - margin)
             t_star = float(np.clip(u_ceil, t_floor + margin, hi))
         else:
-            t_star = float(np.clip(u_ceil, u_ceil, t_ceil))
+            t_star = u_ceil
 
     dist_sq = perp_sq + (u - t_star) ** 2
     if bool(np.any(dist_sq < d_min * d_min)) or not bool(np.any(dist_sq <= bond_sq)):

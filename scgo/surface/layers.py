@@ -397,12 +397,17 @@ def _exposed_surface_atom_indices(
     *,
     threshold: float | None = None,
     layers: list[np.ndarray] | None = None,
+    in_plane_geom: tuple[np.ndarray, np.ndarray, float] | None = None,
 ) -> list[int]:
     """Return slab atom indices unoccluded from above along ``axis`` (for stepped surfaces)."""
     n = len(slab)
     if n <= 1:
         return list(range(n))
-    d_xy_sq, dz, d_nn = _slab_in_plane_geometry(slab, axis)
+    d_xy_sq, dz, d_nn = (
+        in_plane_geom
+        if in_plane_geom is not None
+        else _slab_in_plane_geometry(slab, axis)
+    )
     occ_r_sq = (_EXPOSED_OCCLUSION_NN_FRACTION * d_nn) ** 2
     occluded = np.any((dz < _EXPOSED_OCCLUSION_DZ_A) & (d_xy_sq < occ_r_sq), axis=1)
     coords = slab.get_positions()[:, axis]
@@ -515,22 +520,34 @@ def slab_exposed_top_layer_indices(
         layers=layers,
     )
     if len(pos) >= 6 and len(indices) < len(pos):
-        top_arr = np.asarray(indices, dtype=int)
-        d_xy_top_sq, _dz_top, d_nn = _slab_in_plane_geometry(
-            slab, axis, row_indices=indices
+        has_partial_upper_terrace = len(layers) >= 2 and len(layers[-1]) < len(
+            layers[-2]
         )
-        n_comp, _ = connected_components(
-            d_xy_top_sq[:, top_arr] <= (_EXPOSED_STEP_IN_PLANE_NN_FACTOR * d_nn) ** 2,
-            directed=False,
-        )
-        if (
-            _is_collinear_in_plane(
-                pos[indices], axis, cell=slab.cell, pbc=slab.get_pbc()
+        need_exposed = has_partial_upper_terrace
+        full_geom: tuple[np.ndarray, np.ndarray, float] | None = None
+        if not need_exposed:
+            top_arr = np.asarray(indices, dtype=int)
+            d_xy_top_sq, _dz_top, d_nn = _slab_in_plane_geometry(
+                slab, axis, row_indices=indices
             )
-            or int(n_comp) > 1
-        ):
+            n_comp, _ = connected_components(
+                d_xy_top_sq[:, top_arr]
+                <= (_EXPOSED_STEP_IN_PLANE_NN_FACTOR * d_nn) ** 2,
+                directed=False,
+            )
+            need_exposed = (
+                _is_collinear_in_plane(
+                    pos[indices], axis, cell=slab.cell, pbc=slab.get_pbc()
+                )
+                or int(n_comp) > 1
+            )
+        if need_exposed:
             exposed = _exposed_surface_atom_indices(
-                slab, axis, threshold=resolved_thresh, layers=layers
+                slab,
+                axis,
+                threshold=resolved_thresh,
+                layers=layers,
+                in_plane_geom=full_geom,
             )
             if len(exposed) > len(indices):
                 indices = exposed

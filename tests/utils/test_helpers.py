@@ -776,7 +776,7 @@ def test_geometric_prefilter_bare_surface_and_nonfinite_contacts() -> None:
 
 def test_try_analytical_hessian_suppresses_type_error_not_config_error() -> None:
     from scgo.exceptions import SCGOConfigurationError
-    from scgo.utils.helpers import _try_analytical_hessian
+    from scgo.utils.vibrations import try_analytical_hessian
 
     atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
 
@@ -784,14 +784,14 @@ def test_try_analytical_hessian_suppresses_type_error_not_config_error() -> None
         def get_hessian(self, atoms: Atoms, required_kw: int) -> np.ndarray:
             raise AssertionError(f"unreachable: {required_kw}")
 
-    assert _try_analytical_hessian(atoms, _IncompatibleSignatureCalc()) is None
+    assert try_analytical_hessian(atoms, _IncompatibleSignatureCalc()) is None
 
     class _ConfigErrorCalc(Calculator):
         def get_hessian(self, atoms: Atoms) -> np.ndarray:
             raise SCGOConfigurationError("bad hessian config")
 
     with pytest.raises(SCGOConfigurationError, match="bad hessian config"):
-        _try_analytical_hessian(atoms, _ConfigErrorCalc())
+        try_analytical_hessian(atoms, _ConfigErrorCalc())
 
 
 def test_filter_unique_minima_ignores_bool_comparer_energy_tolerance() -> None:
@@ -848,10 +848,10 @@ def test_canonicalize_degenerate_pbc_and_nonfinite_hessian_guard() -> None:
     from typing import Any, cast
 
     from scgo.utils.helpers import (
-        _try_analytical_hessian,
         apply_primary_cell_shift,
         canonicalize_storage_frame,
     )
+    from scgo.utils.vibrations import try_analytical_hessian
 
     zero_z = Atoms(
         "Pt2",
@@ -878,7 +878,7 @@ def test_canonicalize_degenerate_pbc_and_nonfinite_hessian_guard() -> None:
             return arr
 
     assert (
-        _try_analytical_hessian(
+        try_analytical_hessian(
             Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]]),
             cast(Any, _NanHessCalc()),
         )

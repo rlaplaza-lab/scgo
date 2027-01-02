@@ -10,7 +10,7 @@ from scgo.database.helpers import extract_minima_from_database_file
 from scgo.database.streaming import iter_relaxed_structures
 from scgo.metadata.db_stamp import (
     CURRENT_DB_SCHEMA_VERSION,
-    get_db_stamp,
+    _read_db_stamp,
     is_scgo_db,
 )
 from tests.database.conftest import setup_test_db
@@ -81,7 +81,8 @@ def test_setup_database_marks_scgo_db(tmp_path: Path):
         _da,
         db_path,
     ):
-        meta = get_db_stamp(db_path)
+        meta, ok = _read_db_stamp(db_path)
+        assert ok is True
         assert meta.get("created_by") == "scgo"
         assert int(meta["schema_version"]) == CURRENT_DB_SCHEMA_VERSION
 

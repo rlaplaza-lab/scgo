@@ -124,11 +124,6 @@ def get_vdw_radius(symbol: str) -> float:
     )
 
 
-def clear_steric_blmin_cache() -> None:
-    """Drop cached dense blmin tables used by steric deficit scoring."""
-    _STERIC_BLMIN_CACHE.clear()
-
-
 def clear_atomic_radii_cache() -> None:
     """Clear cached radii, dense blmin tables, and one-shot patch logs."""
     get_covalent_radius.cache_clear()

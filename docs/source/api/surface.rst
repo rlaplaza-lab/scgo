@@ -31,7 +31,7 @@ multimetallic slabs via :class:`~scgo.algorithms.start_generators.SurfaceSlabSta
 top layers plus adsorbates. Planar metal and graphite/graphene top layers use
 :func:`~scgo.cluster_adsorbate.sites.planar_layer_site_candidates` (including
 Voronoi-ridge long bridges on open facets such as ``fcc(110)`` and an
-unoccluded-atom fallback in :func:`~scgo.surface.deposition.slab_surface_layer`
+unoccluded-atom fallback in :func:`~scgo.cluster_adsorbate.sites.slab_surface_layer`
 on stepped surfaces such as ``fcc(211)``).
 
 .. autoclass:: scgo.surface.config.SurfaceSystemConfig

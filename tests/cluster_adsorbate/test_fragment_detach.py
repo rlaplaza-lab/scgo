@@ -276,8 +276,8 @@ def test_stagnation_boosts_fragment_detach() -> None:
 
 def test_filter_spillover_sites_handles_pbc_wrapped_core_and_large_fragment() -> None:
     """PBC-straddling core unwraps cleanly and large fragments retain an annulus."""
-    from scgo.cluster_adsorbate.sites import count_site_candidates
-    from scgo.surface.deposition import (
+    from scgo.cluster_adsorbate.sites import (
+        count_site_candidates,
         outward_slab_site_candidates,
         slab_surface_layer,
     )

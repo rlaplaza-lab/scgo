@@ -162,9 +162,10 @@ class TestLoggingOutput:
             "Error message",
         )
         configure_logging(verbosity)
-        logger: Any = get_logger("test")
+        logger = get_logger("test")
+        logger.log(TRACE, messages[0])
         for method, msg in zip(
-            ("trace", "debug", "info", "warning", "error"), messages, strict=True
+            ("debug", "info", "warning", "error"), messages[1:], strict=True
         ):
             getattr(logger, method)(msg)
 
@@ -491,7 +492,7 @@ def test_find_transition_state_forwards_verbosity_to_interpolate_path(
         raise RuntimeError("stop after interpolate_path")
 
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state.interpolate_path", _fake_interpolate
+        "scgo.ts_search.neb_interpolation.interpolate_path", _fake_interpolate
     )
 
     result = find_transition_state(
@@ -543,11 +544,11 @@ def test_parallel_neb_forwards_verbosity_to_interpolate_and_save(
         "scgo.ts_search.neb_interpolation.prepare_neb_endpoints", _fake_prepare
     )
     monkeypatch.setattr(
-        "scgo.ts_search.parallel_neb.interpolate_path", _fake_interpolate
+        "scgo.ts_search.neb_interpolation.interpolate_path", _fake_interpolate
     )
-    monkeypatch.setattr("scgo.ts_search.neb_execution.save_neb_result", _fake_save)
+    monkeypatch.setattr("scgo.ts_search.neb_checkpoint.save_neb_result", _fake_save)
     monkeypatch.setattr(
-        "scgo.ts_search.parallel_neb.validate_initial_neb_path", _fake_validate
+        "scgo.ts_search.neb_interpolation.validate_initial_neb_path", _fake_validate
     )
 
     results, _meta = run_parallel_neb_search(

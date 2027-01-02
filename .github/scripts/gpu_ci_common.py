@@ -48,20 +48,12 @@ def numpy_requirement(pyproject_path: Path) -> str:
 def assert_numpy_version(workdir: Path = Path(".")) -> None:
     """Verify installed NumPy satisfies ``pyproject.toml`` in *workdir*."""
     import numpy as np
+    from packaging.requirements import Requirement
+    from packaging.version import Version
 
     spec = numpy_requirement(workdir / "pyproject.toml")
-    match = re.fullmatch(r"numpy>=(\d+)\.(\d+)(?:,<(\d+)\.(\d+))?", spec)
-    if match is None:
-        raise RuntimeError(f"Unsupported numpy spec: {spec!r}")
-    lo_major, lo_minor, hi_major, hi_minor = match.groups()
-    lo = (int(lo_major), int(lo_minor))
-    hi = (int(hi_major), int(hi_minor)) if hi_major else None
-
-    ver_match = re.match(r"(\d+)\.(\d+)", np.__version__)
-    if ver_match is None:
-        raise RuntimeError(f"Unparseable NumPy version: {np.__version__!r}")
-    version = (int(ver_match.group(1)), int(ver_match.group(2)))
-    if version < lo or (hi is not None and version >= hi):
+    req = Requirement(spec)
+    if not req.specifier.contains(Version(np.__version__), prereleases=True):
         raise RuntimeError(f"NumPy {np.__version__} does not satisfy {spec!r}")
     log(f"NumPy {np.__version__} satisfies {spec!r}")
 

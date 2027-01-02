@@ -18,7 +18,6 @@ from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import (
     create_deposited_cluster,
     create_deposited_cluster_batch,
-    slab_surface_extreme,
 )
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.surface.presets import (
@@ -30,6 +29,7 @@ from scgo.system_types import (
     StructureValidationPolicy,
     validate_structure_for_system_type,
 )
+from scgo.utils.combine_atoms import slab_surface_extreme
 from tests.helpers import (
     assert_supported_cluster_binding,
     blmin_for_atoms,

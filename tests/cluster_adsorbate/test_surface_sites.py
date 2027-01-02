@@ -288,7 +288,7 @@ def test_fcc111_fcc100_fcc110_and_fcc211_surface_site_discovery() -> None:
     """Surface site discovery exposes expected top/bridge/hollow sites across Miller facets."""
     from ase.build import fcc100, fcc110, fcc211
 
-    from scgo.surface.deposition import slab_surface_layer
+    from scgo.cluster_adsorbate.sites import slab_surface_layer
 
     # 1) Cu(111): 16 vertices, 48 bridges, 32 3-fold hollows (16 fcc + 16 hcp)
     cu111 = fcc111("Cu", size=(4, 4, 3), vacuum=10.0)

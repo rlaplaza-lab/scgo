@@ -27,16 +27,6 @@ TRACE = 5
 logging.addLevelName(TRACE, "TRACE")
 
 
-def _trace(self, message, *args, **kwargs):
-    """Log at TRACE; defers formatting when TRACE is disabled."""
-    if self.isEnabledFor(TRACE):
-        self._log(TRACE, message, args, **kwargs)
-
-
-# Install trace method immediately on import (modern logging support)
-logging.Logger.trace = _trace  # type: ignore[attr-defined]
-
-
 # Verbosity level mapping: user-friendly integers to Python logging levels
 VERBOSITY_LEVELS: dict[int, int] = {
     0: logging.WARNING,  # quiet - only warnings and errors

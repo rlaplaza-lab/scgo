@@ -117,7 +117,7 @@ def ensure_torchsim_version(minimum: str = TORCHSIM_MIN_VERSION) -> None:
         ver = importlib.metadata.version("torch-sim-atomistic")
         raise SCGOConfigurationError(
             f"SCGO requires torch-sim-atomistic>={minimum} (found {ver}). "
-            f"Upgrade with: pip install 'torch-sim-atomistic=={minimum}'."
+            f"Upgrade with: pip install 'torch-sim-atomistic>={minimum}'."
         )
 
 
@@ -170,7 +170,7 @@ def infer_model_name_from_calculator(
     return None
 
 
-def ensure_mace_uma_not_both_installed() -> None:
+def ensure_single_mlip_stack_installed() -> None:
     """Fail if more than one MLIP stack is importable (unsupported mixed env)."""
     installed = [
         label

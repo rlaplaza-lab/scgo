@@ -309,7 +309,6 @@ def _open_system_preamble(
     sources: list[tuple[str, Any]] = [("surface_config", surface_config)]
     if go_params is not None:
         _reject_system_keys(go_params, context=context, kind="go")
-        _reject_slot_identity_keys(go_params)
         sources.append(("go_params['surface_config']", go_params.get("surface_config")))
     if ts_params is not None:
         _reject_system_keys(ts_params, context=context, kind="ts")
@@ -378,24 +377,12 @@ def _validate_resolved_common_params(merged: Mapping[str, Any], *, kind: str) ->
     )
 
 
-def _validate_go_ts_param_coherence(
+def _validate_go_cluster_adsorbate_targeting(
+    go_prepared: Mapping[str, Any],
     *,
-    go_prepared: dict[str, Any],
-    ts_params: dict[str, Any],
     system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-    _surface_validated: bool = False,
-) -> ClusterAdsorbateConfig | None:
-    """Validate GO/TS params coherence against run-level system definition."""
-    if not _surface_validated:
-        resolve_and_validate_surface_config(
-            system_type,
-            [
-                ("surface_config", surface_config),
-                ("go_params['surface_config']", go_prepared.get("surface_config")),
-                ("ts_params['surface_config']", ts_params.get("surface_config")),
-            ],
-        )
+) -> None:
+    """Validate GO-level and per-slot cluster-adsorbate targeting settings up front."""
     raw_top_freeze = go_prepared.get("freeze_core_geometry", False)
     top_freeze = False if raw_top_freeze is None else raw_top_freeze
     top_ref_core = go_prepared.get("reference_core")
@@ -425,6 +412,18 @@ def _validate_go_ts_param_coherence(
                 reference_core=top_ref_core,
                 param_prefix="go",
             )
+
+
+def _validate_go_ts_param_coherence(
+    *,
+    go_prepared: dict[str, Any],
+    ts_params: dict[str, Any],
+    system_type: SystemType,
+    surface_config: SurfaceSystemConfig | None,
+) -> ClusterAdsorbateConfig | None:
+    """Validate GO/TS params coherence against run-level system definition."""
+    _ = surface_config
+    _validate_go_cluster_adsorbate_targeting(go_prepared, system_type=system_type)
     ts_mode = normalize_cluster_adsorbate_target_mode(
         ts_params.get("ts_target_mode"),
         param_name="ts_target_mode",
@@ -747,6 +746,7 @@ def _prepare_run_go_context(
         go_params=params,
     )
     resolved_params = _resolve_go_params(params, surface_config=resolved_surface)
+    _validate_go_cluster_adsorbate_targeting(resolved_params, system_type=st)
     ads_def, ads_temp, comp = _resolve_adsorbate_composition_for_params(
         composition,
         system_type=st,
@@ -807,16 +807,13 @@ def _prepare_run_go_campaign_context(
         go_params=params,
     )
     resolved_params = _resolve_go_params(params, surface_config=resolved_surface)
-    params_prep = _merge_adsorbate_context_into_params(
-        resolved_params,
-        surface_config=resolved_surface,
-    )
+    _validate_go_cluster_adsorbate_targeting(resolved_params, system_type=st)
     eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=resolved_params)
     full_compositions, composition_adsorbate = _resolve_campaign_compositions(
         compositions,
         system_type=st,
         surface_config=resolved_surface,
-        params=params_prep,
+        params=resolved_params,
         adsorbates=adsorbates,
         context="run_go_campaign",
     )
@@ -826,7 +823,7 @@ def _prepare_run_go_campaign_context(
         system_type=st,
         adsorbate_definition=first_ads,
         surface_config=resolved_surface,
-        params=params_prep,
+        params=resolved_params,
     )
     campaign_root_path = resolve_campaign_root_from_args(
         output_dir, path_key=campaign_path_key
@@ -834,7 +831,7 @@ def _prepare_run_go_campaign_context(
     return RunGOCampaignContext(
         compositions=full_compositions,
         system_type=st,
-        params=params_prep,
+        params=resolved_params,
         seed=eff_seed,
         run_id=run_id,
         clean=clean,
@@ -884,7 +881,6 @@ def _prepare_ts_workflow_preamble(
             ts_params=ts_mat,
             system_type=st,
             surface_config=resolved_surface,
-            _surface_validated=True,
         )
         if go_mat is not None
         else None

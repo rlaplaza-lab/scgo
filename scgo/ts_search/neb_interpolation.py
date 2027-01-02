@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -62,7 +62,6 @@ from scgo.ts_search.neb_alignment import (
     _fixed_atom_mask,
     align_and_polish_frozen_core_pair,
     align_endpoints_for_interpolation,
-    align_product_for_neb,
 )
 from scgo.ts_search.neb_checkpoint import (
     _clear_cached_energy_tags,
@@ -349,15 +348,13 @@ def _unwrap_fragment_about_row(
     arr = np.asarray(pts, dtype=float)
     if len(arr) <= 1 or not atoms_has_periodic_cell(atoms):
         return arr
-    cell = np.asarray(atoms.cell.array, dtype=float)
-    pbc_eff = effective_mic_pbc(atoms, n_slab=n_slab)
-    if ref_row == 0:
-        return unwrap_fragment_positions(arr, cell, pbc_eff, use_mic=True)
-    swapped = arr.copy()
-    swapped[[0, ref_row]] = swapped[[ref_row, 0]]
-    unwrapped = unwrap_fragment_positions(swapped, cell, pbc_eff, use_mic=True)
-    unwrapped[[0, ref_row]] = unwrapped[[ref_row, 0]]
-    return unwrapped
+    return unwrap_fragment_positions(
+        arr,
+        np.asarray(atoms.cell.array, dtype=float),
+        effective_mic_pbc(atoms, n_slab=n_slab),
+        use_mic=True,
+        anchor_row=ref_row,
+    )
 
 
 def _place_rigid_fragment_about_anchor(
@@ -977,6 +974,14 @@ def _apply_rigid_adsorbate_pose_interpolation(
             *([] if not rigid_edges else [FixBondLengths(rigid_edges)]),
         ]
         work_imgs = [img.copy() for img in images]
+        _relieve_zero_overlaps_for_idpp(
+            work_imgs,
+            np.arange(len(images[0]), dtype=int),
+            fixed_sub=sorted(fixed_set),
+            sub_bonds=rigid_edges,
+            mic=mic,
+            n_slab=n_slab,
+        )
         for w_img in work_imgs:
             w_img.set_constraint([c.copy() for c in work_cons])
         neb_refine = _ConstrainedNEB(work_imgs, method=DEFAULT_NEB_TANGENT_METHOD)
@@ -1338,7 +1343,6 @@ def interpolate_path(
             connectivity_factor=connectivity_factor,
             allow_symmetry_copies=allow_symmetry_copies,
             freeze_core_geometry=freeze_core_geometry,
-            align_fn=align_product_for_neb,
         )
         if align_endpoints
         else False
@@ -1574,7 +1578,6 @@ def neb_uses_two_stage_climb(
     neb_steps: int,
     *,
     initial_energies: list[float] | np.ndarray | None = None,
-    allow_two_stage: bool = True,
     min_interior_barrier: float = _NEB_TWO_STAGE_ADS_BARRIER_FLOOR_EV,
 ) -> bool:
     """True when CI-NEB should relax without climb first, then enable climb.
@@ -1589,7 +1592,7 @@ def neb_uses_two_stage_climb(
     Soft interior maxima (barrier ``< min_interior_barrier``) climb from step 0.
     Live callers select the threshold via :func:`neb_two_stage_barrier_floor`.
     """
-    if not (bool(climb) and int(neb_steps) >= 4 and bool(allow_two_stage)):
+    if not (bool(climb) and int(neb_steps) >= 4):
         return False
     if initial_energies is None:
         return True
@@ -1832,9 +1835,6 @@ def build_validated_neb_band_from_cfg(
     calculator: Any | None = None,
     prebuilt_band: Sequence[Atoms] | None = None,
     prepare_endpoints: bool = True,
-    polish_frozen_core: bool = True,
-    interpolate_fn: Callable[..., list[Atoms]] = interpolate_path,
-    validate_path_fn: Callable[..., None] = validate_initial_neb_path,
 ) -> list[Atoms]:
     """Prepare endpoints, build (or constrain prebuilt) NEB band, and validate geometry."""
     if prebuilt_band is not None:
@@ -1850,18 +1850,17 @@ def build_validated_neb_band_from_cfg(
     else:
         if prepare_endpoints:
             react_ep, prod_ep = prepare_neb_endpoints(atom_i, atom_j, neb_cfg)
-        elif polish_frozen_core and neb_cfg.freeze_core_geometry:
+        elif neb_cfg.freeze_core_geometry:
             react_ep, prod_ep = copy_atoms(atom_i), copy_atoms(atom_j)
         else:
             react_ep, prod_ep = atom_i, atom_j
-        if polish_frozen_core:
-            react_ep, prod_ep = align_and_polish_frozen_core_pair(
-                react_ep, prod_ep, neb_cfg, relaxer=relaxer, calculator=calculator
-            )
+        react_ep, prod_ep = align_and_polish_frozen_core_pair(
+            react_ep, prod_ep, neb_cfg, relaxer=relaxer, calculator=calculator
+        )
         interp_kw = interpolate_kwargs_from_neb_config(
             neb_cfg, rng=rng, verbosity=verbosity
         )
-        imgs = interpolate_fn(react_ep, prod_ep, **interp_kw)
+        imgs = interpolate_path(react_ep, prod_ep, **interp_kw)
         if (
             imgs
             and "scgo_frozen_core_product_energy" in prod_ep.info
@@ -1870,7 +1869,7 @@ def build_validated_neb_band_from_cfg(
             imgs[-1].info["scgo_frozen_core_product_energy"] = prod_ep.info[
                 "scgo_frozen_core_product_energy"
             ]
-    validate_path_fn(
+    validate_initial_neb_path(
         imgs,
         n_slab=neb_cfg.n_slab,
         mic=neb_cfg.neb_interpolation_mic,
@@ -1907,7 +1906,6 @@ def build_ts_torchsim_relaxer(
     parallel_neb_max_batch_atoms: int | None = None,
     neb_cfg: NebRunConfig | None = None,
     minima: Sequence[tuple[float, Atoms]] | None = None,
-    relaxer_cls: Any | None = None,
 ) -> Any:
     """Build a ``TorchSimBatchRelaxer`` with resolved TS ``max_steps`` and atom budget."""
     raw_params = (
@@ -1940,8 +1938,7 @@ def build_ts_torchsim_relaxer(
     if budget is not None and int(budget) > 0:
         tp_clean.setdefault("expected_max_atoms", int(budget))
         tp_clean.setdefault("max_atoms_to_try", int(budget))
-    cls = relaxer_cls if relaxer_cls is not None else _tsh.TorchSimBatchRelaxer
-    return cls(**tp_clean)
+    return _tsh.TorchSimBatchRelaxer(**tp_clean)
 
 
 def validate_initial_neb_energy_profile(
@@ -2070,15 +2067,14 @@ def idpp_band_optimization_priority(
     energies: list[float] | np.ndarray,
     *,
     min_saddle_prominence: float = DEFAULT_MIN_SADDLE_PROMINENCE_EV,
-    robust_prominence: float = _IDPP_ROBUST_PROMINENCE_EV,
 ) -> tuple[int, float, float]:
     """Sort key for NEB attempt order (higher tier ``[0]``, then ascending ``[1], [2]``).
 
     Explicit 3-tier interior ranking over endpoint-max and sub-threshold bands:
 
-    - Clear barriers (``prominence >= max(min_saddle_prominence, robust_prominence)``)
+    - Clear barriers (``prominence >= max(min_saddle_prominence, _IDPP_ROBUST_PROMINENCE_EV)``)
       use ``(3, prominence, barrier)`` so simpler elementary barriers run first.
-    - Shallow barriers (``min_saddle_prominence <= prominence < robust_prominence``)
+    - Shallow barriers (``min_saddle_prominence <= prominence < _IDPP_ROBUST_PROMINENCE_EV``)
       use ``(2, -prominence, barrier)`` so they sort immediately after clear
       barriers and in *descending* prominence order (stronger shallow diffusion
       barriers outrank torsional noise), while still beating tier-1 endpoint-max
@@ -2096,7 +2092,7 @@ def idpp_band_optimization_priority(
     prominence = float(e[max_idx] - max(float(e[0]), float(e[-1])))
     if prominence < float(min_saddle_prominence):
         return (0, prominence, barrier)
-    robust_floor = max(float(min_saddle_prominence), float(robust_prominence))
+    robust_floor = max(float(min_saddle_prominence), _IDPP_ROBUST_PROMINENCE_EV)
     if prominence >= robust_floor:
         return (3, prominence, barrier)
     return (2, -prominence, barrier)

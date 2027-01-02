@@ -38,15 +38,6 @@ from tests.helpers import (
 
 MAX_MUTATION_ATTEMPTS = 20
 
-_ACCEPTANCE_FLATTENING_THICKNESS = 0.5
-_ACCEPTANCE_OP_KWARGS: dict[str, Any] = {
-    "flattening_thickness_factor": _ACCEPTANCE_FLATTENING_THICKNESS,
-    "flattening_max_inner_attempts": 12,
-    "rotational_max_inner_attempts": 24,
-    "mirror_max_tries": 12,
-    "breathing_max_inner_attempts": 5,
-    "in_plane_slide_max_inner_attempts": 12,
-}
 _MEAN_ATTEMPT_CEILINGS: dict[str, float] = {
     "rattle": 2.5,
     "anisotropic_rattle": 2.5,
@@ -254,11 +245,6 @@ def _run_mutation_acceptance(
     )
     templates = [_oh_template() for _ in range(n_oh)] if n_oh > 0 else None
     oh_pairs = _oh_pairs(len(parent), adsorbate_definition)
-    op_kwargs = {
-        **_ACCEPTANCE_OP_KWARGS,
-        "rotational_max_inner_attempts": 48 if full_gate else 24,
-        "breathing_max_inner_attempts": 12 if (full_gate or n_oh > 0) else 5,
-    }
     _, ref_nm = create_mutation_operators(
         composition,
         n_opt,
@@ -269,7 +255,6 @@ def _run_mutation_acceptance(
         surface_normal_axis=2,
         adsorbate_definition=adsorbate_definition,
         adsorbate_fragment_template=templates,
-        **op_kwargs,
     )
     assert op_name in ref_nm, f"{op_name!r} missing from {sorted(ref_nm)}"
 
@@ -294,7 +279,6 @@ def _run_mutation_acceptance(
             surface_normal_axis=2,
             adsorbate_definition=adsorbate_definition,
             adsorbate_fragment_template=templates,
-            **op_kwargs,
         )
         assert nm == ref_nm
         op = ops[nm[op_name]]
@@ -470,7 +454,6 @@ def test_mutations_gas_pt55_random_spherical_all_factory_operators() -> None:
         55,
         blmin,
         rng=np.random.default_rng(0),
-        flattening_thickness_factor=_ACCEPTANCE_FLATTENING_THICKNESS,
     )
     assert "permutation" not in name_map and "mirror" not in name_map
 
@@ -731,7 +714,6 @@ def test_mutation_operators_pass_full_gate_ten_of_ten(setup, excluded) -> None:
         n_slab=n_slab,
         surface_normal_axis=2,
         adsorbate_definition=ads,
-        flattening_thickness_factor=0.5,
     )
     assert "anisotropic_rattle" in name_map
     if system_type != "surface_adsorbate":

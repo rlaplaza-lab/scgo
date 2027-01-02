@@ -33,37 +33,11 @@ from scgo.system_types.policy import (
     get_system_policy,
     uses_surface,
 )
+from scgo.utils.combine_atoms import STALE_DB_KVP_KEYS as _PARENT_DB_SCORE_KEYS
 from scgo.utils.helpers import get_composition_counts
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
 
 _CONNECTIVITY_CHECKED_KEY = "_scgo_connectivity_checked"
-
-_PARENT_DB_SCORE_KEYS: frozenset[str] = frozenset(
-    {
-        "raw_score",
-        "potential_energy",
-        "fitness",
-        "fitness_strategy",
-        "final_id",
-        "relaxed",
-        "queued",
-        "gaid",
-        "final_unique_minimum",
-        "final_rank",
-        "final_written",
-        "systems_row_id",
-        "origin",
-        "generation",
-        "ga_eligible",
-        "ga_ineligible_reason",
-        "non_finite_energy",
-        "relaxation_steps",
-        "final_fmax",
-        "relax_converged",
-        "mutation_operator",
-        "extinct",
-    }
-)
 
 _EPHEMERAL_PARENT_INFO_KEYS: tuple[str, ...] = (
     "confid",

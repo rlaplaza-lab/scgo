@@ -19,6 +19,7 @@ from scipy.spatial.distance import cdist
 from scgo.initialization.atomic_radii import get_covalent_radius_by_z
 from scgo.symmetry.policy import normalize_point_group
 from scgo.utils.geometry_math import (
+    kabsch_rotation,
     rotation_matrix_a_to_b,
     triu_indices_cached,
 )
@@ -47,12 +48,10 @@ def fit_world_frame(
     s_mean = sym_pos.mean(axis=0)
     fc = frame_xyz - f_mean
     sc = sym_pos - s_mean
-    left, s_vals, right = np.linalg.svd(sc.T @ fc)
+    s_vals = np.linalg.svd(sc.T @ fc, compute_uv=False)
     rank = int(np.sum(s_vals > 1e-10 * max(float(s_vals[0]), 1.0)))
     if rank >= 2:
-        signs = np.ones(3, dtype=np.float64)
-        signs[-1] = float(np.sign(np.linalg.det(left @ right)) or 1.0)
-        q_mat = np.asarray((left * signs) @ right, dtype=np.float64)
+        q_mat = np.asarray(kabsch_rotation(sc, fc), dtype=np.float64)
     elif rank == 1:
         pivot = int(np.argmax(np.linalg.norm(fc, axis=1)))
         ef = fc[pivot] / max(float(np.linalg.norm(fc[pivot])), 1e-15)

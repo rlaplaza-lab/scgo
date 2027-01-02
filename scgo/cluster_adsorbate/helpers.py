@@ -10,6 +10,7 @@ import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
+from scgo.utils.validation import validate_int_bounds
 
 if TYPE_CHECKING:
     from scgo.system_types import AdsorbateDefinition
@@ -28,12 +29,7 @@ def validate_anchor_index(
     label: str = "anchor",
 ) -> int:
     """Validate a non-negative integer fragment anchor index."""
-    if not is_int_not_bool(anchor):
-        raise SCGOValidationError(f"{label} must be a non-negative int, got {anchor!r}")
-    anchor_int = int(anchor)
-    if anchor_int < 0:
-        raise SCGOValidationError(f"{label} must be non-negative, got {anchor_int!r}")
-    return anchor_int
+    return validate_int_bounds(label, anchor, min_val=0)
 
 
 def validate_bond_axis(
@@ -125,18 +121,10 @@ def parse_positive_fragment_lengths(
         raise SCGOValidationError(
             f"{label} must be a sequence of positive ints, got {type(raw).__name__}"
         )
-    lengths: list[int] = []
-    for idx, item in enumerate(raw):
-        if not is_int_not_bool(item):
-            raise SCGOValidationError(
-                f"{label}[{idx}] must be a positive int, got {type(item).__name__}"
-            )
-        val = int(item)
-        if val <= 0:
-            raise SCGOValidationError(
-                f"{label}[{idx}] must be > 0 (positive), got {val}"
-            )
-        lengths.append(val)
+    lengths = [
+        validate_int_bounds(f"{label}[{idx}]", item, min_val=1)
+        for idx, item in enumerate(raw)
+    ]
     if not lengths and not allow_empty:
         raise SCGOValidationError(f"{label} must contain positive integers")
     return lengths

@@ -107,21 +107,30 @@ def relax_metal_cluster_with_adsorbate(
             )
         frag = preplaced.copy()
     else:
-        rng = ensure_rng_or_create(rng)
-        n_periodic_axes = int(
-            np.count_nonzero(
-                effective_pbc_mask(core_work.get_cell(), core_work.get_pbc())
-            )
+        from scgo.cluster_adsorbate.sites import (
+            slab_surface_layer,
+            unwrap_core_for_hull_sites,
         )
-        is_slab_2d = n_periodic_axes == 2
-        unwrapped_core: Atoms | None = None
-        if n_periodic_axes == 3:
-            from scgo.surface.deposition import unwrap_core_for_hull_sites
 
+        rng = ensure_rng_or_create(rng)
+        eff_pbc = effective_pbc_mask(core_work.get_cell(), core_work.get_pbc())
+        n_periodic_axes = int(np.count_nonzero(eff_pbc))
+        is_slab_2d = n_periodic_axes == 2
+        normal_axis = 2
+        site_core_arg: Atoms | None = None
+        clash_atoms_arg: Atoms | None = None
+        if is_slab_2d:
+            non_periodic = np.flatnonzero(~eff_pbc)
+            if len(non_periodic) == 1:
+                normal_axis = int(non_periodic[0])
+            site_core_arg = slab_surface_layer(core_work, normal_axis)
+        elif n_periodic_axes in (1, 3):
             unwrapped_core = unwrap_core_for_hull_sites(
                 core_work,
                 connectivity_factor=config.structure_connectivity_factor,
             )
+            site_core_arg = unwrapped_core
+            clash_atoms_arg = unwrapped_core
         frag = place_fragment_on_cluster(
             core_work,
             fragment_template,
@@ -129,9 +138,10 @@ def relax_metal_cluster_with_adsorbate(
             config,
             anchor_index=anchor_index,
             bond_axis=bond_axis,
-            site_core=unwrapped_core,
-            clash_atoms=unwrapped_core,
+            site_core=site_core_arg,
+            clash_atoms=clash_atoms_arg,
             uses_surface=is_slab_2d,
+            surface_normal_axis=normal_axis,
         )
         if frag is None:
             raise SCGORuntimeError(

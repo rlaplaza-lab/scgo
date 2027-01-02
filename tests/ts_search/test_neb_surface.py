@@ -29,13 +29,12 @@ from scgo.ts_search.neb_surface import (
     classify_band,
     consistent_product_positions,
     constrained_vibrational_spectrum,
-    displaced_mobile_images,
-    finite_difference_hessian,
     inplane_symmetry_operations,
     symmetry_anchor_center,
 )
 from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
+from scgo.utils.vibrations import displaced_mobile_images, finite_difference_hessian
 from tests.ts_search.neb_fixtures import pt_slab
 
 
@@ -241,7 +240,7 @@ def test_find_transition_state_symmetry_drift_skips(monkeypatch, tmp_path) -> No
     def _reject(*_args, **_kwargs):
         raise SCGOValidationError("symmetry copy drifted")
 
-    monkeypatch.setattr("scgo.ts_search.transition_state.interpolate_path", _spy)
+    monkeypatch.setattr("scgo.ts_search.neb_interpolation.interpolate_path", _spy)
     monkeypatch.setattr(
         "scgo.ts_search.neb_execution.ensure_symmetry_copy_energy",
         _reject,
@@ -783,9 +782,9 @@ def test_finalize_neb_result_falls_back_to_fd_only_for_unavailable_or_oom(
     """FD fallback runs for ``NotImplementedError`` / CUDA OOM, not arbitrary errors."""
     from typing import Any
 
-    from scgo.ts_search.neb_surface import FD_DELTA_A
+    from scgo.constants import DEFAULT_FD_HESSIAN_DELTA_A
 
-    assert pytest.approx(0.002) == FD_DELTA_A
+    assert pytest.approx(0.002) == DEFAULT_FD_HESSIAN_DELTA_A
 
     bands: list[Atoms] = []
     for x_val, e_val in [(-0.5, 0.0), (0.0, 0.8), (0.5, 0.1)]:

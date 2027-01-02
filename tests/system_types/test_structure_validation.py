@@ -13,19 +13,18 @@ from scgo.cluster_adsorbate import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.deposition import slab_surface_extreme
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import (
     AdsorbateDefinition,
     StructureValidationPolicy,
-    _validate_adsorbate_tag_partition,
     normalize_connectivity_factor,
     resolve_connectivity_factor,
     validate_minimum_structure,
     validate_structure_for_system_type,
 )
+from scgo.system_types.validation import _validate_adsorbate_tag_partition
 from scgo.ts_search.transition_state_run import _apply_surface_ts_geometry_gate
-from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc, slab_surface_extreme
 from tests.helpers import build_pt111_slab, disconnected_gas_cluster
 
 
@@ -75,6 +74,11 @@ def test_validate_structure_gas_single_component() -> None:
     connected = _connected_gas_cluster()
     fragmented = disconnected_gas_cluster()
     validate_structure_for_system_type(connected, system_type="gas_cluster")
+    validate_structure_for_system_type(
+        fragmented,
+        system_type="gas_cluster",
+        validation=StructureValidationPolicy(allow_cluster_fragmentation=True),
+    )
     with pytest.raises(SCGOValidationError, match="not connected"):
         validate_structure_for_system_type(fragmented, system_type="gas_cluster")
     with pytest.raises(SCGOValidationError, match="not connected"):
@@ -213,7 +217,7 @@ def test_ga_storage_rejects_fragmented_bare_cluster() -> None:
         system_type="gas_cluster",
         surface_config=None,
     )
-    assert err is not None
+    assert err is not None and "not connected" in err
     assert (
         validate_structure_for_ga_storage(
             _connected_gas_cluster(),

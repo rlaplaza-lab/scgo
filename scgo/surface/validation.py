@@ -50,6 +50,7 @@ from scgo.utils.cache import BoundedLRUCache, atoms_geometry_cache_key
 from scgo.utils.geometry_math import (
     in_plane_mic_distance_sq,
     in_plane_pbc_mask,
+    mask_in_plane_pbc_copy,
     pairwise_distances,
 )
 from scgo.utils.validation import format_symbols_preview
@@ -284,6 +285,23 @@ def _top_layer_contact_matrices(
     return d_top, pair_thresh_top
 
 
+def _contact_touches(
+    d_sub: np.ndarray,
+    thresh_sub: np.ndarray,
+    stacking_cutoff_a: float | None,
+) -> tuple[bool, float]:
+    """Return ``(touches, min_dist)`` for a cross-distance submatrix vs thresholds."""
+    if d_sub.size == 0:
+        return False, float("inf")
+    min_dist = float(np.min(d_sub))
+    touched = bool(np.any(d_sub <= thresh_sub)) or (
+        stacking_cutoff_a is not None
+        and float(stacking_cutoff_a) > 0.0
+        and min_dist <= float(stacking_cutoff_a)
+    )
+    return touched, min_dist
+
+
 def _mobile_indices_touch_slab(
     combined: Atoms,
     n_slab: int,
@@ -310,18 +328,7 @@ def _mobile_indices_touch_slab(
         surface_normal_axis=surface_normal_axis,
         layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
-    if d_top.size == 0:
-        return False, float("inf")
-    min_dist = float(np.min(d_top))
-    stack_cut = (
-        float(stacking_cutoff_a)
-        if stacking_cutoff_a is not None and float(stacking_cutoff_a) > 0.0
-        else None
-    )
-    touched = bool(np.any(d_top <= pair_thresh_top)) or (
-        stack_cut is not None and min_dist <= stack_cut
-    )
-    return touched, min_dist
+    return _contact_touches(d_top, pair_thresh_top, stacking_cutoff_a)
 
 
 def _vdw_stacking_ceiling(
@@ -420,10 +427,7 @@ def _detect_vdw_layered_slab(
 
     result: tuple[bool, float | None] = (False, None)
     in_plane_pbc = in_plane_pbc_mask(slab.cell, slab.pbc, surface_normal_axis)
-    slab_for_cc = slab
-    if use_mic and not np.array_equal(slab.pbc, in_plane_pbc):
-        slab_for_cc = slab.copy()
-        slab_for_cc.set_pbc(in_plane_pbc)
+    slab_for_cc, _ = mask_in_plane_pbc_copy(slab, surface_normal_axis, use_mic=use_mic)
     components = find_connected_components(
         slab_for_cc, connectivity_factor=cf, use_mic=use_mic
     )
@@ -638,6 +642,7 @@ def _validate_surface_connectivity_policy(
     precomputed_mobile_distances: np.ndarray | None = None,
     precomputed_symbols: Sequence[str] | None = None,
     precomputed_radii: np.ndarray | None = None,
+    precomputed_bond_thresholds: np.ndarray | None = None,
 ) -> tuple[bool, str]:
     """Surface connectivity gate: mobile connected subgroups, each touching the slab."""
     n = len(atoms)
@@ -680,16 +685,7 @@ def _validate_surface_connectivity_policy(
         stack_cut: float | None,
     ) -> tuple[bool, float]:
         rows: list[int] | slice = slice(None) if subgroup is None else subgroup
-        sub_d = d_top[rows]
-        if sub_d.size == 0:
-            return False, float("inf")
-        min_d = float(np.min(sub_d))
-        ok = bool(np.any(sub_d <= pair_thresh_top[rows])) or (
-            stack_cut is not None
-            and float(stack_cut) > 0.0
-            and min_d <= float(stack_cut)
-        )
-        return ok, min_d
+        return _contact_touches(d_top[rows], pair_thresh_top[rows], stack_cut)
 
     def _require_all_touch(stack_cut: float | None) -> tuple[bool, str]:
         ok, min_d = _touches(None, stack_cut)
@@ -712,7 +708,11 @@ def _validate_surface_connectivity_policy(
         )
     mob_syms = syms[n_slab:]
     mob_r = radii[n_slab:]
-    bond_thresh_mob = bond_threshold_cross_matrix(mob_r, mob_syms, mob_r, mob_syms, cf)
+    bond_thresh_mob = (
+        precomputed_bond_thresholds
+        if precomputed_bond_thresholds is not None
+        else bond_threshold_cross_matrix(mob_r, mob_syms, mob_r, mob_syms, cf)
+    )
     n_comp, labels = connected_components(
         d_mob <= bond_thresh_mob, directed=False, return_labels=True
     )
@@ -900,11 +900,13 @@ def validate_supported_cluster_deposit(
         return False, "No mobile atoms in combined structure"
 
     n_ads = n - n_slab
-    if n_core_mobile is None and adsorbate_fragment_lengths:
+    parsed_frags: list[int] | None = None
+    if adsorbate_fragment_lengths:
         try:
             parsed_frags = parse_positive_fragment_lengths(adsorbate_fragment_lengths)
         except SCGOValidationError as exc:
             return False, str(exc)
+    if n_core_mobile is None and parsed_frags:
         n_core_eff = n_ads - sum(parsed_frags)
     else:
         n_core_eff = int(n_ads if n_core_mobile is None else n_core_mobile)
@@ -948,7 +950,7 @@ def validate_supported_cluster_deposit(
             d_mob=d_mob,
             min_distance_factor=min_distance_factor,
             n_core_eff=n_core_eff,
-            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+            adsorbate_fragment_lengths=parsed_frags,
         )
         if not ok:
             return False, err
@@ -1013,20 +1015,33 @@ def validate_supported_cluster_deposit(
             f"{clash_factor}",
         )
 
-    if enforce_adsorbate_subgraph_integrity and adsorbate_fragment_lengths:
+    mob_syms = syms[n_slab:]
+    bond_thresh_mob = (
+        bond_threshold_cross_matrix(r_mob, mob_syms, r_mob, mob_syms, cf)
+        if n_ads >= 2
+        else None
+    )
+
+    if enforce_adsorbate_subgraph_integrity and parsed_frags:
         ads_sub_dist = d_mob[n_core_eff:, n_core_eff:]
+        ads_sub_thresh = (
+            bond_thresh_mob[n_core_eff:, n_core_eff:]
+            if bond_thresh_mob is not None
+            else None
+        )
         # Slab-supported adsorbates do not need to bond to one another even when
         # n_core_eff == 0 (surface_adsorbate); forbid inter-fragment fusion explicitly.
         ok, msg = validate_adsorbate_fragment_integrity(
             combined,
             n_slab=n_slab,
             n_core_mobile=n_core_eff,
-            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+            adsorbate_fragment_lengths=parsed_frags,
             connectivity_factor=cf,
             forbid_inter_fragment_bonds=True,
             use_mic=use_mic,
             pbc=eff_pbc,
             precomputed_distances=ads_sub_dist,
+            precomputed_bond_thresholds=ads_sub_thresh,
         )
         if not ok:
             return False, msg
@@ -1047,6 +1062,7 @@ def validate_supported_cluster_deposit(
         precomputed_mobile_distances=d_mob,
         precomputed_symbols=syms,
         precomputed_radii=all_radii,
+        precomputed_bond_thresholds=bond_thresh_mob,
     )
     if not ok:
         return False, f"Mobile-region validation failed: {msg}"

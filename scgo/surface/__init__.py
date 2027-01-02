@@ -42,7 +42,6 @@ __all__ = [
     "surface_slab_constraint_summary",
     "create_deposited_cluster",
     "create_deposited_cluster_batch",
-    "slab_surface_extreme",
     "validate_stored_mobile_partition_metadata",
     "validate_stored_slab_adsorbate_metadata",
     "validate_supported_cluster_deposit",
@@ -95,8 +94,6 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "scgo.surface.deposition",
         "create_deposited_cluster_batch",
     ),
-    # Via combine_atoms (not deposition): keep deposition out of eager surface imports.
-    "slab_surface_extreme": ("scgo.utils.combine_atoms", "slab_surface_extreme"),
     "validate_stored_mobile_partition_metadata": (
         "scgo.surface.validation",
         "validate_stored_mobile_partition_metadata",

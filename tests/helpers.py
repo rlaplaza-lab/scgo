@@ -904,7 +904,7 @@ def assert_deposition_height_in_bounds(
     Only ``min(mobile_z) - slab_top`` is checked. After GA or NEB, use
     :func:`assert_supported_cluster_binding`.
     """
-    from scgo.surface.deposition import slab_surface_extreme
+    from scgo.utils.combine_atoms import slab_surface_extreme
 
     slab_top = slab_surface_extreme(slab, axis, upper=True)
     positions = atoms.get_positions()

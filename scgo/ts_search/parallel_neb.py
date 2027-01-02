@@ -10,8 +10,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.calculators import torchsim_helpers as _tsh
-from scgo.constants import is_auto_sentinel
+from scgo.constants import DEFAULT_NEB_TANGENT_METHOD, is_auto_sentinel
 from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
@@ -34,14 +33,11 @@ from scgo.ts_search.neb_finalize import _make_neb_hessian_evaluators
 from scgo.ts_search.neb_interpolation import (
     build_ts_torchsim_relaxer,
     build_validated_neb_band_from_cfg,
-    evaluate_bands_single_point,
-    interpolate_path,
     mobile_chemical_symbols,
     neb_two_stage_barrier_floor,
     neb_uses_two_stage_climb,
     resolve_neb_band_params_for_cfg,
     should_prescreen_neb_energy_profile,
-    validate_initial_neb_path,
 )
 from scgo.utils.cuda import clear_oom_traceback, release_gpu_memory
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
@@ -105,6 +101,16 @@ def run_parallel_neb_search(
         mobile_symbols=sample_mob_syms,
     )
 
+    if (
+        str(neb_cfg.neb_tangent_method).strip().lower()
+        != DEFAULT_NEB_TANGENT_METHOD.lower()
+    ):
+        raise SCGOValidationError(
+            f"TorchSim NEB does not support custom neb_tangent_method="
+            f"{neb_cfg.neb_tangent_method!r} (only {DEFAULT_NEB_TANGENT_METHOD!r} "
+            "is supported; set use_torchsim=False for ASE NEB tangent methods)."
+        )
+
     def _ensure_relaxer() -> Any:
         nonlocal relaxer
         if relaxer is None:
@@ -112,7 +118,6 @@ def run_parallel_neb_search(
                 neb_cfg=neb_cfg,
                 neb_steps=default_neb_steps_i,
                 minima=minima,
-                relaxer_cls=_tsh.TorchSimBatchRelaxer,
             )
         return relaxer
 
@@ -163,8 +168,6 @@ def run_parallel_neb_search(
                 verbosity=verbosity,
                 relaxer=band_relaxer,
                 prebuilt_band=prebuilt,
-                interpolate_fn=interpolate_path,
-                validate_path_fn=validate_initial_neb_path,
             )
             prod_e = float(
                 images[-1].info.get("scgo_frozen_core_product_energy", prod_e)
@@ -193,7 +196,6 @@ def run_parallel_neb_search(
                     neb_cfg.min_saddle_prominence,
                     neb_cfg.neb_max_spurious_barrier,
                 ),
-                evaluate_bands_fn=evaluate_bands_single_point,
             )
         except _UNEXPECTED_PAIR_ERRORS as exc:
             logger.error(
@@ -358,6 +360,8 @@ def run_parallel_neb_search(
                         exc,
                         exc_info=True,
                     )
+                    clear_oom_traceback(exc)
+                    release_gpu_memory(logger=logger)
                     return [(idxs[0], None, exc)], failed_elapsed
             if split_exc is not None:
                 # Release traceback & GPU buffers outside the except block before splitting.

@@ -22,7 +22,6 @@ from scgo.constants import (
 )
 from scgo.database.discovery import list_discovered_db_paths_with_run
 from scgo.exceptions import (
-    CAMPAIGN_RECOVERABLE_ERRORS,
     SCGOValidationError,
 )
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
@@ -42,7 +41,6 @@ from scgo.system_types import (
     StructureValidationPolicy,
     SystemType,
     effective_cluster_adsorbate_target_mode,
-    extract_adsorbate_definition_from_params,
     get_system_policy,
     resolve_connectivity_factor,
     uses_surface,
@@ -72,7 +70,6 @@ from scgo.utils.logging import (
 )
 from scgo.utils.output_paths import (
     _resolve_child_under,
-    check_unique_campaign_keys,
     resolve_run_path_key,
     resolve_ts_campaign_paths,
 )
@@ -113,12 +110,9 @@ from .neb_interpolation import (
     build_validated_neb_band_from_cfg,
     evaluate_bands_single_point,
     idpp_band_optimization_priority,
-    interpolate_path,
     mobile_chemical_symbols,
     resolve_neb_band_params,
     support_reference_symbols,
-    validate_initial_neb_energy_profile,
-    validate_initial_neb_path,
 )
 from .parallel_neb import run_parallel_neb_search
 from .transition_state import find_transition_state
@@ -138,7 +132,6 @@ from .ts_network import (
 logger = get_logger(__name__)
 
 __all__ = [
-    "run_transition_state_campaign",
     "run_transition_state_search",
 ]
 
@@ -169,8 +162,6 @@ def _screen_pairs_by_geometry(
                 verbosity=verbosity,
                 relaxer=relaxer,
                 calculator=calculator,
-                interpolate_fn=interpolate_path,
-                validate_path_fn=validate_initial_neb_path,
             )
         except SCGOValidationError as exc:
             logger.debug(
@@ -333,7 +324,6 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 min_saddle_prominence=neb_cfg.min_saddle_prominence,
                 max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
                 energy_already_verified=False,
-                validate_profile_fn=validate_initial_neb_energy_profile,
             )
         except SCGOValidationError as exc:
             logger.debug(
@@ -489,8 +479,6 @@ def _run_serial_neb_search(
                     relaxer=shared_relaxer if use_torchsim else None,
                     calculator=calculator,
                     prebuilt_band=prebuilt_for_pair,
-                    interpolate_fn=interpolate_path,
-                    validate_path_fn=validate_initial_neb_path,
                 )
                 react_ep, prod_ep = band_images[0], band_images[-1]
                 if not use_torchsim:
@@ -1619,95 +1607,3 @@ def run_transition_state_search(
             label="parallel NEB" if use_parallel_neb else "TS",
         )
     return ts_results
-
-
-def run_transition_state_campaign(
-    compositions: list[list[str]],
-    system_type: SystemType,
-    output_dir: str | Path | None = None,
-    params: dict | None = None,
-    seed: int | None = None,
-    verbosity: int = 1,
-    ts_kwargs: dict | None = None,
-) -> dict[str, list[dict[str, Any]]]:
-    """Run :func:`~scgo.ts_search.run_transition_state_search` for multiple compositions in sequence.
-
-    ``output_dir`` is the campaign root. Minima are read from
-    ``{output_dir}/{path_key}_searches`` (or ``{path_key}_searches`` under the
-    current working directory when ``output_dir`` is None). TS results are
-    written to sibling ``{path_key}_ts_results/`` directories. Extra search/NEB
-    arguments are forwarded via ``ts_kwargs``. Upfront configuration errors fail
-    fast; recoverable per-composition failures are logged and mapped to an empty
-    result list without aborting the rest of the campaign.
-    """
-    configure_logging(verbosity)
-
-    ts_kwargs = dict(ts_kwargs or {})
-    ts_kwargs.pop("system_type", None)
-    ts_kwargs_params = ts_kwargs.pop("params", None)
-    if params is None:
-        params = ts_kwargs_params
-    campaign_results: dict[str, list[dict[str, Any]]] = {}
-    ads_def = extract_adsorbate_definition_from_params(ts_kwargs)
-    if ads_def is not None:
-        ts_kwargs["adsorbate_definition"] = ads_def
-    raw_surf = ts_kwargs.get("surface_config")
-    surface_cfg = raw_surf if isinstance(raw_surf, SurfaceSystemConfig) else None
-    validate_system_type_settings(system_type=system_type, surface_config=surface_cfg)
-    if not isinstance(params, dict) or "calculator" not in params:
-        raise SCGOValidationError(
-            "params must be a dict containing 'calculator' for run_transition_state_campaign."
-        )
-
-    campaign_root = (
-        str(Path(output_dir).expanduser().resolve()) if output_dir is not None else None
-    )
-    compositions_list = list(compositions)
-    resolved_items = [
-        (
-            composition,
-            resolve_run_path_key(
-                composition,
-                system_type=system_type,
-                adsorbate_definition=ads_def,
-                surface_config=surface_cfg,
-            ),
-        )
-        for composition in compositions_list
-    ]
-    check_unique_campaign_keys(
-        [pk for _, pk in resolved_items], "run_transition_state_campaign"
-    )
-    campaign_rng = (
-        ensure_rng(seed) if (seed is not None and len(compositions_list) > 1) else None
-    )
-    for composition, path_key in resolved_items:
-        comp_seed = (
-            int(campaign_rng.integers(0, 2**63 - 1))
-            if campaign_rng is not None
-            else seed
-        )
-        log_info_v(
-            logger, "Running TS search campaign for %s", path_key, verbosity=verbosity
-        )
-        try:
-            campaign_results[path_key] = run_transition_state_search(
-                composition,
-                output_dir=campaign_root,
-                params=params,
-                seed=comp_seed,
-                verbosity=verbosity,
-                system_type=system_type,
-                **ts_kwargs,
-            )
-        except CAMPAIGN_RECOVERABLE_ERRORS as exc:
-            logger.error(
-                "TS search campaign failed for %s: %s: %s",
-                path_key,
-                type(exc).__name__,
-                exc,
-                exc_info=True,
-            )
-            release_gpu_memory(logger=logger)
-            campaign_results[path_key] = []
-    return campaign_results

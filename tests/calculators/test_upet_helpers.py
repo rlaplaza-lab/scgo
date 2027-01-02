@@ -76,7 +76,7 @@ def test_upet_calculator_stores_resolved_device(
     patch_module_tree(
         monkeypatch, {"upet.ase": {"UPETCalculator": _FakeUPETCalculator}}
     )
-    monkeypatch.setattr(uh, "ensure_mace_uma_not_both_installed", lambda: None)
+    monkeypatch.setattr(uh, "ensure_single_mlip_stack_installed", lambda: None)
 
     calc = uh.UPET(model_name="pet-mad-s", device="cpu")
     assert calc.device == "cpu"
@@ -616,9 +616,9 @@ def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(
     )
     with pytest.raises(NotImplementedError, match="Could not extract MetatomicModel"):
         shell.get_hessian(atoms)
-    from scgo.utils.helpers import _try_analytical_hessian
+    from scgo.utils.vibrations import try_analytical_hessian
 
-    assert _try_analytical_hessian(atoms, shell) is None
+    assert try_analytical_hessian(atoms, shell) is None
     monkeypatch.setattr(
         uh, "try_extract_torchsim_model_from_upet_calculator", lambda _c: mm_cons
     )

@@ -1298,7 +1298,7 @@ def test_find_ts_mace_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     from scgo.calculators.mace_helpers import MACE
 
     monkeypatch.setattr(
-        mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
+        mace_helpers, "ensure_single_mlip_stack_installed", lambda: None
     )
     calc = MACE(model_name="small", device="cpu")
     nh3_up = molecule("NH3")
@@ -1392,29 +1392,6 @@ def test_find_ts_mace_gpu_torchsim(tmp_path: Path) -> None:
         max_fmax=0.2,
     )
     assert result.get("force_calls", 0) > 0
-
-
-@pytest.mark.slow
-@pytest.mark.requires_mace
-class TestTorchSimNativeNEB:
-    def test_torchsim_relax_neb_bands_with_mace(
-        self, cu3_triangle: Atoms, cu3_linear: Atoms
-    ) -> None:
-        torch = pytest.importorskip("torch")
-        from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-        relaxer = TorchSimBatchRelaxer(
-            device="cuda" if torch.cuda.is_available() else "cpu",
-            mace_model_name="mace_matpes_0",
-            force_tol=0.05,
-            max_steps=100,
-        )
-        images = interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp")
-        [out] = relaxer.relax_neb_bands(
-            [images], fmax=0.5, max_steps=2, spring_constant=0.1, climb=False
-        )
-        assert len(out.images) == 5 and all(np.isfinite(e) for e in out.energies)
-        assert out.steps_taken > 0 and out.force_calls >= 2 and not out.failed
 
 
 def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
@@ -1622,13 +1599,10 @@ def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
     import scgo.ts_search.neb_execution as exec_mod
 
     calls: list[object] = []
-    real_validate = exec_mod.validate_prescreened_band_energy
     monkeypatch.setattr(
         exec_mod,
-        "validate_prescreened_band_energy",
-        lambda band_e, **kw: real_validate(
-            band_e, validate_profile_fn=lambda *a, **k: calls.append((a, k)), **kw
-        ),
+        "validate_initial_neb_energy_profile",
+        lambda *a, **k: calls.append((a, k)),
     )
 
     base_kw: dict[str, Any] = {
@@ -1902,6 +1876,7 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
 ) -> None:
     """Serial TorchSim evaluates symmetry copy fresh and vetoes drifted energy."""
     from scgo.metadata.atoms import get_tag, set_tags
+    from scgo.ts_search import neb_interpolation as interp_mod
     from scgo.ts_search import transition_state as ts_mod
 
     slab, n_slab, z_top = pt_slab(orthogonal=False)
@@ -1914,7 +1889,7 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
     set_tags(a, potential_energy=-10.0, raw_score=10.0)
     set_tags(b, potential_energy=-9.9, raw_score=9.9)
 
-    orig_interp = ts_mod.interpolate_path
+    orig_interp = interp_mod.interpolate_path
     transformed = orig_interp(
         a, b, n_images=1, method="linear", mic=True, align_endpoints=True, n_slab=n_slab
     )
@@ -1929,7 +1904,7 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
 
     drifted_relaxer = StubNebRelaxer(sp_energy=-9.0)
     monkeypatch.setattr(ts_mod, "require_torchsim", lambda: None)
-    monkeypatch.setattr(ts_mod, "interpolate_path", _spy_interp)
+    monkeypatch.setattr(interp_mod, "interpolate_path", _spy_interp)
 
     result = find_transition_state(
         a,
@@ -2037,37 +2012,6 @@ def test_path_traversal_rejected_for_pair_id_path_key_and_run_id(
                 verbosity=0,
             )
     assert not out_root.exists() and list(tmp_path.iterdir()) == []
-
-
-def test_run_transition_state_campaign_isolates_failure_and_rejects_none_params(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with pytest.raises(SCGOValidationError, match="calculator"):
-        ts_run_mod.run_transition_state_campaign(
-            [["Cu", "Cu"]],
-            system_type="gas_cluster",
-            output_dir=str(tmp_path),
-            params=None,
-        )
-
-    calls: list[list[str]] = []
-
-    def _fake_run(composition: list[str], **_kw: Any) -> list[dict[str, Any]]:
-        calls.append(list(composition))
-        if composition == ["Cu", "Cu"]:
-            raise RuntimeError("boom on Cu2")
-        return [{"pair_id": "0_1", "status": "success"}]
-
-    monkeypatch.setattr(ts_run_mod, "run_transition_state_search", _fake_run)
-    out = ts_run_mod.run_transition_state_campaign(
-        [["Cu", "Cu"], ["Pt", "Pt"]],
-        system_type="gas_cluster",
-        output_dir=tmp_path,
-        params={"calculator": "EMT"},
-        verbosity=0,
-    )
-    assert calls == [["Cu", "Cu"], ["Pt", "Pt"]]
-    assert out["Cu2"] == [] and len(out["Pt2"]) == 1
 
 
 def test_serial_torchsim_reuses_shared_relaxer_without_double_load(

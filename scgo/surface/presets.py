@@ -208,6 +208,7 @@ def build_monovacancy_graphene_slab(
 
     defective.info["vacancy_removed_original_index_zero_based"] = int(removed)
     defective.info["vacancy_cartesian_angstrom"] = vacancy_position.tolist()
+    defective.info["vacancies_cartesian_angstrom"] = [vacancy_position.tolist()]
     return defective
 
 

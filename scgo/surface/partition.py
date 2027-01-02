@@ -126,6 +126,12 @@ def prepare_slab_search_surface_config(
     )
     order = list(partition.fixed_indices) + list(partition.mobile_slab_indices)
     reordered = copy_atoms(config.slab[order])
+    raw_dopants = reordered.info.get("dopant_atom_indices")
+    if isinstance(raw_dopants, (list, tuple)) and raw_dopants:
+        old_to_new = {old_idx: new_idx for new_idx, old_idx in enumerate(order)}
+        reordered.info["dopant_atom_indices"] = [
+            old_to_new[int(idx)] for idx in raw_dopants if int(idx) in old_to_new
+        ]
     # Propagate resolved threshold so downstream SurfaceSystemConfig validation
     # and attach_slab_constraints_from_surface_config agree with the partition.
     new_config = replace(

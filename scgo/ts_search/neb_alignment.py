@@ -1331,9 +1331,7 @@ def _rematch_gas_core_and_kabsch(
                         if is_refl:
                             skip_cand = True
                             break
-                        cand_pos = _align_product_kabsch_to_reactant(
-                            reactant, cand_pos, n_slab=0, n_core_mobile=n_core
-                        )
+                        cand_pos = (base_p - c_prod0) @ rot_prop.T + c_ref
                     break
                 cand_pos[:n_core] = cand_pos[:n_core][order]
                 cand_nums[:n_core] = cand_nums[:n_core][order]
@@ -1405,9 +1403,6 @@ def _overlay_product_core(
     )
     pos_j[i0:i1] = matched_core
     nums_j[i0:i1] = matched_nums
-    pos_j = _align_product_kabsch_to_reactant(
-        atoms_i, pos_j, n_slab=0, n_core_mobile=n_core
-    )
     return _rematch_gas_core_and_kabsch(
         atoms_i,
         pos_j,
@@ -1692,10 +1687,18 @@ def align_and_polish_frozen_core_pair(
                             )
 
     if relaxer is not None:
-        with temporary_relaxer_preserve_frame(relaxer, True):
-            [(ep_energy, ep_relaxed)] = relaxer.relax_batch(
-                [prod_ep], steps=_FROZEN_CORE_POLISH_STEPS
-            )
+        had_ftol = hasattr(relaxer, "force_tol")
+        old_ftol = getattr(relaxer, "force_tol", None)
+        if had_ftol:
+            relaxer.force_tol = polish_fmax
+        try:
+            with temporary_relaxer_preserve_frame(relaxer, True):
+                [(ep_energy, ep_relaxed)] = relaxer.relax_batch(
+                    [prod_ep], steps=_FROZEN_CORE_POLISH_STEPS
+                )
+        finally:
+            if had_ftol:
+                relaxer.force_tol = old_ftol
         if is_penalty_energy(float(ep_energy)):
             raise SCGOValidationError(
                 f"Frozen-core product relaxation failed (energy={ep_energy})"
@@ -1792,7 +1795,6 @@ def align_endpoints_for_interpolation(
     | None = None,
     allow_symmetry_copies: bool = True,
     freeze_core_geometry: bool = False,
-    align_fn: Callable[..., tuple[np.ndarray, bool]] = align_product_for_neb,
 ) -> bool:
     """Align ``a2_copy`` onto ``a1_copy`` in-place and return ``moiety_breaks_mic``."""
     orig_a2_pos = a2_copy.get_positions().copy()
@@ -1800,6 +1802,7 @@ def align_endpoints_for_interpolation(
     orig_a2_cell = np.asarray(a2_copy.cell.array, dtype=float).copy()
 
     n_slab_i = int(n_slab)
+    eff_lattice_shift = int(neb_surface_max_lattice_shift) if surface_cell_remap else 0
     n_atom = len(a1_copy)
     surface_pbc = _requires_surface_pbc_alignment(a1_copy, n_slab=n_slab_i)
     mic_cell, mic_pbc = _mic_matching_context(a1_copy, n_slab=n_slab_i)
@@ -1844,13 +1847,13 @@ def align_endpoints_for_interpolation(
                 "mic_cell": mic_cell,
                 "mic_pbc": mic_pbc,
                 "adsorbate_fragment_lengths": adsorbate_fragment_lengths,
-                "max_lattice_shift": neb_surface_max_lattice_shift,
+                "max_lattice_shift": eff_lattice_shift,
             }
             _match_adsorbate_block(
                 a1_copy, a2_copy, n_slab_i, 0, n_ads_b, **ads_match_kw
             )
             if surface_pbc:
-                pos_j, used_symmetry_copy = align_fn(
+                pos_j, used_symmetry_copy = align_product_for_neb(
                     a1_copy, a2_copy.get_positions(), n_core_mobile=0, **align_kw
                 )
                 a2_copy.set_positions(pos_j, apply_constraint=False)
@@ -1885,10 +1888,10 @@ def align_endpoints_for_interpolation(
                     n_core=n_core_b,
                     mic_cell=mic_cell,
                     mic_pbc=mic_pbc,
-                    max_lattice_shift=neb_surface_max_lattice_shift,
+                    max_lattice_shift=eff_lattice_shift,
                 )
             if surface_pbc and not freeze_core_geometry:
-                pos_j, used_symmetry_copy = align_fn(
+                pos_j, used_symmetry_copy = align_product_for_neb(
                     a1_copy,
                     pos_j,
                     n_core_mobile=n_core_b,
@@ -1909,7 +1912,7 @@ def align_endpoints_for_interpolation(
                 mic_cell=mic_cell,
                 mic_pbc=mic_pbc,
                 adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-                max_lattice_shift=neb_surface_max_lattice_shift,
+                max_lattice_shift=eff_lattice_shift,
             )
             if surface_pbc and n_ads_b > 0:
                 ads_mask = np.zeros(n_atom, dtype=bool)
@@ -1947,9 +1950,9 @@ def align_endpoints_for_interpolation(
             a1_copy,
             a2_copy,
             n_slab=n_slab_i,
-            max_lattice_shift=neb_surface_max_lattice_shift,
+            max_lattice_shift=eff_lattice_shift,
         )
-        pos_j, used_symmetry_copy = align_fn(
+        pos_j, used_symmetry_copy = align_product_for_neb(
             a1_copy, pos_j, n_core_mobile=n_core_mobile, **align_kw
         )
         if not surface_pbc:
@@ -1980,7 +1983,7 @@ def align_endpoints_for_interpolation(
         pre_unwrap,
         n_slab=n_slab_i,
         connectivity_factor=connectivity_factor,
-        max_lattice_shift=int(neb_surface_max_lattice_shift),
+        max_lattice_shift=eff_lattice_shift,
         react_edges=react_edges,
     )
     moiety_unwrapped = bool(np.any(np.abs(unwrapped - pre_unwrap) > 1e-8))

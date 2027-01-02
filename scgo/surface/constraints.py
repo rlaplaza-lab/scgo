@@ -18,6 +18,7 @@ from scgo.surface.layers import (
     validate_slab_layer_policy,
 )
 from scgo.surface.validation import validate_surface_config_slab_prefix
+from scgo.utils.validation import validate_surface_normal_axis
 
 
 def attach_slab_constraints(
@@ -64,6 +65,7 @@ def attach_slab_constraints(
             and ``n_relax_top_slab_layers`` are set, or if
             ``reference_slab_positions`` has an invalid shape.
     """
+    validate_surface_normal_axis(surface_normal_axis)
     if n_slab < 0:
         raise SCGOValidationError(
             f"attach_slab_constraints: n_slab must be >= 0, got {n_slab}"

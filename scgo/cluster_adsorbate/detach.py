@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
+from scgo.ase_ga_patches.mutations._operator_base import _CONNECTIVITY_CHECKED_KEY
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
 from scgo.cluster_adsorbate.feasibility import estimate_fragment_footprint_radius
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
@@ -13,13 +14,11 @@ from scgo.cluster_adsorbate.sites import (
     SurfaceSiteCandidate,
     count_site_candidates,
     empty_site_candidates,
-)
-from scgo.initialization.atomic_radii import covalent_radii_array, get_covalent_radius
-from scgo.initialization.geometry_helpers import find_connected_components
-from scgo.surface.deposition import (
     outward_slab_site_candidates,
     slab_surface_layer,
 )
+from scgo.initialization.atomic_radii import covalent_radii_array, get_covalent_radius
+from scgo.initialization.geometry_helpers import find_connected_components
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -30,6 +29,7 @@ from scgo.system_types.connectivity_factor import (
 from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
 from scgo.utils.geometry_math import (
     in_plane_pbc_mask,
+    mask_in_plane_pbc_copy,
 )
 from scgo.utils.geometry_math import (
     pairwise_distances as _geom_pairwise_distances,
@@ -174,14 +174,9 @@ class FragmentDetachMutation(_FragmentMutation):
         connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
         use_mic: bool,
     ) -> list[int]:
-        mobile_for_cc = mobile
-        if use_mic:
-            eff_pbc = in_plane_pbc_mask(
-                mobile.cell, mobile.pbc, self.surface_normal_axis
-            )
-            if not np.array_equal(mobile.pbc, eff_pbc):
-                mobile_for_cc = mobile.copy()
-                mobile_for_cc.set_pbc(eff_pbc)
+        mobile_for_cc, _ = mask_in_plane_pbc_copy(
+            mobile, self.surface_normal_axis, use_mic=use_mic
+        )
         components = find_connected_components(
             mobile_for_cc, connectivity_factor, use_mic
         )
@@ -314,5 +309,6 @@ class FragmentDetachMutation(_FragmentMutation):
             ads_mask=sel.ads_mask,
             combined=combined,
         ):
+            combined.info[_CONNECTIVITY_CHECKED_KEY] = True
             return combined
         return None

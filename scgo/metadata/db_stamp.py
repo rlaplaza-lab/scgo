@@ -117,12 +117,6 @@ def _read_db_stamp(resolved_path: Path) -> tuple[dict[str, str], bool]:
             conn.close()
 
 
-def get_db_stamp(db_path: str | Path) -> dict[str, str]:
-    """Return key/value pairs from the ``scgo_metadata`` table, or {}."""
-    meta, _ = _read_db_stamp(Path(db_path).resolve())
-    return meta
-
-
 _StampCacheEntry = tuple["SqliteFileFingerprint", bool]
 
 # Bounded LRU cache mapping resolved path -> (SqliteFileFingerprint, is_scgo).
@@ -210,7 +204,6 @@ def stamp_db(db_path: str | Path, *, schema_version: int | None = None) -> None:
     Invalidates the cached :func:`is_scgo_db` entry for ``db_path``.
     """
     from scgo.database.connection import _force_close_ase_connection
-    from scgo.database.constants import DEFAULT_SQLITE_TIMEOUT_S
     from scgo.database.sync import PRESET_HPC, database_retry
     from scgo.exceptions import SCGOFileError
 

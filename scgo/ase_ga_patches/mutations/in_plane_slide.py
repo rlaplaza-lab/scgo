@@ -66,6 +66,7 @@ class InPlaneSlideMutation(MutationOperator):
         in_plane: list[int],
         *,
         cell: Any = None,
+        top_layer: tuple[np.ndarray, list[str], np.ndarray] | None = None,
     ) -> list[np.ndarray]:
         if self.max_displacement <= _NORM_EPS:
             return []
@@ -75,9 +76,13 @@ class InPlaneSlideMutation(MutationOperator):
         directions: list[np.ndarray] = []
 
         if len(slab) > 0:
-            top_layer = _get_slab_top_layer(slab, self.surface_normal_axis)
+            layer_info = (
+                top_layer
+                if top_layer is not None
+                else _get_slab_top_layer(slab, self.surface_normal_axis)
+            )
             slab_ref_pos = (
-                top_layer[0] if top_layer is not None else slab.get_positions()
+                layer_info[0] if layer_info is not None else slab.get_positions()
             )
             raw_delta = np.mean(positions, axis=0) - slab_ref_pos
             if bool(np.any(slab.get_pbc())):
@@ -194,7 +199,13 @@ class InPlaneSlideMutation(MutationOperator):
             else None
         )
         for shift in iter_budgeted_candidates(
-            self._candidate_shift_vectors(slab, pos[mask], in_plane, cell=cell),
+            self._candidate_shift_vectors(
+                slab,
+                pos[mask],
+                in_plane,
+                cell=cell,
+                top_layer=ctx.top_slab_layer(self.surface_normal_axis),
+            ),
             rand_shift_fn,
             max(1, int(self.max_inner_attempts)),
         ):

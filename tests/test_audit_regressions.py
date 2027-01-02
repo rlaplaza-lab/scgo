@@ -12,7 +12,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import torch
 from ase import Atoms
 
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
@@ -112,7 +111,9 @@ def test_pair_selection_similarity_error_tracked_and_max_pairs_validated(
     def _boom(*_a: Any, **_k: Any) -> Any:
         raise RuntimeError("boom similarity")
 
-    monkeypatch.setattr(ts_io, "calculate_structure_similarity", _boom)
+    from scgo.utils.comparators import PureInteratomicDistanceComparator
+
+    monkeypatch.setattr(PureInteratomicDistanceComparator, "get_differences", _boom)
     with caplog.at_level(logging.WARNING, logger="scgo.ts_search.transition_state_io"):
         pairs = ts_io.select_structure_pairs([(0.0, a1), (0.1, a2)], use_mic=False)
     assert pairs == []
@@ -180,7 +181,8 @@ def test_mace_matpes_url_preserves_r2scan_dispersion_and_stress_propagation(
             self.compute_stress = all(m.compute_stress for m in models)
 
     monkeypatch.setattr(disp, "make_r2scan_d3_model", _fake_make_d3)
-    import torch_sim.models.interface as ts_iface
+    torch = pytest.importorskip("torch")
+    ts_iface = pytest.importorskip("torch_sim.models.interface")
 
     monkeypatch.setattr(ts_iface, "SumModel", _FakeSumModel)
 
@@ -194,9 +196,11 @@ def test_mace_matpes_url_preserves_r2scan_dispersion_and_stress_propagation(
 
 def test_torchsim_custom_energy_convergence_fn_and_no_stale_energy_attr() -> None:
     """2-arg energy convergence_fn captures flags cleanly without retaining ``_last_custom_convergence_energy``."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-    def _energy_conv(state: Any, last_energy: Any) -> torch.Tensor:
+    def _energy_conv(state: Any, last_energy: Any) -> Any:
         if last_energy is None:
             raise TypeError("last_energy cannot be None")
         return torch.abs(state.energy - last_energy) < 1e-3
@@ -672,6 +676,8 @@ def test_ensure_torchsim_version_gate(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_evict_batcher_cached_states_and_torchsim_constraints() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
     from scgo.calculators.torchsim_autobatch import evict_batcher_cached_states
     from scgo.calculators.torchsim_constraints import (
         TorchSimFixBondLengths,
@@ -794,7 +800,8 @@ def test_mirror_centering_array_preservation_and_frozen_core_restore() -> None:
         rng=np.random.default_rng(0),
     ).mutate(parent)
     assert child is not None
-    assert np.allclose(np.mean(child.positions, axis=0), [8.0, 8.0, 8.0], atol=2.5)
+    bbox_mid = 0.5 * (child.positions.min(axis=0) + child.positions.max(axis=0))
+    assert np.allclose(bbox_mid, [8.0, 8.0, 8.0], atol=1e-9)
     assert np.allclose(child.get_initial_magnetic_moments(), magmoms)
     assert np.allclose(child.get_initial_charges(), charges)
 
@@ -839,12 +846,6 @@ def test_neb_resume_calculator_identity_and_misc_utils_and_surface(
     from scgo.surface.deposition import _build_slab_deposition_context
     from scgo.surface.presets import make_n_doped_graphite_surface_config
     from scgo.ts_search.neb_checkpoint import resume_completed_pair, save_neb_result
-    from scgo.utils.cache import BoundedLRUCache
-    from scgo.utils.comparators import (
-        ComparatorBlock,
-        ComparatorBlocks,
-        validate_block_weights_have_active_pairs,
-    )
     from scgo.utils.geometric_prefilter import fails_fast_geometric_prefilter
     from scgo.utils.helpers import finite_float_or_none
     from scgo.utils.parallel_workers import resolve_n_jobs_to_workers
@@ -906,14 +907,9 @@ def test_neb_resume_calculator_identity_and_misc_utils_and_surface(
     )
     assert resume_completed_pair(neb_dir, "0_1", minima, 0, 1, neb_cfg=cfg_b) is None
 
-    # finite_float_or_none, RLock cache, knob name, small-float log, simple niter, 1-atom zero weight.
+    # finite_float_or_none, knob name, small-float log, simple niter.
     assert finite_float_or_none("bad") is None and finite_float_or_none(True) is None
     assert finite_float_or_none("1.5") == pytest.approx(1.5)
-    lru: BoundedLRUCache[str, int] = BoundedLRUCache(maxsize=4)
-    lru.put("keep", 1)
-    lru.put("drop", 2)
-    lru.delete_matching(lambda k: (len(lru) > 0) and k == "drop")
-    assert lru.snapshot() == {"keep": 1}
     with pytest.raises(SCGOValidationError, match="validation_n_jobs"):
         resolve_n_jobs_to_workers(0, name="validation_n_jobs")
 
@@ -932,10 +928,6 @@ def test_neb_resume_calculator_identity_and_misc_utils_and_surface(
         composition=["Pt", "Pt"],
     )
     assert "niter" not in kw
-    with pytest.raises(SCGOValidationError, match="weight > 0"):
-        validate_block_weights_have_active_pairs(
-            ComparatorBlocks((ComparatorBlock("deposit", (0,)),)), lambda _r: 0.0, 1.0
-        )
 
     # Cluster-adsorbate relax None validation status + auto rigid fragment.
     core = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
@@ -1125,3 +1117,308 @@ def test_cutandsplice_preserves_parent_slab_per_atom_arrays() -> None:
     child = pairing.cross(p1, p2)
     assert child is not None
     assert np.allclose(child.get_initial_magnetic_moments(), expected_mag)
+
+
+def test_pre_v1_audit_regressions_surface_init_ga_and_runners(tmp_path: Path) -> None:
+    """Fast regressions for stepped terraces, dopant remap, fragment bounds, breathing drag, templates, and runner preflight."""
+    from ase.build import fcc111
+    from ase.calculators.emt import EMT
+
+    from scgo.ase_ga_patches.mutations.breathing import BreathingMutation
+    from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+    from scgo.cluster_adsorbate.relax import relax_metal_cluster_with_adsorbate
+    from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+    from scgo.initialization.templates import (
+        generate_template_matches,
+        grow_template_via_facets,
+    )
+    from scgo.runner_api import run_go_campaign
+    from scgo.surface.layers import slab_exposed_top_layer_indices
+    from scgo.surface.partition import prepare_slab_search_surface_config
+    from scgo.surface.presets import make_n_doped_graphite_surface_config
+    from scgo.system_types import AdsorbateDefinition
+
+    # 1. Partial upper terrace triggers unoccluded-atom exposure on stepped slab.
+    slab_full = fcc111("Pt", size=(4, 4, 3), vacuum=8.0, orthogonal=True)
+    z_max = float(slab_full.positions[:, 2].max())
+    x_mid = float(np.median(slab_full.positions[:, 0]))
+    remove = [
+        i
+        for i, pos in enumerate(slab_full.positions)
+        if pos[2] > z_max - 0.3 and pos[0] < x_mid
+    ]
+    terrace = slab_full.copy()
+    del terrace[remove]
+    exposed = slab_exposed_top_layer_indices(terrace, axis=2)
+    assert len(exposed) > int(
+        np.sum(terrace.positions[:, 2] > terrace.positions[:, 2].max() - 0.3)
+    )
+
+    # 2. Slab reorder remaps slab.info["dopant_atom_indices"].
+    nd_cfg = make_n_doped_graphite_surface_config(
+        slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
+    )
+    reordered_cfg, _ = prepare_slab_search_surface_config(nd_cfg)
+    dop_idxs = reordered_cfg.slab.info.get("dopant_atom_indices")
+    assert dop_idxs is not None
+    syms = reordered_cfg.slab.get_chemical_symbols()
+    assert all(syms[int(i)] == "N" for i in dop_idxs)
+
+    # 3. _FragmentMutation validates adsorption_height_min/max up front.
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    with pytest.raises(SCGOValidationError, match="height_max"):
+        FragmentRepositionMutation(
+            blmin=build_blmin_from_zs([1, 8, 78], ratio=0.6),
+            n_top=5,
+            system_type="surface_cluster_adsorbate",
+            adsorbate_definition=ads_def,
+            adsorption_height_min=3.0,
+            adsorption_height_max=2.0,
+            rng=np.random.default_rng(0),
+        )
+
+    # 4. BreathingMutation drags attached positive-tag adsorbates on core-subset breathing.
+    pt3oh = Atoms(
+        "Pt3OH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.1],
+            [1.3, 0.75, 3.07],
+        ],
+        cell=[16.0, 16.0, 16.0],
+        pbc=False,
+        tags=[0, 0, 0, 1, 1],
+    )
+    bm = BreathingMutation(
+        build_blmin_from_zs([1, 8, 78], ratio=0.6),
+        n_top=5,
+        system_type="gas_cluster_adsorbate",
+        target_tags=[0],
+        rng=np.random.default_rng(2),
+    )
+    bchild = bm.mutate(pt3oh)
+    assert bchild is not None
+    assert bchild.get_distance(3, 4) == pytest.approx(0.97, abs=1e-6)
+    assert not np.allclose(bchild.positions[3], pt3oh.positions[3])
+
+    # 5. Template <4-atom growth forwards min_distance_factor; include_near=False checks exact sizes.
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    grown = grow_template_via_facets(
+        pt2,
+        ["Pt", "Pt", "Pt"],
+        1.0,
+        16.0,
+        np.random.default_rng(0),
+        min_distance_factor=0.7,
+    )
+    assert grown is not None and len(grown) == 3
+    exact_6 = generate_template_matches(
+        ["Pt"] * 6,
+        6,
+        rng=np.random.default_rng(0),
+        include_exact=True,
+        include_near=False,
+    )
+    poly_types = {
+        str(a.info.get("template_type"))
+        for a in exact_6
+        if not str(a.info.get("template_type", "")).startswith("symmetry:")
+    }
+    assert poly_types == {"octahedron"}
+
+    # 6. run_go_campaign rejects invalid go_target_mode up front before trials.
+    with pytest.raises(SCGOValidationError, match="go_target_mode"):
+        run_go_campaign(
+            [["Pt", "Pt"]],
+            params={"go_target_mode": "adsorbate_repositioning"},
+            system_type="gas_cluster",
+            output_dir=str(tmp_path / "bad_target"),
+            verbosity=0,
+        )
+
+    # 7. 2D slab in relax_metal_cluster_with_adsorbate handles periodic slab cleanly.
+    slab2d = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.97]])
+    relaxed_slab, _ = relax_metal_cluster_with_adsorbate(
+        slab2d,
+        EMT(),
+        oh,
+        config=ClusterAdsorbateConfig(validate_combined_structure=False),
+        steps=1,
+        rng=np.random.default_rng(0),
+    )
+    assert len(relaxed_slab) == len(slab2d) + 2
+
+
+def test_pre_v1_audit_regressions_ts_neb_and_torchsim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fast regressions for neb_surface_cell_remap=False, polish force_tol, TorchSim tangent & finalize."""
+    from ase.build import fcc111
+
+    from scgo.ts_search.neb_alignment import (
+        align_and_polish_frozen_core_pair,
+        align_product_for_neb,
+    )
+    from scgo.ts_search.parallel_neb import run_parallel_neb_search
+    from scgo.ts_search.transition_state import find_transition_state
+    from scgo.utils.ts_runner_kwargs import NebRunConfig, resolve_ts_neb_knobs
+
+    # 1. surface_cell_remap=False prevents lattice-vector remapping of bonded moieties; True enables it.
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    n_s = len(slab)
+    z0 = float(slab.positions[:, 2].max()) + 2.0
+    a = slab.copy() + Atoms("Pt2", positions=[[0.5, 0.5, z0], [3.0, 0.5, z0]])
+    cell_shift = np.asarray(slab.cell[0], dtype=float)
+    b = slab.copy() + Atoms(
+        "Pt2",
+        positions=[
+            [0.5 + cell_shift[0], 0.5 + cell_shift[1], z0],
+            [3.0 + cell_shift[0], 0.5 + cell_shift[1], z0],
+        ],
+    )
+    pos_remap, _ = align_product_for_neb(
+        a,
+        b.get_positions(),
+        n_slab=n_s,
+        surface_cell_remap=True,
+        allow_symmetry_copies=False,
+    )
+    pos_no_remap, _ = align_product_for_neb(
+        a,
+        b.get_positions(),
+        n_slab=n_s,
+        surface_cell_remap=False,
+        allow_symmetry_copies=False,
+    )
+    assert np.allclose(pos_remap[n_s:], a.positions[n_s:], atol=1e-6)
+    assert np.allclose(pos_no_remap[n_s:], b.positions[n_s:], atol=1e-6)
+
+    # 2. TorchSim NEB rejects non-default neb_tangent_method.
+    h2a = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]], cell=[10, 10, 10])
+    h2b = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.10, 0.0, 0.0]], cell=[10, 10, 10])
+    knobs = resolve_ts_neb_knobs("gas_cluster", {"neb_tangent_method": "aseneb"})
+    cfg = NebRunConfig.from_resolved_knobs(knobs, require_first_order_saddle=False)
+    with pytest.raises(SCGOValidationError, match="neb_tangent_method"):
+        run_parallel_neb_search(
+            [(0, 1)],
+            [(0.0, h2a), (0.0, h2b)],
+            neb_cfg=cfg,
+            run_dir=tmp_path / "pneb_bad_tangent",
+            rng=None,
+            relaxer=SimpleNamespace(),
+            verbosity=0,
+        )
+    with pytest.raises(SCGOValidationError, match="neb_tangent_method"):
+        find_transition_state(
+            h2a,
+            h2b,
+            calculator=None,
+            output_dir=str(tmp_path / "ts_bad_tangent"),
+            pair_id="0_1",
+            use_torchsim=True,
+            neb_tangent_method="aseneb",
+            relaxer=SimpleNamespace(),
+            verbosity=0,
+        )
+
+    # 3. align_and_polish_frozen_core_pair temporarily syncs relaxer.force_tol.
+    seen_tols: list[float] = []
+
+    class _TolSpyRelaxer:
+        force_tol = 0.05
+        preserve_frame = False
+
+        def relax_batch(
+            self, batch: list[Atoms], **_kw: Any
+        ) -> list[tuple[float, Atoms]]:
+            seen_tols.append(self.force_tol)
+            return [(-1.0, img.copy()) for img in batch]
+
+    spy = _TolSpyRelaxer()
+    r_core = Atoms(
+        "Pt2OH",
+        positions=[[0, 0, 0], [2.5, 0, 0], [1.2, 0, 2.0], [1.2, 0, 2.97]],
+        cell=[12, 12, 12],
+    )
+    p_core = r_core.copy()
+    p_core.positions[0, 0] += 0.05
+    p_core.positions[2:, 0] += 0.3
+    stub_cfg: Any = SimpleNamespace(
+        freeze_core_geometry=True,
+        n_core_mobile=2,
+        n_adsorbate_mobile=2,
+        adsorbate_fragment_lengths=[2],
+        n_slab=0,
+        neb_surface_cell_remap=False,
+        neb_surface_max_lattice_shift=0,
+        neb_fmax=0.4,
+    )
+    align_and_polish_frozen_core_pair(r_core, p_core, stub_cfg, relaxer=spy)
+    assert seen_tols and seen_tols[0] == pytest.approx(0.4)
+    assert spy.force_tol == pytest.approx(0.05)
+
+    # 4. TorchSim finalize_atoms clears stale forces when forces=None; build_torchsim_relaxer does not pin max_atoms_to_try.
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.calculators import torchsim_helpers as tsh
+    from scgo.calculators.torchsim_params import _finalize_torchsim_atoms
+
+    stale = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    stale.arrays["forces"] = np.ones((2, 3))
+    stale.calc = SinglePointCalculator(stale, energy=-2.0, forces=np.ones((2, 3)))
+    finalized = _finalize_torchsim_atoms(stale, stale.copy(), -1.5, forces=None)
+    assert "forces" not in finalized.arrays
+    assert finalized.calc is not None and "forces" not in finalized.calc.results
+    assert finalized.get_potential_energy() == pytest.approx(-1.5)
+
+    from scgo.utils import torchsim_policy as tsp
+
+    dummy_m = SimpleNamespace(
+        device=torch.device("cpu"), dtype=torch.float64, compute_stress=False
+    )
+    captured_init: dict[str, Any] = {}
+    monkeypatch.setattr(tsp, "is_mace_like_calculator", lambda _c: True)
+    monkeypatch.setattr(tsp, "is_uma_like_calculator", lambda _c: False)
+    monkeypatch.setattr(tsp, "is_upet_like_calculator", lambda _c: False)
+    monkeypatch.setattr(
+        "scgo.calculators.mace_helpers.try_extract_torchsim_model_from_mace_calculator",
+        lambda _c: dummy_m,
+    )
+    monkeypatch.setattr(
+        tsh, "TorchSimBatchRelaxer", lambda **kw: captured_init.update(kw) or kw
+    )
+    tsh.build_torchsim_relaxer(
+        SimpleNamespace(model_name="mace_mp_small", dispersion_xc=None),
+        fmax=0.05,
+        max_steps=10,
+        expected_max_atoms=12,
+        torchsim_params={"autobatcher": True},
+    )
+    assert "max_atoms_to_try" not in captured_init.get("autobatcher_kwargs", {})
+    assert captured_init.get("expected_max_atoms") == 12
+    monkeypatch.undo()
+    from scgo.symmetry.constraints import PointGroupProjection
+
+    monkeypatch.setattr(
+        "scgo.utils.mlip_extras.ensure_torchsim_version", lambda *_a, **_k: None
+    )
+    rel_pg = tsh.TorchSimBatchRelaxer(
+        model=dummy_m, device="cpu", target_point_group="   "
+    )
+    td_atoms = Atoms(
+        "Pt4",
+        positions=[[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]],
+    )
+    td_atoms.set_constraint(PointGroupProjection(td_atoms, "Td"))
+    with pytest.raises(SCGOValidationError, match="PointGroupProjection"):
+        rel_pg._prepare_batch_atoms([td_atoms])

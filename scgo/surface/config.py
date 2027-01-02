@@ -34,6 +34,7 @@ from scgo.utils.validation import (
     validate_in_range,
     validate_int_bounds,
     validate_positive,
+    validate_safe_path_segment,
     validate_surface_normal_axis,
 )
 
@@ -73,9 +74,7 @@ _VALID_INIT_MODES: frozenset[str] = frozenset(
 
 def _validate_surface_name(name: str) -> str:
     """Return a filesystem-safe surface path-key segment."""
-    cleaned = str(name).strip()
-    if not cleaned:
-        raise SCGOValidationError("surface name must be a non-empty string")
+    cleaned = validate_safe_path_segment(str(name).strip(), label="surface name")
     if not _SURFACE_NAME_RE.fullmatch(cleaned):
         raise SCGOValidationError(
             f"surface name must be alphanumeric with optional '_' / '-' (got {name!r})"

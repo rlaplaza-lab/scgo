@@ -41,7 +41,7 @@ from scgo.calculators.torchsim_models import is_model_sequence
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
-    ensure_mace_uma_not_both_installed,
+    ensure_single_mlip_stack_installed,
     missing_mlip_extra_msg,
     suppress_torch_force_no_weights_only_load_env,
 )
@@ -184,7 +184,7 @@ class MACE(InnerDelegatingCalculator):
             kwargs: Additional keyword arguments passed to the base ASE
                 Calculator class.
         """
-        ensure_mace_uma_not_both_installed()
+        ensure_single_mlip_stack_installed()
         mace_mp_fn = _resolve_mace_mp()
         self.dispersion_xc = resolve_mace_dispersion_xc(model_name, dispersion_xc)
         selected_device = resolve_torch_device(

@@ -329,8 +329,10 @@ def test_adaptive_layer_cluster_threshold_auto_handles_rumpled_slab() -> None:
 def test_surface_and_cluster_adsorbate_guards_and_helpers() -> None:
     """Cover prepare_atoms_for_local_relax surface_config=None guard, retry budget clamp, slab_layers=1, and deposit policy."""
     from scgo.cluster_adsorbate.hierarchical import _fixed_core_retry_budget
-    from scgo.cluster_adsorbate.sites import count_site_candidates
-    from scgo.surface.deposition import outward_slab_site_candidates
+    from scgo.cluster_adsorbate.sites import (
+        count_site_candidates,
+        outward_slab_site_candidates,
+    )
     from scgo.surface.presets import make_graphite_surface_config
     from scgo.surface.validation import _effective_deposit_validation_policy
     from scgo.system_types import StructureValidationPolicy

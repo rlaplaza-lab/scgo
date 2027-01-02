@@ -940,15 +940,15 @@ class PureInteratomicDistanceComparator:
             )
 
         if self.blocks is not None:
-            return self.__compare_block_structure__(a1, a2)
-        return self.__compare_structure__(a1, a2)
+            return self._compare_block_structure(a1, a2)
+        return self._compare_structure(a1, a2)
 
-    def __compare_block_structure__(self, a1: Atoms, a2: Atoms) -> tuple[float, float]:
+    def _compare_block_structure(self, a1: Atoms, a2: Atoms) -> tuple[float, float]:
         """Block-aware structural comparison.
 
         Each intra-block unit ``("intra", bi, z1, z2)`` contributes its
         normalized cumulative difference scaled by its pair share
-        ``len(c1) / total_pairs_in_block`` (matching :meth:`__compare_structure__`
+        ``len(c1) / total_pairs_in_block`` (matching :meth:`_compare_structure`
         restricted to the block) times the role weight. Each cross-block unit
         carries an effective weight ``cross_weight * sqrt(w_i * w_j)`` of its
         endpoint role weights, so a block with weight ``0`` is fully excluded —
@@ -1011,7 +1011,7 @@ class PureInteratomicDistanceComparator:
 
         return (total_cum_diff, max_diff)
 
-    def __compare_structure__(self, a1: Atoms, a2: Atoms) -> tuple[float, float]:
+    def _compare_structure(self, a1: Atoms, a2: Atoms) -> tuple[float, float]:
         """Private method to perform the core structural comparison.
 
         Uses an absolute ``[index_start, index_stop)`` window when set, otherwise

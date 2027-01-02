@@ -714,6 +714,8 @@ def _generate_batch_positions_on_convex_hull(
             )
             base_steps.append((positions[v_idx], v_step))
         limit = n_candidates if n_candidates > 0 else 4
+        if max_valid is not None:
+            limit = min(limit, max_valid)
         out: list[np.ndarray] = []
         for base, step_dist in base_steps:
             for sign in (1.0, -1.0):

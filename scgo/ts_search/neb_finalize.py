@@ -46,11 +46,9 @@ from scgo.ts_search.neb_interpolation import (
 )
 from scgo.ts_search.neb_surface import (
     _central_band_tangent,
-    _mobile_hessian_indices,
     _requires_surface_pbc_alignment,
     classify_band,
     constrained_vibrational_spectrum,
-    finite_difference_hessian,
 )
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
@@ -61,6 +59,14 @@ from scgo.utils.ts_runner_kwargs import (
     NebRunConfig,
 )
 from scgo.utils.validation import extract_fixbondlengths_pairs
+from scgo.utils.vibrations import (
+    eval_raw_fd_forces,
+    finite_difference_hessian,
+    try_analytical_hessian,
+)
+from scgo.utils.vibrations import (
+    mobile_hessian_indices as _mobile_hessian_indices,
+)
 
 if TYPE_CHECKING:
     from scgo.calculators.torchsim_neb import NebBandRelaxOutput
@@ -103,42 +109,18 @@ def _make_neb_hessian_evaluators(
     def _force_fn(displaced: list[Atoms]) -> list[np.ndarray]:
         if relaxer is not None:
             return _forces_from_relaxer(relaxer, displaced)
-        out: list[np.ndarray] = []
-        for img in displaced:
-            prev_calc = img.calc
-            try:
-                img.calc = calculator
-                out.append(
-                    np.asarray(img.get_forces(apply_constraint=False), dtype=float)
-                )
-            finally:
-                img.calc = prev_calc
-        return out
+        if calculator is None:
+            raise SCGOValidationError(
+                "Calculator is required for finite-difference TS Hessian when relaxer is None."
+            )
+        return eval_raw_fd_forces(calculator, displaced)
 
     def _hessian_fn(ts_img: Atoms) -> np.ndarray | None:
-        get_h = getattr(
-            relaxer if relaxer is not None else calculator, "get_hessian", None
+        return try_analytical_hessian(
+            ts_img,
+            relaxer if relaxer is not None else calculator,
+            warning_label="Analytical TS Hessian",
         )
-        if not callable(get_h):
-            return None
-        raw = get_h(ts_img)
-        if raw is None:
-            return None
-        arr = np.asarray(raw, dtype=float)
-        if (
-            arr.ndim == 4
-            and arr.shape[1] == 3
-            and arr.shape[3] == 3
-            and arr.shape[0] == arr.shape[2]
-        ):
-            n_h = int(arr.shape[0])
-            arr = arr.reshape(3 * n_h, 3 * n_h)
-        if not np.all(np.isfinite(arr)):
-            logger.warning(
-                "Analytical TS Hessian contains non-finite entries; falling back to finite differences."
-            )
-            return None
-        return arr
 
     return _force_fn, _hessian_fn
 

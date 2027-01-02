@@ -28,7 +28,7 @@ from scgo.database.connection import (
     store_connection_pragma_cfg,
 )
 from scgo.database.constants import (
-    DEFAULT_DB_MANAGER_CACHE_TTL_S,
+    DEFAULT_REF_STRUCTS_CACHE_TTL_S,
     DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
     DEFAULT_SQLITE_CACHE_SIZE_MB,
     DEFAULT_STREAM_CHUNK_SIZE,
@@ -815,16 +815,19 @@ def load_reference_structures_cached(
     *,
     composition: list[str] | None = None,
     max_structures: int = DEFAULT_DIVERSITY_MAX_REFERENCES,
-    cache_ttl_seconds: float = DEFAULT_DB_MANAGER_CACHE_TTL_S,
+    cache_ttl_seconds: float = DEFAULT_REF_STRUCTS_CACHE_TTL_S,
     force_reload: bool = False,
 ) -> list[Atoms]:
     """Load reference structures with file-fingerprint + TTL caching in ``get_global_cache()``."""
     from scgo.utils.cache import get_global_cache
     from scgo.utils.helpers import get_cluster_formula
 
+    max_structures_i = validate_int_bounds("max_structures", max_structures, min_val=0)
+    if max_structures_i == 0:
+        return []
     root = Path(base_dir)
     formula = get_cluster_formula(composition) if composition is not None else None
-    cache_key = f"{root.resolve()}:{db_glob_pattern!r}:{formula!r}:{max_structures}"
+    cache_key = f"{root.resolve()}:{db_glob_pattern!r}:{formula!r}:{max_structures_i}"
     matched_paths = discover_db_files(
         root,
         pattern=db_glob_pattern,

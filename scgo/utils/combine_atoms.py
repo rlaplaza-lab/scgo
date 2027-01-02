@@ -8,6 +8,8 @@ import numpy as np
 from ase import Atoms
 
 __all__ = [
+    "STALE_DB_KVP_KEYS",
+    "STALE_FINAL_KVP_KEYS",
     "concatenate_inherit_cell_pbc",
     "copy_atoms",
     "detach_atoms_info",
@@ -15,22 +17,39 @@ __all__ = [
     "slab_surface_extreme",
 ]
 
+STALE_FINAL_KVP_KEYS: tuple[str, ...] = (
+    "final_unique_minimum",
+    "final_rank",
+    "final_written",
+)
 
 _STALE_CONCAT_KVP_KEYS: frozenset[str] = frozenset(
     {
+        *STALE_FINAL_KVP_KEYS,
         "raw_score",
         "potential_energy",
         "final_id",
         "relaxed",
-        "final_unique_minimum",
-        "final_rank",
-        "final_written",
         "systems_row_id",
         "fitness",
         "fitness_strategy",
         "final_fmax",
         "relax_converged",
         "relaxation_steps",
+    }
+)
+
+STALE_DB_KVP_KEYS: frozenset[str] = _STALE_CONCAT_KVP_KEYS | frozenset(
+    {
+        "queued",
+        "gaid",
+        "origin",
+        "generation",
+        "ga_eligible",
+        "ga_ineligible_reason",
+        "non_finite_energy",
+        "mutation_operator",
+        "extinct",
     }
 )
 

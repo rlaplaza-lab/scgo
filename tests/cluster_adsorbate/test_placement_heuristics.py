@@ -261,8 +261,10 @@ def test_balanced_site_sampling_on_fcc111_fcc110_fcc211_and_alloy_slab() -> None
     """Site-type-first placement balances top/bridge/hollow across facets and alloy sites."""
     from ase.build import fcc110, fcc111, fcc211
 
-    from scgo.cluster_adsorbate.sites import planar_layer_site_candidates
-    from scgo.surface.deposition import slab_surface_layer
+    from scgo.cluster_adsorbate.sites import (
+        planar_layer_site_candidates,
+        slab_surface_layer,
+    )
     from scgo.utils.geometry_math import pairwise_distances
     from scgo.utils.site_counts import record_site_type
 

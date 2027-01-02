@@ -35,7 +35,7 @@ MAX_REASONABLE_CELL_SIDE = 1000.0  # Maximum reasonable cell side (Å)
 BOLTZMANN_TEMPERATURE_MIN = 0.05
 BOLTZMANN_TEMPERATURE_MAX = 0.5
 ENERGY_SPREAD_TOLERANCE = 1e-6  # Tolerance for energy spread comparison
-ENERGY_SPREAD_DIVISOR = 10.0  # Divisor for adaptive temperature calculation
+ENERGY_SPREAD_DIVISOR = 5.0  # Divisor for adaptive IQR/Q75 temperature calculation
 
 # Convex hull and geometry
 CONVEX_HULL_PERTURBATION_SCALE = 0.1

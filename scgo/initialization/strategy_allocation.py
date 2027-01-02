@@ -126,33 +126,6 @@ def _max_template_slots(n_structures: int, n_templates: int) -> int:
     return min(n_templates, n_structures - _non_template_reserve(n_structures))
 
 
-def _calculate_target_allocations(
-    n_templates: int,
-    n_seed_combinations: int,
-    n_structures: int,
-    n_exact: int = 0,
-) -> dict[str, int]:
-    """Calculate integer target counts for each strategy based on logarithmic scaling."""
-    w = _strategy_log_weights(n_templates, n_seed_combinations, n_exact)
-    return {
-        "template": min(
-            int(n_structures * w["template"]),
-            n_structures,
-            _max_template_slots(n_structures, n_templates),
-        )
-        if n_templates > 0
-        else 0,
-        "seed": min(
-            int(n_structures * w["seed"]), 2 * n_seed_combinations, n_structures
-        )
-        if n_seed_combinations > 0
-        else 0,
-        "exact": min(int(n_structures * w["exact"]), 2 * n_exact, n_structures)
-        if n_exact > 0
-        else 0,
-    }
-
-
 def _apportion_bounded_targets(
     desired: dict[str, float],
     floors: dict[str, int],
@@ -212,7 +185,6 @@ def _strategy_log_weights(
 
 
 def _apply_guarantees(
-    targets: dict[str, int],
     n_templates: int,
     n_seed_combinations: int,
     n_structures: int,
@@ -250,23 +222,8 @@ def _apply_guarantees(
 
     weights = _strategy_log_weights(n_templates, n_seed_combinations, n_exact)
     desired = {
-        "template": float(
-            max(
-                targets.get("template", 0),
-                n_structures * weights["template"],
-                floors["template"],
-            )
-        ),
-        "seed": float(
-            max(targets.get("seed", 0), n_structures * weights["seed"], floors["seed"])
-        ),
-        "exact": float(
-            max(
-                targets.get("exact", 0),
-                n_structures * weights["exact"],
-                floors["exact"],
-            )
-        ),
+        k: float(max(n_structures * weights[k], floors[k]))
+        for k in ("template", "seed", "exact")
     }
     return _apportion_bounded_targets(desired, floors, caps, structured_budget)
 
@@ -392,11 +349,8 @@ def _allocate_initialization_strategies(
             n_unique_elements=n_unique_elements,
         )
     else:
-        targets = _calculate_target_allocations(
-            n_templates, n_seed_combinations, n_structures, n_exact
-        )
         targets = _apply_guarantees(
-            targets, n_templates, n_seed_combinations, n_structures, n_exact
+            n_templates, n_seed_combinations, n_structures, n_exact
         )
         allocations = _generate_allocations_list(
             targets,

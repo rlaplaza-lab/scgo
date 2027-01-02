@@ -364,6 +364,46 @@ def _write_core_positions(
     return out
 
 
+def _write_core_and_drag_adsorbates(
+    parent: Atoms,
+    start: int,
+    end: int,
+    new_core_pos: np.ndarray,
+    *,
+    n_slab: int,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> Atoms:
+    """Write ``new_core_pos`` into ``parent[start:end]`` and drag attached adsorbates."""
+    child_atoms = _write_core_positions(parent, start, end, new_core_pos)
+    if adsorbate_definition is not None and end < len(child_atoms):
+        from scgo.ase_ga_patches.mutations._geometry import (
+            drag_attached_adsorbate_fragments,
+        )
+        from scgo.utils.geometry_math import in_plane_pbc_mask
+
+        orig_mob = parent.get_positions()[n_slab:]
+        new_mob = child_atoms.get_positions()[n_slab:].copy()
+        core_mask = np.zeros(len(new_mob), dtype=bool)
+        core_mask[: end - n_slab] = True
+        use_mic = n_slab > 0 and bool(np.any(child_atoms.pbc))
+        eff_pbc = (
+            in_plane_pbc_mask(child_atoms.cell, child_atoms.pbc, surface_normal_axis=2)
+            if use_mic
+            else np.zeros(3, dtype=bool)
+        )
+        drag_attached_adsorbate_fragments(
+            orig_mob,
+            new_mob,
+            parent.get_tags()[n_slab:],
+            core_mask,
+            cell=child_atoms.cell if use_mic else None,
+            pbc=eff_pbc,
+            use_mic=bool(use_mic and np.any(eff_pbc)),
+        )
+        child_atoms.positions[n_slab:] = new_mob
+    return child_atoms
+
+
 def displace_core_representatives_along_free_axes(
     atoms: Atoms,
     rng: Generator,
@@ -463,7 +503,14 @@ def displace_core_representatives_along_free_axes(
             raise SCGOValidationError(
                 f"Reconstructed core size {full.shape[0]} != {core_pos.shape[0]}."
             )
-        return _write_core_positions(atoms, start, end, full)
+        return _write_core_and_drag_adsorbates(
+            atoms,
+            start,
+            end,
+            full,
+            n_slab=n_slab,
+            adsorbate_definition=adsorbate_definition,
+        )
     except SCGOValidationError as exc:
         logger.debug(
             "Representative displacement rejected for %s: %s", point_group, exc
@@ -1068,7 +1115,14 @@ def blend_core_representatives(
             logger.debug("Symmetric blend reconstruct failed: %s", exc)
             return None
         return symmetrize_or_tag_core(
-            _write_core_positions(parent_a, pair.start_a, pair.end_a, full),
+            _write_core_and_drag_adsorbates(
+                parent_a,
+                pair.start_a,
+                pair.end_a,
+                full,
+                n_slab=n_slab,
+                adsorbate_definition=adsorbate_definition,
+            ),
             point_group=pg,
             n_slab=n_slab,
             n_core=n_core,

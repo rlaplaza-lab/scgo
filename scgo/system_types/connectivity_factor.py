@@ -15,7 +15,6 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from numbers import Real
-from types import MappingProxyType
 from typing import Any, Literal, TypeAlias
 
 import numpy as np
@@ -142,14 +141,6 @@ class NormalizedConnectivityFactor:
         if has_pair:
             return "pair"
         return "element"
-
-    @property
-    def element_factors(self) -> Mapping[str, float]:
-        return MappingProxyType(self._element_dict)
-
-    @property
-    def pair_factors(self) -> Mapping[PairKey, float]:
-        return MappingProxyType(self._pair_dict)
 
 
 def _parse_pair_key(key: object) -> PairKey | None:

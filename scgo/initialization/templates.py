@@ -501,8 +501,7 @@ def grow_template_via_facets(
         rng: Random number generator.
         min_distance_factor: Factor for minimum distance checks.
         connectivity_factor: Factor for connectivity threshold.
-        template_name: Optional name of template type (e.g., "cuboctahedron").
-                       Used to enable smart facet filtering for specific templates.
+        template_name: Optional template label for debug logging.
 
     Returns:
         Grown Atoms with target composition, or None on failure.
@@ -537,6 +536,7 @@ def grow_template_via_facets(
             rng=rng,
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
+            blmin_ratio=None,
         )
 
     current = base
@@ -579,20 +579,21 @@ def grow_template_via_facets(
         current.extend(Atoms(symbols=[lead_symbol] * placed_count, positions=accepted))
         to_add = to_add[placed_count:]
 
-        is_valid, err = validate_cluster_structure(
-            current,
-            min_distance_factor,
-            connectivity_factor,
-            check_connectivity=should_check_connectivity(current),
-        )
-        if not is_valid:
-            logger.debug(
-                "grow_template_via_facets: validation failed after placing %s atoms, n_atoms=%s, error: %s",
-                placed_count,
-                len(current),
-                err,
+        if not cf.is_global():
+            is_valid, err = validate_cluster_structure(
+                current,
+                min_distance_factor,
+                connectivity_factor,
+                check_connectivity=should_check_connectivity(current),
             )
-            return None
+            if not is_valid:
+                logger.debug(
+                    "grow_template_via_facets: validation failed after placing %s atoms, n_atoms=%s, error: %s",
+                    placed_count,
+                    len(current),
+                    err,
+                )
+                return None
 
     _set_cubic_cell_and_center(current, cell_side)
 
@@ -1785,7 +1786,12 @@ def generate_template_matches(
     _template_errors = (ValueError, SCGOValidationError)
 
     if include_exact and is_exact_match:
-        valid_types = _probe_valid_types(n_atoms)
+        valid_types = [
+            t
+            for t in _probe_valid_types(n_atoms)
+            if (spec := _TEMPLATE_SPECS.get(t)) is not None
+            and spec.is_exact_size(n_atoms)
+        ]
         is_multi_element = len(set(target_symbols)) > 1
         homotop_modes = ("janus", "inverted", "random")
         for t_idx, template_type in enumerate(valid_types):

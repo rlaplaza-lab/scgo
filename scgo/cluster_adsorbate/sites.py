@@ -11,10 +11,14 @@ from ase import Atoms
 from ase.data import atomic_numbers as _symbol_to_z
 from scipy.spatial import Delaunay, QhullError, Voronoi, cKDTree
 
-from scgo.constants import DEFAULT_SYMMETRY_TOL
+from scgo.constants import DEFAULT_SYMMETRY_TOL, orbit_off_manifold_threshold
 from scgo.initialization.atomic_radii import covalent_radii_array
-from scgo.initialization.geometry_helpers import resolve_cluster_extent
+from scgo.initialization.geometry_helpers import (
+    is_cluster_connected,
+    resolve_cluster_extent,
+)
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+from scgo.surface.layers import slab_exposed_top_layer_indices
 from scgo.symmetry._frames import fit_world_frame
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
@@ -31,6 +35,7 @@ from scgo.utils.geometry_math import (
     get_reduced_2d_cell,
     normalize_or,
     perpendicular_unit,
+    unwrap_connected_pbc,
     wrap_fractional_coords,
 )
 from scgo.utils.logging import get_logger
@@ -210,8 +215,9 @@ def dedupe_sites_by_point_group_orbits(
         return sites
     ops, center, q_mat = mapped
     ops_arr = np.asarray(ops, dtype=np.float64)  # (|G|, 3, 3)
-    match_tol_sq = (float(tol) * 10.0) ** 2
-    normal_tol_sq = min(float(tol) * 10.0, 0.2) ** 2
+    match_tol = orbit_off_manifold_threshold(float(tol))
+    match_tol_sq = match_tol * match_tol
+    normal_tol_sq = min(match_tol, 0.2) ** 2
 
     out = empty_site_candidates()
     for site_type, candidates in sites.items():
@@ -942,3 +948,125 @@ def count_site_candidates(
 ) -> int:
     """Return total number of vertex/edge/facet candidates."""
     return sum(len(entries) for entries in sites.values())
+
+
+_EXPOSED_CORE_NORMAL_MIN = -0.55
+_EXPOSED_CORE_NORMAL_LIFT = 0.15
+
+
+def slab_surface_layer(
+    slab: Atoms,
+    axis: int,
+    *,
+    layer_cluster_threshold_ang: float | str | None = "auto",
+) -> Atoms:
+    """Return atoms in the exposed top layer of ``slab`` along ``axis``."""
+    if len(slab) == 0:
+        return slab.copy()
+    return slab[
+        slab_exposed_top_layer_indices(
+            slab, axis, threshold=layer_cluster_threshold_ang
+        )
+    ]
+
+
+def outward_slab_site_candidates(
+    site_core: Atoms,
+    axis: int,
+    *,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+) -> dict[SiteType, list[SurfaceSiteCandidate]]:
+    """Outward adsorption sites of a slab top-layer slice."""
+    if atoms_has_periodic_cell(site_core):
+        return get_or_compute_planar_layer_site_candidates(
+            site_core,
+            surface_normal_axis=axis,
+            connectivity_factor=connectivity_factor,
+        )
+    sites = get_or_compute_surface_site_candidates(site_core)
+    if count_site_candidates(sites) > 0:
+        top_layer_z_min = float(np.min(site_core.get_positions()[:, axis]))
+        sites = filter_sites_to_outward(
+            sites, axis=axis, top_layer_z_min=top_layer_z_min
+        )
+    if count_site_candidates(sites) == 0:
+        sites = get_or_compute_planar_layer_site_candidates(
+            site_core,
+            surface_normal_axis=axis,
+            connectivity_factor=connectivity_factor,
+        )
+    return sites
+
+
+def unwrap_core_for_hull_sites(
+    core: Atoms,
+    *,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+) -> Atoms:
+    """Return a non-periodic copy of ``core`` unwrapped across PBC when actually split."""
+    finite_core = core.copy()
+    if (
+        len(finite_core) > 1
+        and atoms_has_periodic_cell(finite_core)
+        and not is_cluster_connected(finite_core, connectivity_factor, use_mic=False)
+    ):
+        syms = finite_core.get_chemical_symbols()
+        radii = covalent_radii_array(syms)
+        cf = normalize_connectivity_factor(connectivity_factor)
+        max_edges = bond_threshold_matrix(radii, syms, cf)
+        unwrapped = unwrap_connected_pbc(
+            finite_core.get_positions(),
+            finite_core.cell,
+            finite_core.get_pbc(),
+            max_edge_matrix=max_edges,
+        )
+        finite_core.set_positions(unwrapped, apply_constraint=False)
+    finite_core.set_pbc(False)
+    return finite_core
+
+
+def exposed_deposited_core_sites(
+    core_in_cell: Atoms,
+    axis: int,
+    *,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+) -> dict[SiteType, list[SurfaceSiteCandidate]]:
+    """Core adsorption sites excluding slab-occluded downward normals."""
+    finite_core = (
+        core_in_cell
+        if not atoms_has_periodic_cell(core_in_cell)
+        else unwrap_core_for_hull_sites(
+            core_in_cell, connectivity_factor=connectivity_factor
+        )
+    )
+    raw = get_or_compute_surface_site_candidates(finite_core)
+    if count_site_candidates(raw) == 0:
+        return raw
+    filtered = empty_site_candidates()
+    for st, entries in raw.items():
+        kept: list[SurfaceSiteCandidate] = []
+        for cand in entries:
+            nz = float(cand.normal[axis])
+            if nz < _EXPOSED_CORE_NORMAL_MIN:
+                continue
+            if nz < _EXPOSED_CORE_NORMAL_LIFT:
+                n_vec = np.array(cand.normal, dtype=float, copy=True)
+                n_vec[axis] = _EXPOSED_CORE_NORMAL_LIFT
+                n_norm = float(np.linalg.norm(n_vec))
+                if n_norm > 1e-12:
+                    n_vec /= n_norm
+                kept.append(
+                    SurfaceSiteCandidate(
+                        site_type=cand.site_type,
+                        anchor=cand.anchor.copy(),
+                        normal=n_vec,
+                        site_index=cand.site_index,
+                    )
+                )
+            else:
+                kept.append(cand)
+        filtered[st] = kept
+    return filtered

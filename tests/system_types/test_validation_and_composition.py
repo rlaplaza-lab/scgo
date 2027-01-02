@@ -10,13 +10,11 @@ from ase import Atoms
 from scgo.exceptions import SCGOValidationError
 from scgo.runner_api import select_scgo_minima_algorithm as runner_select_algorithm
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.deposition import slab_surface_extreme
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import (
     SYSTEM_TYPE_POLICIES,
     AdsorbateDefinition,
     StructureValidationPolicy,
-    _validate_adsorbate_tag_partition,
     get_system_policy,
     resolve_adsorbate_fragments,
     resolve_adsorbate_run_composition,
@@ -26,7 +24,8 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.system_types.policy import normalize_cluster_adsorbate_target_mode
-from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
+from scgo.system_types.validation import _validate_adsorbate_tag_partition
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc, slab_surface_extreme
 from tests.helpers import build_pt111_slab, oh_template
 
 

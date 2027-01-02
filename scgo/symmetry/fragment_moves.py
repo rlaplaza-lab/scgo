@@ -38,6 +38,7 @@ from scgo.symmetry.policy import (
 )
 from scgo.symmetry.representatives import (
     _representative_orbits,
+    _write_core_and_drag_adsorbates,
     _write_core_positions,
     align_finite_au_analyses,
     symmetrize_or_tag_core,
@@ -394,46 +395,6 @@ def exchange_core_fragments(
         if accepted is not None:
             return accepted
     return None
-
-
-def _write_core_and_drag_adsorbates(
-    parent: Atoms,
-    start: int,
-    end: int,
-    new_core_pos: np.ndarray,
-    *,
-    n_slab: int,
-    adsorbate_definition: AdsorbateDefinition | None,
-) -> Atoms:
-    """Write ``new_core_pos`` into ``parent[start:end]`` and drag attached adsorbates."""
-    child_atoms = _write_core_positions(parent, start, end, new_core_pos)
-    if adsorbate_definition is not None and end < len(child_atoms):
-        from scgo.ase_ga_patches.mutations._geometry import (
-            drag_attached_adsorbate_fragments,
-        )
-        from scgo.utils.geometry_math import in_plane_pbc_mask
-
-        orig_mob = parent.get_positions()[n_slab:]
-        new_mob = child_atoms.get_positions()[n_slab:].copy()
-        core_mask = np.zeros(len(new_mob), dtype=bool)
-        core_mask[: end - n_slab] = True
-        use_mic = n_slab > 0 and bool(np.any(child_atoms.pbc))
-        eff_pbc = (
-            in_plane_pbc_mask(child_atoms.cell, child_atoms.pbc, surface_normal_axis=2)
-            if use_mic
-            else np.zeros(3, dtype=bool)
-        )
-        drag_attached_adsorbate_fragments(
-            orig_mob,
-            new_mob,
-            parent.get_tags()[n_slab:],
-            core_mask,
-            cell=child_atoms.cell if use_mic else None,
-            pbc=eff_pbc,
-            use_mic=bool(use_mic and np.any(eff_pbc)),
-        )
-        child_atoms.positions[n_slab:] = new_mob
-    return child_atoms
 
 
 def _site_freedom(

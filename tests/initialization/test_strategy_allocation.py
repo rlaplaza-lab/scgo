@@ -17,7 +17,6 @@ from numpy.random import Generator
 from scgo.initialization.strategy_allocation import (
     _allocate_initialization_strategies,
     _apportion_bounded_targets,
-    _calculate_target_allocations,
     _max_template_slots,
     _non_template_reserve,
 )
@@ -29,34 +28,6 @@ def _make_templates(n_templates: int) -> list[Atoms]:
         Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5 + 0.1 * i, 0.0, 0.0]])
         for i in range(n_templates)
     ]
-
-
-class TestTemplateTargetCap:
-    """Target counts must never exceed the number of available templates."""
-
-    def test_target_allocation_capped_by_n_templates(self) -> None:
-        """A large structure budget cannot request more templates than exist."""
-        targets = _calculate_target_allocations(
-            n_templates=5, n_seed_combinations=0, n_structures=100
-        )
-        assert targets["template"] == 5
-
-    def test_target_allocation_scales_below_cap(self) -> None:
-        """Small structure budgets are limited by _max_template_slots."""
-        targets = _calculate_target_allocations(
-            n_templates=5, n_seed_combinations=0, n_structures=2
-        )
-        assert targets["template"] <= _max_template_slots(2, 5) == 1
-
-    def test_target_allocation_respects_non_template_floor(self) -> None:
-        """Log targets leave room for the non-template reserve."""
-        n_templates = 24
-        n_structures = 36
-        targets = _calculate_target_allocations(
-            n_templates=n_templates, n_seed_combinations=0, n_structures=n_structures
-        )
-        assert targets["template"] <= _max_template_slots(n_structures, n_templates)
-        assert n_structures - targets["template"] >= _non_template_reserve(n_structures)
 
 
 class TestAllocateInitializationStrategies:
@@ -303,7 +274,6 @@ def test_apply_guarantees_subtracts_exact_floor_so_template_not_zeroed() -> None
     from scgo.initialization.strategy_allocation import _apply_guarantees
 
     alloc = _apply_guarantees(
-        targets={"template": 1, "seed": 1, "exact": 1},
         n_templates=3,
         n_seed_combinations=3,
         n_structures=4,

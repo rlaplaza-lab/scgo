@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import itertools
 import logging
-import weakref
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Self
 
@@ -48,7 +47,11 @@ else:
         _cumsum_with_zero = None
         _mask_constraint_indices = None
 
-from scgo.calculators.torch_device import as_torch_device, normalize_pbc_tensor
+from scgo.calculators.torch_device import (
+    _TensorVersionCache,
+    as_torch_device,
+    normalize_pbc_tensor,
+)
 from scgo.calculators.torchsim_autobatch import register_torchsim_warning_filters
 from scgo.constants import DEFAULT_SYMMETRY_TOL, orbit_off_manifold_threshold
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
@@ -77,53 +80,6 @@ _DEFAULT_SHAKE_MAXITER: int = 50
 _PCG_MIN_MAXITER: int = 50
 _PCG_RESIDUAL_CHECK_CADENCE: int = 4
 _SHAKE_PCG_TOL_FACTOR: float = 0.1
-
-
-def _try_weakref(obj: Any) -> weakref.ReferenceType[Any] | None:
-    try:
-        return weakref.ref(obj)
-    except TypeError:
-        return None
-
-
-class _TensorVersionCache:
-    """Single-slot cache keyed by metadata plus weakref identity checks on tensors."""
-
-    __slots__ = ("_key", "_refs", "_val", "_has_val")
-
-    def __init__(self) -> None:
-        self._key: tuple[Any, ...] | None = None
-        self._refs: tuple[weakref.ReferenceType[Any] | None, ...] = ()
-        self._val: Any = None
-        self._has_val: bool = False
-
-    def clear(self) -> None:
-        self._key = None
-        self._refs = ()
-        self._val = None
-        self._has_val = False
-
-    def get(self, key: tuple[Any, ...], objs: tuple[Any, ...]) -> tuple[bool, Any]:
-        if not self._has_val or self._key != key or len(self._refs) != len(objs):
-            return False, None
-        for ref, obj in zip(self._refs, objs, strict=True):
-            if obj is None:
-                if ref is not None:
-                    return False, None
-            elif ref is None or ref() is not obj:
-                return False, None
-        return True, self._val
-
-    def put(self, key: tuple[Any, ...], objs: tuple[Any, ...], val: Any) -> Any:
-        self._key = key
-        self._refs = tuple(_try_weakref(o) if o is not None else None for o in objs)
-        self._val = val
-        self._has_val = True
-        return val
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> _TensorVersionCache:
-        _ = memo
-        return _TensorVersionCache()
 
 
 def _empty_long(device: torch.device | None) -> torch.Tensor:
@@ -607,8 +563,8 @@ class TorchSimFixBondLengths(SystemConstraint):
 
         offsets = torch.tensor([-1.0, 0.0, 1.0], device=device, dtype=dtype)
         zero = torch.zeros(1, device=device, dtype=dtype)
-        axis_pbc = b_pbc.any(dim=0)
-        axis_grids = [offsets if bool(axis_pbc[k].item()) else zero for k in range(3)]
+        axis_pbc_flags = b_pbc.any(dim=0).tolist()
+        axis_grids = [offsets if axis_pbc_flags[k] else zero for k in range(3)]
         grid = torch.cartesian_prod(*axis_grids)
         shifts_m = grid.unsqueeze(0) * b_pbc.unsqueeze(1).to(dtype)
         cart_shifts = torch.bmm(shifts_m, b_cols.mT)
@@ -627,8 +583,9 @@ class TorchSimFixBondLengths(SystemConstraint):
         """MIC displacements from atom i to j for every constrained bond."""
         if mic_ctx is _UNSET:
             self._ensure_resolved(state)
-        i = self.pairs[:, 0]
-        j = self.pairs[:, 1]
+        pairs = self.pairs.to(device=positions.device)
+        i = pairs[:, 0]
+        j = pairs[:, 1]
         dr = positions[j] - positions[i]
         if dr.shape[0] == 0:
             return dr
@@ -782,8 +739,9 @@ class TorchSimFixBondLengths(SystemConstraint):
         if self.pairs.shape[0] == 0:
             return
         self._ensure_resolved(state)
-        i = self.pairs[:, 0]
-        j = self.pairs[:, 1]
+        pairs = self.pairs.to(device=new_positions.device)
+        i = pairs[:, 0]
+        j = pairs[:, 1]
         targets = self.bond_lengths.to(
             dtype=new_positions.dtype, device=new_positions.device
         )
@@ -831,8 +789,9 @@ class TorchSimFixBondLengths(SystemConstraint):
         if self.pairs.shape[0] == 0:
             return
         self._ensure_resolved(state)
-        i = self.pairs[:, 0]
-        j = self.pairs[:, 1]
+        pairs = self.pairs.to(device=forces.device)
+        i = pairs[:, 0]
+        j = pairs[:, 1]
         inv_mass, eff_tol, cg_maxiter = self._solver_setup(
             forces.shape[0],
             dtype=forces.dtype,

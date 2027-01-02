@@ -28,9 +28,9 @@ from scgo.initialization.initialization_config import (
 from scgo.metadata.atoms import get_tag
 from scgo.system_types import (
     AdsorbateDefinition,
-    build_adsorbate_definition_from_inputs,
     resolve_adsorbate_fragments,
 )
+from scgo.system_types.composition import build_adsorbate_definition_from_inputs
 from tests.helpers import oh_template
 
 _SITE_TYPE_VOCABULARY = {"vertex", "edge", "facet", "directional_fallback"}

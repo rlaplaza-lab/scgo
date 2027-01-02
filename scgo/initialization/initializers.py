@@ -88,9 +88,6 @@ from .strategy_allocation import (
     _get_template_type,
     _template_selection_probabilities,
 )
-from .strategy_allocation import (
-    _calculate_template_weight as _calculate_template_weight,
-)
 from .templates import generate_template_matches
 
 logger = get_logger(__name__)
@@ -202,7 +199,7 @@ def _boltzmann_sample_index(
         )
         temperature = float(
             np.clip(
-                eff_spread / max(2.0, 0.5 * ENERGY_SPREAD_DIVISOR),
+                eff_spread / ENERGY_SPREAD_DIVISOR,
                 BOLTZMANN_TEMPERATURE_MIN,
                 BOLTZMANN_TEMPERATURE_MAX,
             )
@@ -1681,7 +1678,6 @@ def plan_batch_initialization(
                 valid_seed_combinations = _find_valid_seed_combinations(
                     precomputed_candidates_by_formula, target_counts
                 )
-            exact_candidates = _filter_candidates_by_geometry(exact_candidates)
 
     discovery_templates: list[Atoms] | None = None
     n_exact = sum(len(cands) for cands in exact_candidates.values())

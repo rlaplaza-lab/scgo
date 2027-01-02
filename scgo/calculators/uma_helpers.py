@@ -25,7 +25,7 @@ from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
-    ensure_mace_uma_not_both_installed,
+    ensure_single_mlip_stack_installed,
     infer_model_name_from_calculator,
     missing_mlip_extra_msg,
 )
@@ -61,7 +61,7 @@ class UMA(InnerDelegatingCalculator):
         inference_settings: Any = "default",
         **kwargs: Any,
     ) -> None:
-        ensure_mace_uma_not_both_installed()
+        ensure_single_mlip_stack_installed()
         try:
             from fairchem.core import FAIRChemCalculator
         except ImportError as e:
@@ -209,16 +209,6 @@ def _borrowed_fairchem_model_cls(fairchem_cls: Any) -> type[Any]:
             if model_name:
                 self.model_name = model_name
             self.implemented_properties = ["energy", "forces"]
-            super_forward = getattr(fairchem_cls, "forward", None)
-            self._super_forward = (
-                super_forward
-                if (
-                    callable(super_forward)
-                    and super_forward is not ModelInterface.forward
-                    and super_forward is not torch.nn.Module.forward
-                )
-                else None
-            )
 
         def _cast_outputs(
             self,
@@ -240,12 +230,7 @@ def _borrowed_fairchem_model_cls(fairchem_cls: Any) -> type[Any]:
             return out
 
         def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
-            if self._super_forward is None:
-                raise SCGOConfigurationError(
-                    "FairChemModel does not define a usable forward() method "
-                    "(requires fairchem-core>=2.27.0)."
-                )
-            raw = self._super_forward(self, state, **kwargs)
+            raw = fairchem_cls.forward(self, state, **kwargs)
             return (
                 self._cast_outputs(raw, state.n_systems)
                 if isinstance(raw, dict)

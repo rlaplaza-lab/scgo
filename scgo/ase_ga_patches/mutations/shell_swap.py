@@ -69,7 +69,6 @@ class ShellSwapMutation(MutationOperator):
         ) = prepared
 
         positions = top.get_positions().copy()
-        numbers = top.get_atomic_numbers()
         cell = top.get_cell()
         pbc = top.get_pbc()
         ctx = _MutationContext.from_operator(self, slab, top)
@@ -172,10 +171,6 @@ class ShellSwapMutation(MutationOperator):
             accepted = _try_swap_with_local_relief(
                 ctx,
                 new_positions,
-                numbers,
-                cell,
-                pbc,
-                orig_tags,
                 left_indices,
                 right_indices,
                 can_local_relax=can_local_relax,

@@ -68,8 +68,6 @@ def _run_go_trials(
     output_dir: str | Path | None = None,
     calculator_for_global_optimization: Calculator | None = None,
     *,
-    fail_fast: bool = False,
-    _failed_keys: list[str] | None = None,
     _user_params: Mapping[str, Any] | None = None,
     _has_user_params: bool = False,
     _params_prepared: bool = False,

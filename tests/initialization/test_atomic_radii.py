@@ -20,7 +20,7 @@ from scgo.initialization.atomic_radii import (
     _get_blmin_distance,
     blmin_matrix,
     build_blmin_from_zs,
-    clear_steric_blmin_cache,
+    clear_atomic_radii_cache,
     get_covalent_radius,
     get_covalent_radius_by_z,
     get_vdw_radius,
@@ -182,7 +182,7 @@ class TestStericCacheSafety:
         blmin = {(78, 78): 2.0}
         blmin_matrix([78, 78], blmin)
         assert len(_STERIC_BLMIN_CACHE) == 1
-        clear_steric_blmin_cache()
+        clear_atomic_radii_cache()
         assert len(_STERIC_BLMIN_CACHE) == 0
 
     def test_concurrent_access_and_eviction_are_thread_safe(self) -> None:

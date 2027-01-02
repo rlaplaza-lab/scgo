@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from scgo.initialization.initializers import _calculate_template_weight
+from scgo.initialization.strategy_allocation import _calculate_template_weight
 from scgo.initialization.symmetry_templates import (
     generate_symmetry_template_for_group,
     generate_symmetry_template_matches,

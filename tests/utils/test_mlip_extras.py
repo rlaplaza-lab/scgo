@@ -72,7 +72,7 @@ def test_no_stack_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     _install(monkeypatch)
 
     assert mlip_extras.installed_mlip_stacks() == (False, False, False)
-    mlip_extras.ensure_mace_uma_not_both_installed()
+    mlip_extras.ensure_single_mlip_stack_installed()
 
 
 @pytest.mark.parametrize(
@@ -92,7 +92,7 @@ def test_single_stack_resolves(
 
     assert mlip_extras.installed_mlip_stacks() == expected
     # Exactly one stack: no conflict.
-    mlip_extras.ensure_mace_uma_not_both_installed()
+    mlip_extras.ensure_single_mlip_stack_installed()
 
 
 def test_both_mace_and_uma_installed_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,14 +101,14 @@ def test_both_mace_and_uma_installed_raises(monkeypatch: pytest.MonkeyPatch) -> 
     assert mlip_extras.installed_mlip_stacks() == (True, True, False)
 
     with pytest.raises(SCGOConfigurationError, match="Multiple MLIP stacks"):
-        mlip_extras.ensure_mace_uma_not_both_installed()
+        mlip_extras.ensure_single_mlip_stack_installed()
 
 
 def test_mace_and_upet_installed_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     _install(monkeypatch, "mace-torch", "upet")
 
     with pytest.raises(SCGOConfigurationError, match="Multiple MLIP stacks"):
-        mlip_extras.ensure_mace_uma_not_both_installed()
+        mlip_extras.ensure_single_mlip_stack_installed()
 
 
 def test_distribution_present_but_module_missing_is_not_a_stack(
@@ -134,7 +134,7 @@ def test_unreadable_distribution_metadata_does_not_raise(
     monkeypatch.setattr(importlib.metadata, "distribution", broken_distribution)
 
     assert mlip_extras.installed_mlip_stacks() == (False, False, False)
-    mlip_extras.ensure_mace_uma_not_both_installed()
+    mlip_extras.ensure_single_mlip_stack_installed()
 
 
 def test_suppress_torch_force_no_weights_only_load_env_restores_on_exit(

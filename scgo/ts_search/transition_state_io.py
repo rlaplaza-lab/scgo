@@ -80,7 +80,6 @@ from .ts_network import _is_periodic_or_surface_atoms
 
 logger = get_logger(__name__)
 
-_DEFAULT_SIMILARITY_FN = calculate_structure_similarity
 _ADSORBATE_PAIR_OVERSAMPLE_CAP = 50
 
 
@@ -660,10 +659,7 @@ def _filter_and_score_pairs(
             "fingerprint_core": fingerprint_core,
             "n_atoms0": n_atoms0,
             "comp_window": comp_window,
-            "use_direct_comp": (
-                comp_window is not None
-                and calculate_structure_similarity is _DEFAULT_SIMILARITY_FN
-            ),
+            "use_direct_comp": comp_window is not None,
             "resolved_sim_pair_cor": resolved_sim_pair_cor,
             "shared_comparator": _build_distance_comparator(
                 n_atoms=n_atoms0,

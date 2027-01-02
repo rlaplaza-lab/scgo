@@ -370,10 +370,8 @@ def test_supplied_model_get_hessian_and_ase_vs_torchsim_constrained_hessian_pari
 ):
     """Supplied-model ``get_hessian`` works and ASE vs TorchSim constrained spectra match."""
     from scgo.ts_search.neb_interpolation import _forces_from_relaxer
-    from scgo.ts_search.neb_surface import (
-        constrained_vibrational_spectrum,
-        finite_difference_hessian,
-    )
+    from scgo.ts_search.neb_surface import constrained_vibrational_spectrum
+    from scgo.utils.vibrations import finite_difference_hessian
 
     # 3-atom system with atom 0 fixed and stretched bond (1, 2) under nonzero tension!
     atoms = Atoms(

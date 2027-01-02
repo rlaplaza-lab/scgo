@@ -258,14 +258,23 @@ def test_benchmark_tests_are_also_marked_slow_and_excluded_from_ci() -> None:
         assert "not benchmark" in wf_text, f"{gpu_wf} must exclude 'not benchmark'"
 
 
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
 def _module_level_imported_modules(path: Path) -> set[str]:
-    """Return modules imported at module load time (including top-level if/try blocks)."""
+    """Return modules imported at module load time (excluding ``if TYPE_CHECKING:``)."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     names: set[str] = set()
     stack: list[ast.AST] = list(tree.body)
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            stack.extend(node.orelse)
             continue
         if isinstance(node, ast.ImportFrom) and node.module:
             names.add(node.module)
@@ -318,6 +327,7 @@ _OPTIONAL_MLIP_ROOTS = (
     "upet",
     "metatomic_torchsim",
     "metatomic_ase",
+    "torch",
     "torch_sim",
 )
 

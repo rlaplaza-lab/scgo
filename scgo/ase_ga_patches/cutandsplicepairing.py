@@ -20,10 +20,12 @@ from scgo.ase_ga_patches._slab_clash import (
     unwrap_ga_mobile_pbc,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
+    _CLEARANCE_MARGIN_A,
     _NORM_EPS,
     _analytical_axis_clearance_shift,
     _expand_atomic_tag_zero,
     _get_cached_slab_clash_checker,
+    _get_slab_top_layer,
     _pca_sorted_eigenvectors,
     _reconnect_positions,
     bond_threshold_for_zs,
@@ -52,7 +54,7 @@ from scgo.system_types.connectivity_factor import (
 )
 from scgo.utils.geometry_math import (
     append_unique_unit_vector as _append_unique_unit_vector,
-    find_mic_fast,
+    pairwise_distances as _geom_pairwise_distances,
     random_unit_vector as _random_unit_vector,
     rotate_positions_about_point,
     rotation_matrix_axis_angle,
@@ -114,6 +116,7 @@ class _PreparedCutParents:
     same_moiety_mask: np.ndarray | None = None
     bond_thresh: np.ndarray | None = None
     last_p1_mask: np.ndarray | None = None
+    cross_clash_12: np.ndarray | None = None
 
 
 class CutAndSplicePairing(OffspringCreator):
@@ -182,6 +185,14 @@ class CutAndSplicePairing(OffspringCreator):
                 tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None],
             ]
             | None
+        ) = None
+        self._slab_top_layer: tuple[np.ndarray, list[str], np.ndarray] | None = (
+            _get_slab_top_layer(slab, self.surface_normal_axis)
+            if (uses_surface(system_type) and self.test_dist_to_slab and len(slab) > 0)
+            else None
+        )
+        self._slab_tables_cache: (
+            tuple[tuple[Any, ...], tuple[np.ndarray | None, np.ndarray | None]] | None
         ) = None
 
     def _split_tag_zero(self) -> bool:
@@ -481,6 +492,34 @@ class CutAndSplicePairing(OffspringCreator):
             same_moiety_mask=prepared.same_moiety_mask if self.use_tags else None,
         )
 
+    def _slab_seat_tables(
+        self, numbers: np.ndarray
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Return cached ``(slab_req_matrix, top_bond_thresh)`` for mobile ``numbers``."""
+        cf_key = connectivity_factor_cache_key(
+            normalize_connectivity_factor(self.connectivity_factor)
+        )
+        key = (numbers.tobytes(), cf_key)
+        if self._slab_tables_cache is not None and self._slab_tables_cache[0] == key:
+            return self._slab_tables_cache[1]
+        slab_req = (
+            blmin_matrix(numbers, self.blmin, self.slab.get_atomic_numbers())
+            if self.blmin
+            else None
+        )
+        top_bond = (
+            bond_threshold_for_zs(
+                numbers,
+                self.connectivity_factor,
+                other_radii=self._slab_top_layer[2],
+                other_symbols=self._slab_top_layer[1],
+            )
+            if self._slab_top_layer is not None
+            else None
+        )
+        self._slab_tables_cache = (key, (slab_req, top_bond))
+        return slab_req, top_bond
+
     def _seat_if_surface(
         self, pos: np.ndarray, numbers: np.ndarray, movable_mask: np.ndarray | None
     ) -> np.ndarray:
@@ -489,6 +528,7 @@ class CutAndSplicePairing(OffspringCreator):
             and self.test_dist_to_slab
             and len(self.slab) > 0
         ):
+            slab_req, top_bond = self._slab_seat_tables(numbers)
             return seat_positions_onto_slab(
                 pos,
                 numbers,
@@ -498,6 +538,9 @@ class CutAndSplicePairing(OffspringCreator):
                 surface_normal_axis=self.surface_normal_axis,
                 movable_mask=movable_mask,
                 is_projectable=True,
+                top_layer_info=self._slab_top_layer,
+                top_bond_thresh=top_bond,
+                slab_req_matrix=slab_req,
             )
         return pos
 
@@ -821,6 +864,11 @@ class CutAndSplicePairing(OffspringCreator):
                         margin=DEFAULT_PROJECTION_MARGIN,
                         rng=self.rng,
                         req_matrix=prepared.req_matrix,
+                        req_cross_mov=(
+                            self._slab_seat_tables(prepared.numbers)[0]
+                            if (self.test_dist_to_slab and len(self.slab) > 0)
+                            else None
+                        ),
                     ),
                     prepared.numbers,
                     movable_mask,
@@ -1008,7 +1056,8 @@ class CutAndSplicePairing(OffspringCreator):
                 if bool(np.any(cross_ads)):
                     req_mat = req_mat.copy()
                     req_mat[cross_ads] = np.maximum(
-                        req_mat[cross_ads], bond_thresh[cross_ads] + 1e-3
+                        req_mat[cross_ads],
+                        bond_thresh[cross_ads] + _CLEARANCE_MARGIN_A,
                     )
             self._pair_tables_cache = (table_key, (req_mat, same_mask, bond_thresh))
 
@@ -1038,42 +1087,29 @@ class CutAndSplicePairing(OffspringCreator):
         prep: _PreparedCutParents,
         origin_a: int,
         g_a: int,
-        origin_b: int,
         g_b: int,
     ) -> bool:
-        """Return True if placed moieties ``(origin_a, g_a)`` and ``(origin_b, g_b)`` clash."""
-        atoms_a = prep.target_groups[g_a][1]
-        atoms_b = prep.target_groups[g_b][1]
-        use_mic = prep.pbc is not None and bool(np.any(prep.pbc))
-
-        if len(atoms_a) == 1 and len(atoms_b) == 1:
-            c_a = prep.centers1[g_a] if origin_a == 0 else prep.centers2[g_a]
-            c_b = prep.centers1[g_b] if origin_b == 0 else prep.centers2[g_b]
-            c_delta = c_a - c_b
-            if use_mic:
-                _, c_dists = find_mic_fast(c_delta.reshape(1, 3), prep.cell, prep.pbc)
-                c_sep = float(c_dists[0])
-            else:
-                c_sep = float(np.linalg.norm(c_delta))
-            min_sep = (
-                float(prep.req_matrix[atoms_a[0], atoms_b[0]])
+        """Return True if opposite-parent moieties ``(origin_a, g_a)`` and ``(1 - origin_a, g_b)`` clash."""
+        if prep.cross_clash_12 is None:
+            use_mic = prep.pbc is not None and bool(np.any(prep.pbc))
+            dists_12 = _geom_pairwise_distances(
+                prep.pos1,
+                prep.pos2,
+                cell=prep.cell if use_mic else None,
+                pbc=prep.pbc if use_mic else None,
+                use_mic=use_mic,
+            )
+            req = (
+                prep.req_matrix
                 if prep.req_matrix is not None
                 else MIN_ATOMIC_DISTANCE_WARNING
             )
-            return c_sep < min_sep
-
-        pos_a = (prep.pos1 if origin_a == 0 else prep.pos2)[atoms_a]
-        pos_b = (prep.pos1 if origin_b == 0 else prep.pos2)[atoms_b]
-        deltas = pos_a[:, None, :] - pos_b[None, :, :]
-        if use_mic:
-            _, flat_dists = find_mic_fast(deltas.reshape(-1, 3), prep.cell, prep.pbc)
-            dists = flat_dists.reshape(len(atoms_a), len(atoms_b))
-        else:
-            dists = np.linalg.norm(deltas, axis=-1)
-        if prep.req_matrix is not None:
-            req_sub = prep.req_matrix[np.ix_(atoms_a, atoms_b)]
-            return bool(np.any(dists < req_sub))
-        return bool(np.any(dists < MIN_ATOMIC_DISTANCE_WARNING))
+            prep.cross_clash_12 = dists_12 < req
+        atoms_a = prep.target_groups[g_a][1]
+        atoms_b = prep.target_groups[g_b][1]
+        if origin_a == 0:
+            return bool(np.any(prep.cross_clash_12[np.ix_(atoms_a, atoms_b)]))
+        return bool(np.any(prep.cross_clash_12[np.ix_(atoms_b, atoms_a)]))
 
     def _evaluate_cut_positions(
         self, prep: _PreparedCutParents, cutting_point: Any, cutting_normal: Any
@@ -1102,8 +1138,7 @@ class CutAndSplicePairing(OffspringCreator):
             for cand in used_raw:
                 o_c, g_c, _ = cand
                 if any(
-                    o_u != o_c
-                    and self._groups_spatially_overlap(prep, o_u, g_u, o_c, g_c)
+                    o_u != o_c and self._groups_spatially_overlap(prep, o_u, g_u, g_c)
                     for o_u, g_u, _ in used
                 ):
                     continue
@@ -1118,7 +1153,7 @@ class CutAndSplicePairing(OffspringCreator):
                     o_c, g_c, _ = cand
                     if any(
                         o_u != o_c
-                        and self._groups_spatially_overlap(prep, o_u, g_u, o_c, g_c)
+                        and self._groups_spatially_overlap(prep, o_u, g_u, g_c)
                         for o_u, g_u, _ in used
                     ):
                         skipped.append(cand)

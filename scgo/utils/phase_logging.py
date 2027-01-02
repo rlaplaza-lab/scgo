@@ -326,10 +326,6 @@ class InitDiagnosticsCollector:
         cls._current().clear_instance()
 
     @classmethod
-    def record_fallback(cls, used_strategy: str, from_strategy: str) -> None:
-        cls._current().record_fallback_instance(used_strategy, from_strategy)
-
-    @classmethod
     def record_placement_failure(cls, compact_line: str, detail_msg: str) -> None:
         cls._current().record_placement_failure_instance(compact_line, detail_msg)
 

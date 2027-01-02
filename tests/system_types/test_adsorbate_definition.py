@@ -17,10 +17,12 @@ from scgo.exceptions import SCGOValidationError
 from scgo.system_types import (
     AdsorbateDefinition,
     extract_adsorbate_definition_from_params,
-    flatten_adsorbate_symbols,
-    normalize_adsorbates_input,
     resolve_adsorbate_run_composition,
     validate_adsorbate_definition,
+)
+from scgo.system_types.composition import (
+    flatten_adsorbate_symbols,
+    normalize_adsorbates_input,
 )
 from tests.helpers import oh_template
 

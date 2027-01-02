@@ -60,8 +60,6 @@ class PermutationMutation(MutationOperator):
         )
 
         pos_ref = mobile_work.get_positions()
-        num = mobile_work.get_atomic_numbers()
-        cell = mobile_work.get_cell()
         pbc = mobile_work.get_pbc()
 
         swaps = int(np.ceil(len(unique_tags) * self.probability / 2.0))
@@ -92,10 +90,6 @@ class PermutationMutation(MutationOperator):
             accepted = _try_swap_with_local_relief(
                 ctx,
                 pos,
-                num,
-                cell,
-                pbc,
-                orig_tags,
                 ind1,
                 ind2,
                 can_local_relax=can_local_relax,

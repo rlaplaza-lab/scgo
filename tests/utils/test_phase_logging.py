@@ -148,7 +148,9 @@ def test_init_diagnostics_collector_emit_summary(caplog):
     caplog.set_level(logging.DEBUG)
     logger = get_logger("test.phase_logging")
     InitDiagnosticsCollector.reset()
-    InitDiagnosticsCollector.record_fallback("random_spherical", "template")
+    InitDiagnosticsCollector._current().record_fallback_instance(
+        "random_spherical", "template"
+    )
     InitDiagnosticsCollector.record_placement_failure(
         "Could not place atom Pt (3/4 placed)",
         "Could not place atom Pt (3/4 placed)\n  parameters: ...",
@@ -164,8 +166,12 @@ def test_init_diagnostics_collector_emit_summary(caplog):
 
     # emit_summary clears; a later window must not inherit prior records.
     caplog.clear()
-    InitDiagnosticsCollector.record_fallback("random_spherical", "seed+growth")
-    InitDiagnosticsCollector.record_fallback("random_spherical", "exact")
+    InitDiagnosticsCollector._current().record_fallback_instance(
+        "random_spherical", "seed+growth"
+    )
+    InitDiagnosticsCollector._current().record_fallback_instance(
+        "random_spherical", "exact"
+    )
     InitDiagnosticsCollector.emit_summary(
         logger, verbosity=1, n_structures=1, prefix="Window2"
     )
@@ -317,7 +323,9 @@ def test_init_diagnostics_contextvar_isolation(caplog) -> None:
 
     def _isolated_run() -> None:
         with batch_init_diagnostics_scope():
-            InitDiagnosticsCollector.record_fallback("random_spherical", "template")
+            InitDiagnosticsCollector._current().record_fallback_instance(
+                "random_spherical", "template"
+            )
             recorded_in_ctx.extend(InitDiagnosticsCollector.fallback_records())
             with caplog.at_level(logging.INFO):
                 emit_init_diagnostics(n_structures=2, verbosity=0)

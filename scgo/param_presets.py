@@ -428,9 +428,7 @@ def default_params_top_level_keys() -> frozenset[str]:
 
 def get_testing_params() -> GLOptimizerParams:
     """Return fast, low-cost parameters for tests (EMT, fewer iterations)."""
-    params = get_default_params()
-    params["calculator"] = "EMT"
-    params["calculator_kwargs"] = {}
+    params = get_default_params(calculator="EMT")
     params["optimizer_params"]["simple"].update(
         {"niter": 1, "niter_local_relaxation": 2}
     )
@@ -469,22 +467,17 @@ def _build_system_mlip_ga_params(
         surface_config=surface_config,
     )
 
-    merged_calc_kwargs = default_calculator_kwargs(calculator)
+    extra_calc_kwargs: dict[str, Any] = {}
     if relaxer_kind == "mace":
-        merged_calc_kwargs["default_dtype"] = "float32"
+        extra_calc_kwargs["default_dtype"] = "float32"
     if calculator_kwargs is not None:
-        merged_calc_kwargs.update(calculator_kwargs)
+        extra_calc_kwargs.update(calculator_kwargs)
     if model_name is not None:
-        merged_calc_kwargs["model_name"] = model_name
-    normalize_mace_dispersion_kwargs(
-        merged_calc_kwargs,
-        calculator=calculator,
-        user_calculator_kwargs=calculator_kwargs,
-    )
+        extra_calc_kwargs["model_name"] = model_name
 
     params = get_default_params(
         calculator=calculator,
-        calculator_kwargs=merged_calc_kwargs,
+        calculator_kwargs=extra_calc_kwargs or None,
         seed=seed,
     )
     params["n_jobs"] = -2

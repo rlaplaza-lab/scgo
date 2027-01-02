@@ -33,6 +33,7 @@ def validate_adsorbate_fragment_integrity(
     forbid_inter_fragment_bonds: bool = True,
     pbc: np.ndarray | None = None,
     precomputed_distances: np.ndarray | None = None,
+    precomputed_bond_thresholds: np.ndarray | None = None,
 ) -> tuple[bool, str]:
     """Validate that adsorbate fragments preserve their chemical identities.
 
@@ -58,10 +59,6 @@ def validate_adsorbate_fragment_integrity(
 
     ads_mobile_len = sum(parsed_lengths)
     ads_positions = atoms.get_positions()[ads_start : ads_start + ads_mobile_len]
-    all_symbols = atoms.get_chemical_symbols()
-    ads_symbols = all_symbols[ads_start : ads_start + ads_mobile_len]
-    cf = normalize_connectivity_factor(connectivity_factor)
-    ads_radii = covalent_radii_array(ads_symbols)
     if precomputed_distances is not None:
         full_ads_dist = np.asarray(precomputed_distances, dtype=float)
     elif ads_mobile_len >= 2:
@@ -71,11 +68,18 @@ def validate_adsorbate_fragment_integrity(
         )
     else:
         full_ads_dist = np.zeros((ads_mobile_len, ads_mobile_len), dtype=float)
-    full_ads_thresh = (
-        bond_threshold_cross_matrix(ads_radii, ads_symbols, ads_radii, ads_symbols, cf)
-        if ads_mobile_len >= 2
-        else np.zeros((ads_mobile_len, ads_mobile_len), dtype=float)
-    )
+    if precomputed_bond_thresholds is not None:
+        full_ads_thresh = np.asarray(precomputed_bond_thresholds, dtype=float)
+    elif ads_mobile_len >= 2:
+        all_symbols = atoms.get_chemical_symbols()
+        ads_symbols = all_symbols[ads_start : ads_start + ads_mobile_len]
+        cf = normalize_connectivity_factor(connectivity_factor)
+        ads_radii = covalent_radii_array(ads_symbols)
+        full_ads_thresh = bond_threshold_cross_matrix(
+            ads_radii, ads_symbols, ads_radii, ads_symbols, cf
+        )
+    else:
+        full_ads_thresh = np.zeros((ads_mobile_len, ads_mobile_len), dtype=float)
 
     frag_slices: list[tuple[int, int]] = []
     offset = 0

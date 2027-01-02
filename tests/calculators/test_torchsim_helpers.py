@@ -2027,8 +2027,6 @@ def test_resolve_default_model_validation_guards() -> None:
         "upet_model_name": None,
         "upet_version": None,
         "upet_checkpoint_path": None,
-        "upet_length_unit": "angstrom",
-        "upet_cutoff": None,
     }
     with pytest.raises(SCGOValidationError, match="fairchem_model_name"):
         resolve_default_model(SimpleNamespace(**base))

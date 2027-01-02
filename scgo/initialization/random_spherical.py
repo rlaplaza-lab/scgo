@@ -388,18 +388,39 @@ def _pack_spherical_soft_spheres(
 def _surface_anchor_graph(
     current_positions: np.ndarray,
     current_radii: np.ndarray,
+    *,
+    tree: KDTree | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute ``(adj, surface_pool)`` once per outer atom step using ``cdist``."""
-    dist = cdist(current_positions, current_positions)
-    cutoff = (
-        current_radii[:, None] + current_radii[None, :]
-    ) * SURFACE_ANCHOR_COORDINATION_FACTOR
-    adj = (dist <= cutoff) & (dist > 1e-12)
+    """Compute ``(adj, surface_pool)`` once per outer atom step (using ``tree`` when available)."""
+    n = len(current_positions)
+    if tree is not None and n > 1:
+        max_cut = float(
+            2.0 * np.max(current_radii) * SURFACE_ANCHOR_COORDINATION_FACTOR
+        )
+        adj = np.zeros((n, n), dtype=bool)
+        pairs = tree.query_pairs(max_cut, output_type="ndarray")
+        if len(pairs) > 0:
+            i_p, j_p = pairs[:, 0], pairs[:, 1]
+            d_ij = np.linalg.norm(
+                current_positions[i_p] - current_positions[j_p], axis=1
+            )
+            cut_ij = (
+                current_radii[i_p] + current_radii[j_p]
+            ) * SURFACE_ANCHOR_COORDINATION_FACTOR
+            bonded = (d_ij <= cut_ij) & (d_ij > 1e-12)
+            adj[i_p[bonded], j_p[bonded]] = True
+            adj[j_p[bonded], i_p[bonded]] = True
+    else:
+        dist = cdist(current_positions, current_positions)
+        cutoff = (
+            current_radii[:, None] + current_radii[None, :]
+        ) * SURFACE_ANCHOR_COORDINATION_FACTOR
+        adj = (dist <= cutoff) & (dist > 1e-12)
     coord_nums = np.sum(adj, axis=1)
     min_cn = int(np.min(coord_nums))
     surface_pool = np.flatnonzero(coord_nums <= min_cn + 2)
     if surface_pool.size == 0:
-        surface_pool = np.arange(len(current_positions))
+        surface_pool = np.arange(n)
     return adj, surface_pool
 
 
@@ -1054,7 +1075,7 @@ def _add_atoms_single_mode(
                 else:
                     if anchor_graph is None and n_current > 1:
                         anchor_graph = _surface_anchor_graph(
-                            current_positions, current_radii
+                            current_positions, current_radii, tree=tree
                         )
                     anchor_idx, out_ray = _select_outward_surface_anchor_and_direction(
                         current_positions,

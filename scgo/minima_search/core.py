@@ -809,7 +809,7 @@ def _gate_structurally_valid_candidates(
     n_slab_deposit: int | None = None,
     verbosity: int = 1,
 ) -> list[tuple[float, Atoms]]:
-    """Run the final structural gate over dedup'd candidates.
+    """Run the final structural gate over candidate minima prior to deduplication.
 
     ``n_slab`` is applied uniformly when given; for non-surface systems it is
     ``None`` and resolved per-candidate from the ``n_slab_atoms`` tag.
@@ -886,7 +886,7 @@ def _gate_structurally_valid_candidates(
         for energy, msg in dropped:
             log_debug_v(
                 logger,
-                "Dropping dedup'd candidate (E=%.4f eV) failing final structural gate: %s",
+                "Dropping candidate (E=%.4f eV) failing final structural gate: %s",
                 energy,
                 msg,
                 verbosity=verbosity,
@@ -1190,20 +1190,25 @@ def _tag_final_minima_in_scoped_dbs(
             clear_db_paths=clear_db_paths,
         )
         rows_updated = int(tag_summary.get("rows_updated", 0))
+        rows_already_current = int(tag_summary.get("rows_already_current", 0))
         rows_cleared = int(tag_summary.get("rows_cleared", 0))
         n_final = len(final_minima_info)
-        log_fn = logger.warning if rows_updated < n_final else logger.info
+        rows_matched = rows_updated + rows_already_current
+        log_fn = logger.warning if rows_matched < n_final else logger.info
         n_db = int(tag_summary.get("dbs_touched", 0))
         if n_final > 0 or n_db > 0:
-            cleared_suffix = (
-                f", cleared {rows_cleared} stale" if rows_cleared > 0 else ""
-            )
+            extras: list[str] = []
+            if rows_already_current > 0:
+                extras.append(f"{rows_already_current} already current")
+            if rows_cleared > 0:
+                extras.append(f"cleared {rows_cleared} stale")
+            extra_suffix = f", {', '.join(extras)}" if extras else ""
             log_fn(
                 "Tagged %s in DB under %s (%s touched%s)",
-                format_count_of(rows_updated, n_final, after="final minima"),
+                format_count_of(rows_matched, n_final, after="final minima"),
                 output_dir,
                 format_counted(n_db, "database"),
-                cleared_suffix,
+                extra_suffix,
             )
     except (
         sqlite3.DatabaseError,

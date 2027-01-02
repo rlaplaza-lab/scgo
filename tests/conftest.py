@@ -10,7 +10,6 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from ase.calculators.emt import EMT
 
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.utils.logging import _THIRD_PARTY_LOGGERS
@@ -357,12 +356,6 @@ def single_atom():
     return create_test_atoms("Pt", positions=[[0, 0, 0]])
 
 
-@pytest.fixture
-def pt2_with_calc():
-    """Create a Pt2 dimer with EMT calculator attached."""
-    return create_test_atoms("Pt2", positions=PT2_DIMER_POSITIONS, calc=EMT())
-
-
 def _needs_initialization_cache_isolation(request: pytest.FixtureRequest) -> bool:
     """Return True when a test is likely to depend on clean initialization caches."""
     node = request.node
@@ -379,6 +372,7 @@ def clear_initialization_caches(request: pytest.FixtureRequest):
         yield
         return
 
+    from scgo.calculators.dispersion import clear_d3_parameter_cache
     from scgo.cluster_adsorbate.sites import clear_surface_site_cache
     from scgo.database.registry import clear_registry
     from scgo.initialization import geometry_helpers
@@ -386,6 +380,7 @@ def clear_initialization_caches(request: pytest.FixtureRequest):
     from scgo.initialization.initialization_config import _COMPOSITION_CACHE_NS
     from scgo.metadata.db_stamp import clear_db_stamp_cache
     from scgo.surface import clear_surface_caches
+    from scgo.symmetry.pair_selection import clear_symmetry_caches
     from scgo.utils.cache import get_global_cache
 
     def _clear_all() -> None:
@@ -403,6 +398,8 @@ def clear_initialization_caches(request: pytest.FixtureRequest):
         clear_surface_caches()
         clear_atomic_radii_cache()
         clear_db_stamp_cache()
+        clear_symmetry_caches()
+        clear_d3_parameter_cache()
         clear_registry()
 
     _clear_all()

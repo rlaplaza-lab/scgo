@@ -15,6 +15,7 @@ from scgo.ase_ga_patches.mutations._context import (
 from scgo.ase_ga_patches.mutations._geometry import (
     _NORM_EPS,
     bond_threshold_for_zs,
+    drag_attached_adsorbate_fragments,
     extract_rigid_moiety_targets,
     iter_budgeted_candidates,
     moved_past_identity,
@@ -246,6 +247,13 @@ class BreathingMutation(MutationOperator):
             lo, hi = intervals[int(self.rng.integers(len(intervals)))]
             return lo if hi <= lo + 1e-9 else float(self.rng.uniform(lo, hi))
 
+        drag_adsorbates = (
+            rigid_moiety_groups is None
+            and not bool(np.all(mask))
+            and bool(np.all(tags[mask] == 0))
+            and bool(np.any(tags[~mask] > 0))
+        )
+        effective_movable_mask = mask | (tags > 0) if drag_adsorbates else mask
         failed_trials: list[tuple[bool, np.ndarray]] = []
         for scale in iter_budgeted_candidates(
             scales,
@@ -261,10 +269,20 @@ class BreathingMutation(MutationOperator):
                     new_pos[grp] += (float(scale) - 1.0) * (g_com - cm)
             else:
                 new_pos[mask] = cm + float(scale) * (pos[mask] - cm)
+            if drag_adsorbates:
+                drag_attached_adsorbate_fragments(
+                    pos,
+                    new_pos,
+                    tags,
+                    mask,
+                    cell=cell,
+                    pbc=pbc,
+                    use_mic=ctx.use_mic and bool(np.any(pbc)),
+                )
             new_pos = ctx.apply_surface_placement(
                 new_pos,
                 parent_pos=pos,
-                movable_mask=mask,
+                movable_mask=effective_movable_mask,
                 mode="seat",
             )
             if not moved_past_identity(pos, new_pos, cell=cell, pbc=pbc):
@@ -281,7 +299,7 @@ class BreathingMutation(MutationOperator):
             rescued = _rescue_best_candidate(
                 ctx,
                 failed_trials,
-                movable_mask=mask,
+                movable_mask=effective_movable_mask,
                 max_steps=(
                     DEFAULT_RESCUE_MAX_STEPS
                     if needs_proj

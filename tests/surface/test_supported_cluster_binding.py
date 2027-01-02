@@ -15,7 +15,6 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import get_covalent_radius
 from scgo.metadata.atoms import set_tags
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
-from scgo.surface.deposition import slab_surface_extreme
 from scgo.surface.layers import slab_exposed_top_layer_indices
 from scgo.surface.presets import make_graphite_surface_config
 from scgo.surface.validation import (
@@ -29,10 +28,12 @@ from scgo.surface.validation import (
 from scgo.system_types import (
     AdsorbateDefinition,
     StructureValidationPolicy,
-    validate_mobile_symbols_match_adsorbate_definition,
     validate_structure_for_system_type,
 )
-from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc
+from scgo.system_types.validation import (
+    validate_mobile_symbols_match_adsorbate_definition,
+)
+from scgo.utils.combine_atoms import concatenate_inherit_cell_pbc, slab_surface_extreme
 from scgo.utils.geometry_math import pairwise_distances
 from tests.helpers import build_pt111_slab, make_pt111_surface_config
 

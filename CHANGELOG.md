@@ -100,19 +100,25 @@
 - **Architectural modularization, performance & CI hardening**:
   - Split monolithic orchestrators into focused subpackages/helpers across
     `ts_search/`, `algorithms/`, `ase_ga_patches/`, `calculators/`,
-    `initialization/`, and `symmetry/`, unified shared caching
+    `initialization/`, `symmetry/`, and `utils/vibrations.py`; broke the
+    `cluster_adsorbate -> surface.deposition` circular import by moving slab
+    site helpers into `scgo/cluster_adsorbate/sites.py`; unified shared caching
     (`BoundedLRUCache` / `UnifiedCache`), `StructureValidationPolicy`,
-    `effective_mic_pbc`, `run_items_recovering_oom`, and `release_gpu_memory`.
+    `effective_mic_pbc`, `mask_in_plane_pbc_copy`, `STALE_FINAL_KVP_KEYS` /
+    `STALE_DB_KVP_KEYS`, `run_items_recovering_oom`, and `release_gpu_memory`;
+    and switched GPU CI & publish dependency checks to `packaging.requirements`.
   - Eliminated per-step GPU→CPU syncs and overhead across TorchSim SHAKE/RATTLE,
     FairChem/UPET batching, and NEB (zero per-step `importlib.metadata` lookups
-    or `torch.nonzero` syncs in `_TrackedNEBModel`/NEB steps); lowered
-    `target_vram_fraction` default to `0.70`; added host NumPy autobatcher fast
-    paths, vectorized mass-independent convex-hull facets, Prim's MST,
+    or `torch.nonzero`/`.item()` syncs via `_TensorVersionCache` and bulk
+    tensor transfers in `_results_from_static_props` / `TorchSimFixBondLengths`);
+    lowered `target_vram_fraction` default to `0.70`; added host NumPy autobatcher
+    fast paths, vectorized mass-independent convex-hull facets, Prim's MST,
     single-pass MIC self-clash checks, cached 2D Gauss-reduced Voronoi MIC,
-    cached top-slab and `Population` pair-exclusion lookups, cached ragged
-    `DiversityScorer` descriptors, skipped zero-weight comparator blocks and
-    unchanged SQLite DB row updates, batched SQLite `species`/`final_id`
-    queries, and single-open `setup_database` initialization.
+    cached top-slab, `CutAndSplicePairing` cross-parent clash matrix, and
+    `Population` pair-exclusion lookups, single-pass Kabsch SVD in NEB core
+    overlay, cached ragged `DiversityScorer` descriptors, skipped zero-weight
+    comparator blocks and unchanged SQLite DB row updates, batched SQLite
+    `species`/`final_id` queries, and single-open `setup_database` initialization.
   - Converged Kaggle/Modal GPU CI on `.github/scripts/gpu_ci_common.py`,
     enforced `ruff` (including `S101`), `vulture`, `mypy`, `filterwarnings = error`,
     `timeout = 300`, orphan-bytecode checks, and per-test cache/DB/logging
@@ -141,8 +147,16 @@
     crossover operators, tight-window template
     validation, neighbor-bin energy deduplication in
     `deduplicate_seed_candidates`, contiguous leading-run batching in
-    `grow_template_via_facets`, and out-of-range template `allocation` index
-    validation.
+    `grow_template_via_facets`, `ga_go` `surface_adsorbate` deposit composition
+    forwarding, `run_go_campaign` cluster+adsorbate targeting preflight,
+    gas-phase `allow_cluster_fragmentation` handling, `BreathingMutation`
+    adsorbate drag on core-subset breathing, Basin Hopping
+    `freeze_core_geometry` slab seating, `clean=False` incremental
+    `mark_final_minima_in_db` zero-warning accounting (`rows_already_current`),
+    `grow_template_via_facets` `<4`-atom `blmin_ratio` forwarding,
+    `MAGIC_NUMBERS` exact-only filtering (`include_near=False`),
+    `plan_batch_initialization` linear exact-match retention, and out-of-range
+    template `allocation` index validation.
 - **Surface, cluster-adsorbate & symmetry**:
   - Fixed Bernal-AB graphite slab stacking (`3.35` Å, `(2*a1+a2)/3`),
     independent shortest-first `FixBondLengths` distance basis for linear/planar/3D
@@ -150,9 +164,14 @@
     `surface_adsorbate` unreordered slab validation, graphite deposition
     retry-explosion cap, surface-normal PBC blanking across deposit/clash/NEB
     validation, primary-cell COM shift after `unwrap_core_for_hull_sites`, and
-    `surface_mode=True` with `surface_config=None` validation.
+    `surface_mode=True` with `surface_config=None` validation, partial upper
+    terrace exposure in `slab_exposed_top_layer_indices`, `dopant_atom_indices`
+    remapping on slab reorder, 2D slab handling in
+    `relax_metal_cluster_with_adsorbate`, and `_FragmentMutation` height window
+    validation (`adsorption_height_max`).
   - Unified linear-supergroup symmetry validation and `verify_group_representation`
-    checks (`Cinfv`/`Dinfh`), omitted/filtered non-Schoenflies `"empty"`
+    checks (`Cinfv`/`Dinfh`), fixed Wyckoff finite-difference Cotton-frame jumps
+    and `D_{odd}h` 2-DOF chamber fallback, omitted/filtered non-Schoenflies `"empty"`
     point-group tags in `apply_symmetry_tags` / `read_symmetry_tags`, warned
     when symmetry operators are constructed with `rng=None`, validated
     `paired_rmsd` `tol` and canonicalized pair cache keys, and filtered `None`
@@ -164,9 +183,14 @@
     `FixBondLengths` / `TorchSimPointGroupProjection` slicing and permutation
     remapping, FairChem/UMA `charge`/`spin` forwarding, UPET 2D-PBC CUDA
     `vesin` routing and non-conservative Hessian fallback, Warp CUDA pool OOM
-    recovery, MACE committee extraction and reload warnings, dtype
-    normalization in `MACE.get_hessian`, `initialize_ts_params` dispersion
-    preservation, and `scgo_sys_id` order verification in TorchSim NEB.
+    recovery, MACE committee extraction, deepcopy-fallback `dispersion_xc`
+    retention, and reload warnings, dtype normalization in `MACE.get_hessian`,
+    `initialize_ts_params` dispersion preservation, `build_torchsim_relaxer`
+    dynamic batch scaling (dropping eager `max_atoms_to_try` pinning),
+    `_finalize_torchsim_atoms` stale-force clearing when `forces is None`,
+    `target_point_group` normalization and `PointGroupProjection` consistency,
+    `TorchSimFixBondLengths` device alignment, UPET metatomic keyword-only
+    signature patching, and `scgo_sys_id` order verification in TorchSim NEB.
 - **Database, metadata & persistence**:
   - Patched ASE `SQLite3Database.__exit__` handle cleanup, closed/rolled back
     `DataConnection` on `setup_database` error, required `.db` suffix and
@@ -185,8 +209,12 @@
     verification, upfront `neb_tangent_method` validation, consistent `n_slab` MIC
     unwrapping between ASE and TorchSim NEB, frozen-core product polish
     convergence checks, all-pairs-failed summary artifact persistence before
-    re-raising, discrete surface symmetry and rigid-fragment Slerp alignment,
-    and XYZ export constraint ordering.
+    re-raising, discrete surface symmetry and rigid-fragment Slerp alignment
+    (including zero-overlap IDPP relief), `neb_surface_cell_remap=False`
+    enforcement, frozen-core polish `force_tol` synchronization, MIC-aware
+    tangent overlap, TorchSim `neb_tangent_method` rejection, single-band GPU
+    OOM traceback cleanup, `neb_max_spurious_barrier` resume gating, and XYZ
+    export constraint ordering.
 
 ### Removed
 
@@ -220,8 +248,16 @@
   `StructureValidationPolicy.from_search_flags`, `DEFAULT_ENERGY_TOLERANCE`,
   `SCGONotImplementedError`, `retry_on_lock`, `auto_niter`,
   `auto_population_size`, `cleanup_torch_cuda`, `simple_go(niter=...)`,
-  `requires_molsymm`), legacy pre-3.28 ASE / DB v1 fallbacks, and ~15 thin
-  consolidated internal modules.
+  `requires_molsymm`, `run_transition_state_campaign`,
+  `scgo.combine_core_adsorbate`, `scgo/utils/__init__.py` lazy facade,
+  `logging.Logger.trace` monkey-patch, `get_db_stamp`,
+  `clear_steric_blmin_cache`, `_calculate_target_allocations`,
+  `InitDiagnosticsCollector.record_fallback`, `Population(..., use_extinct=...)`,
+  `NormalizedConnectivityFactor.element_factors`/`pair_factors`, `FD_DELTA_A`,
+  `ensure_mace_uma_not_both_installed` (renamed
+  `ensure_single_mlip_stack_installed`), and unused `create_mutation_operators` /
+  `create_ga_pairing` / NEB DI test-only override shims), legacy pre-3.28 ASE /
+  DB v1 fallbacks, and ~15 thin consolidated internal modules.
 
 ## 0.9.1
 

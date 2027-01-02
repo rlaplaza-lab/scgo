@@ -1421,5 +1421,5 @@ def test_groups_spatially_overlap_uses_atom_pairs_not_centroid_for_multi_atom_li
         float(np.linalg.norm(prep.centers1[g_pt] - prep.centers1[g_co]))
         < blmin[(78, 78)]
     )
-    assert op._groups_spatially_overlap(prep, 0, g_pt, 0, g_co) is False
-    assert op._groups_spatially_overlap(prep, 0, g_pt, 1, g_co) is True
+    assert op._groups_spatially_overlap(prep, 1, g_pt, g_co) is False
+    assert op._groups_spatially_overlap(prep, 0, g_pt, g_co) is True

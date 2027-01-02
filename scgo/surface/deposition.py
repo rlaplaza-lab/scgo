@@ -29,9 +29,10 @@ from scgo.cluster_adsorbate.sites import (
     SurfaceSiteCandidate,
     count_site_candidates,
     empty_site_candidates,
-    filter_sites_to_outward,
-    get_or_compute_planar_layer_site_candidates,
-    get_or_compute_surface_site_candidates,
+    exposed_deposited_core_sites,
+    outward_slab_site_candidates,
+    slab_surface_layer,
+    unwrap_core_for_hull_sites,
 )
 from scgo.constants import (
     DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
@@ -61,13 +62,11 @@ from scgo.initialization.atomic_radii import (
     covalent_surface_layer_thickness,
 )
 from scgo.initialization.geometry_helpers import (
-    is_cluster_connected,
     ray_sphere_contact_max,
     reorder_cluster_to_composition,
 )
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
-    CONNECTIVITY_FACTOR,
 )
 from scgo.surface.layers import _slab_in_plane_geometry, slab_exposed_top_layer_indices
 from scgo.surface.validation import (
@@ -84,9 +83,7 @@ from scgo.system_types import (
     resolve_connectivity_factor,
 )
 from scgo.system_types.connectivity_factor import (
-    ConnectivityFactorInput,
     bond_threshold_cross_matrix,
-    bond_threshold_matrix,
     effective_clash_factor,
 )
 from scgo.utils.cache import atoms_geometry_cache_key
@@ -101,7 +98,6 @@ from scgo.utils.geometry_math import (
     in_plane_pbc_mask,
     pairwise_distances,
     random_rotation_matrix,
-    unwrap_connected_pbc,
 )
 from scgo.utils.logging import get_logger
 from scgo.utils.parallel_workers import resolve_n_jobs
@@ -123,8 +119,6 @@ _MAX_GAS_SEED_DRAWS = 5
 _CORE_ADS_MAX_OUTER_TRIALS = 32
 _CORE_ADS_PER_POSE_TRIALS = 4
 _ADS_ONLY_MAX_TRIALS = 64
-_EXPOSED_CORE_NORMAL_MIN = -0.55
-_EXPOSED_CORE_NORMAL_LIFT = 0.15
 _DEFECT_RADIUS_MIN_A = 1.9
 _DEFECT_RADIUS_COV_SCALE = 2.5
 _DOPANT_MAJORITY_FRACTION = 0.6
@@ -133,136 +127,6 @@ _DOPANT_WEIGHT = 1.5
 _IN_PLANE_JITTER_MIN_A = 0.2
 _IN_PLANE_JITTER_RADIUS_SCALE = 0.1
 _SitePool = dict[SiteType, list[SurfaceSiteCandidate]]
-
-
-def slab_surface_layer(
-    slab: Atoms,
-    axis: int,
-    *,
-    layer_cluster_threshold_ang: float | str | None = "auto",
-) -> Atoms:
-    """Return atoms in the exposed top layer of ``slab`` along ``axis``."""
-    if len(slab) == 0:
-        return slab.copy()
-    return slab[
-        slab_exposed_top_layer_indices(
-            slab, axis, threshold=layer_cluster_threshold_ang
-        )
-    ]
-
-
-def outward_slab_site_candidates(
-    site_core: Atoms,
-    axis: int,
-    *,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Outward adsorption sites of a slab top-layer slice.
-
-    Periodic slab slices use 2.5D periodic Voronoi/bridge triangulation directly
-    (avoiding 3D convex-hull chord facets across buckled periodic surfaces).
-    Non-periodic slices filter 3D hull sites to the upward cone and fall back to
-    2.5D planar sites when coplanar.
-    """
-    has_pbc = atoms_has_periodic_cell(site_core)
-    if has_pbc:
-        return get_or_compute_planar_layer_site_candidates(
-            site_core,
-            surface_normal_axis=axis,
-            connectivity_factor=connectivity_factor,
-        )
-    sites = get_or_compute_surface_site_candidates(site_core)
-    if count_site_candidates(sites) > 0:
-        top_layer_z_min = float(np.min(site_core.get_positions()[:, axis]))
-        sites = filter_sites_to_outward(
-            sites, axis=axis, top_layer_z_min=top_layer_z_min
-        )
-    if count_site_candidates(sites) == 0:
-        sites = get_or_compute_planar_layer_site_candidates(
-            site_core,
-            surface_normal_axis=axis,
-            connectivity_factor=connectivity_factor,
-        )
-    return sites
-
-
-def unwrap_core_for_hull_sites(
-    core: Atoms,
-    *,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-) -> Atoms:
-    """Return a non-periodic copy of ``core`` unwrapped across PBC when actually split."""
-    finite_core = core.copy()
-    if (
-        len(finite_core) > 1
-        and atoms_has_periodic_cell(finite_core)
-        and not is_cluster_connected(finite_core, connectivity_factor, use_mic=False)
-    ):
-        syms = finite_core.get_chemical_symbols()
-        radii = covalent_radii_array(syms)
-        cf = normalize_connectivity_factor(connectivity_factor)
-        max_edges = bond_threshold_matrix(radii, syms, cf)
-        unwrapped = unwrap_connected_pbc(
-            finite_core.get_positions(),
-            finite_core.cell,
-            finite_core.get_pbc(),
-            max_edge_matrix=max_edges,
-        )
-        finite_core.set_positions(unwrapped, apply_constraint=False)
-    finite_core.set_pbc(False)
-    return finite_core
-
-
-def exposed_deposited_core_sites(
-    core_in_cell: Atoms,
-    axis: int,
-    *,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Core adsorption sites excluding slab-occluded downward normals.
-
-    Lateral perimeter vertices/edges whose free-space 3D hull normal tilts slightly
-    toward the support (``-0.55 <= n_axis < 0.15``) are projected into the
-    unobstructed upward cone (``n_axis >= 0.15``) so placed adsorbates clear the slab.
-    """
-    finite_core = (
-        core_in_cell
-        if not atoms_has_periodic_cell(core_in_cell)
-        else unwrap_core_for_hull_sites(
-            core_in_cell, connectivity_factor=connectivity_factor
-        )
-    )
-    raw = get_or_compute_surface_site_candidates(finite_core)
-    if count_site_candidates(raw) == 0:
-        return raw
-    filtered = empty_site_candidates()
-    for st, entries in raw.items():
-        kept: list[SurfaceSiteCandidate] = []
-        for cand in entries:
-            nz = float(cand.normal[axis])
-            if nz < _EXPOSED_CORE_NORMAL_MIN:
-                continue
-            if nz < _EXPOSED_CORE_NORMAL_LIFT:
-                n_vec = np.array(cand.normal, dtype=float, copy=True)
-                n_vec[axis] = _EXPOSED_CORE_NORMAL_LIFT
-                n_norm = float(np.linalg.norm(n_vec))
-                if n_norm > 1e-12:
-                    n_vec /= n_norm
-                kept.append(
-                    SurfaceSiteCandidate(
-                        site_type=cand.site_type,
-                        anchor=cand.anchor.copy(),
-                        normal=n_vec,
-                        site_index=cand.site_index,
-                    )
-                )
-            else:
-                kept.append(cand)
-        filtered[st] = kept
-    return filtered
 
 
 def _fragment_self_clash_tags_and_mask(

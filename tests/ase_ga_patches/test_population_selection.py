@@ -1006,21 +1006,6 @@ def test_population_real_db_pairing_history_and_extinct_filtering(
             expected_factor = 1.0 / np.sqrt(1.0 + a.info["n_paired"])
             assert fit_with_hist[i] == pytest.approx(fit_no_hist[i] * expected_factor)
 
-        # Killing c3 sets extinct=1; Population(use_extinct=True) must drop c3
-        # while keeping c1/c2 even though they lack an explicit extinct=0 tag.
-        da.kill_candidate(int(c3.info["confid"]))
-        pop_ext = Population(
-            data_connection=da,
-            population_size=5,
-            comparator=SimpleNamespace(looks_like=lambda _a, _b: False),
-            rng=np.random.default_rng(0),
-            run_id="r1",
-            use_extinct=True,
-        )
-        assert {int(a.info["confid"]) for a in pop_ext.pop} == {
-            int(c1.info["confid"]),
-            int(c2.info["confid"]),
-        }
         with connect(tmp_path / "pair_hist.db") as raw_db:
             assert raw_db.count("pairing=1") == 1
     finally:

@@ -88,9 +88,6 @@ from scgo.surface.presets import (
     make_n_doped_graphite_surface_config,
 )
 from scgo.system_types import SystemType
-from scgo.utils.combine_atoms import (
-    concatenate_inherit_cell_pbc as combine_core_adsorbate,
-)
 
 # Utilities
 from scgo.utils.helpers import (
@@ -148,7 +145,6 @@ __all__ = [
     # Cluster + adsorbate
     "ClusterAdsorbateConfig",
     "attach_fix_bond_lengths",
-    "combine_core_adsorbate",
     "place_fragment_on_cluster",
     "relax_metal_cluster_with_adsorbate",
     # Logging

@@ -19,7 +19,6 @@ from scgo.ts_search.neb_checkpoint import (
     make_ts_result_from_config,
     record_pair_result,
     resume_completed_pair,
-    save_neb_result,
 )
 from scgo.ts_search.neb_finalize import (
     _finalize_neb_result,
@@ -112,7 +111,6 @@ class PairExecutionSession:
             system_type=self.neb_cfg.system_type,
             verbosity=self.verbosity,
             save=True,
-            save_fn=save_neb_result,
         )
         return res
 
@@ -154,7 +152,6 @@ class PairExecutionSession:
             pair_id=pair_id,
             system_type=self.neb_cfg.system_type,
             verbosity=self.verbosity,
-            save_fn=save_neb_result,
         )
 
 
@@ -168,7 +165,6 @@ def validate_prescreened_band_energy(
     min_saddle_prominence: float | None,
     max_spurious_barrier: float | None,
     energy_already_verified: bool,
-    validate_profile_fn: Callable[..., None] | None = None,
 ) -> None:
     """Run symmetry-copy drift and initial energy-profile validation when not yet verified."""
     if energy_already_verified:
@@ -179,8 +175,7 @@ def validate_prescreened_band_energy(
         used_symmetry_copy=used_symmetry_copy,
     )
     if band_energies is not None:
-        profile_fn = validate_profile_fn or validate_initial_neb_energy_profile
-        profile_fn(
+        validate_initial_neb_energy_profile(
             band_energies,
             reference_reactant_energy=reference_reactant_energy,
             reference_product_energy=reference_product_energy,
@@ -194,11 +189,9 @@ def prescreen_band_energies_batch(
     ensure_relaxer: Callable[[], Any],
     *,
     prescreen_energy: bool,
-    evaluate_bands_fn: Callable[[Sequence[Sequence[Atoms]], Any], list[list[float]]]
-    | None = None,
 ) -> tuple[list[list[float] | None], dict[int, float]]:
     """Batch-evaluate cached/missing band and symmetry-copy product energies via TorchSim."""
-    eval_fn = evaluate_bands_fn or evaluate_bands_single_point
+    eval_fn = evaluate_bands_single_point
     band_energy_lists: list[list[float] | None] = [None] * len(bands)
     if bands and prescreen_energy:
         uncached_bands: list[list[Atoms]] = []

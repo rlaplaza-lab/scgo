@@ -416,27 +416,56 @@ def test_select_matching_row_prefers_exact_run_id_over_legacy_none(
     assert kvps[1].get("run_id") == "run_exact"
 
 
-def test_needs_mark_transaction_respects_scoped_run_ids(
+def test_check_mark_transaction_respects_scoped_run_ids(
     tmp_path: Path, pt2_atoms: Atoms, stamped_db
 ) -> None:
     """Unrelated runs' final_unique_minimum rows do not trigger a write transaction."""
-    from scgo.metadata.persist import _needs_mark_transaction
+    from scgo.metadata.persist import _check_mark_transaction
 
     db_path = stamped_db(
         tmp_path / "shared_ro.db",
-        [(pt2_atoms, -5.0, {"final_id": "fid-other", "run_id": "run_other"})],
+        [
+            (
+                pt2_atoms,
+                -5.0,
+                {"final_id": "fid-other", "run_id": "run_other", "final_rank": 1},
+            )
+        ],
         final=True,
     )
 
-    updates = [{"final_id": "fid-mine", "run_id": "run_mine"}]
+    updates = [
+        {
+            "final_id": "fid-mine",
+            "run_id": "run_mine",
+            "rank": 1,
+            "final_written": None,
+            "metadata": {},
+        }
+    ]
     with get_connection(db_path) as da:
-        assert (
-            _needs_mark_transaction(da, updates, scoped_run_ids={"run_mine"}) is False
+        assert _check_mark_transaction(da, updates, scoped_run_ids={"run_mine"}) == (
+            False,
+            0,
         )
-        assert (
-            _needs_mark_transaction(da, updates, scoped_run_ids={"run_other"}) is True
+        assert _check_mark_transaction(da, updates, scoped_run_ids={"run_other"}) == (
+            True,
+            0,
         )
-        assert _needs_mark_transaction(da, updates, scoped_run_ids=None) is True
+        assert _check_mark_transaction(da, updates, scoped_run_ids=None) == (True, 0)
+        assert _check_mark_transaction(
+            da,
+            [
+                {
+                    "final_id": "fid-other",
+                    "run_id": "run_other",
+                    "rank": 1,
+                    "final_written": None,
+                    "metadata": {},
+                }
+            ],
+            scoped_run_ids={"run_other"},
+        ) == (False, 1)
 
 
 def test_mark_final_minima_preserves_foreign_run_on_sibling_db_and_path_boundary(

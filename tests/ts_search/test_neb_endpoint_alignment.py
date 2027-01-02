@@ -18,7 +18,6 @@ from scgo.surface.config import SurfaceSystemConfig, full_adsorbate_slab_composi
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.system_types import AdsorbateDefinition
 from scgo.ts_search import neb_alignment as align_mod
-from scgo.ts_search import neb_interpolation as interp_mod
 from scgo.ts_search import transition_state_run as ts_run_mod
 from scgo.ts_search.neb_alignment import (
     _align_product_kabsch_to_reactant,
@@ -290,14 +289,16 @@ def test_surface_entrypoints_cell_unification_and_ase_endpoint_preservation(
     via_surface, _ = _align_product_surface_pbc(a, b.get_positions(), n_slab=n_slab)
     np.testing.assert_allclose(via_for_neb, via_surface, atol=1e-8)
 
+    from scgo.ts_search import neb_alignment as align_mod
+
     called = {"for_neb": 0}
-    orig_for_neb = interp_mod.align_product_for_neb
+    orig_for_neb = align_mod.align_product_for_neb
 
     def _count_for_neb(*args: Any, **kw: Any) -> Any:
         called["for_neb"] += 1
         return orig_for_neb(*args, **kw)
 
-    monkeypatch.setattr(interp_mod, "align_product_for_neb", _count_for_neb)
+    monkeypatch.setattr(align_mod, "align_product_for_neb", _count_for_neb)
     from ase.mep import NEB as AseNEB
 
     captured: dict[str, np.ndarray] = {}

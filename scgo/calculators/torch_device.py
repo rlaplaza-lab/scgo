@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import Any
 
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
@@ -204,3 +205,50 @@ def normalize_pbc_tensor(raw_pbc: Any, n_systems: int, device: Any) -> Any:
     raise SCGOValidationError(
         f"pbc tensor must be 0D, 1D, or 2D, got shape {tuple(pbc.shape)}."
     )
+
+
+def _try_weakref(obj: Any) -> weakref.ReferenceType[Any] | None:
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return None
+
+
+class _TensorVersionCache:
+    """Single-slot cache keyed by metadata plus weakref identity checks on tensors."""
+
+    __slots__ = ("_key", "_refs", "_val", "_has_val")
+
+    def __init__(self) -> None:
+        self._key: tuple[Any, ...] | None = None
+        self._refs: tuple[weakref.ReferenceType[Any] | None, ...] = ()
+        self._val: Any = None
+        self._has_val: bool = False
+
+    def clear(self) -> None:
+        self._key = None
+        self._refs = ()
+        self._val = None
+        self._has_val = False
+
+    def get(self, key: tuple[Any, ...], objs: tuple[Any, ...]) -> tuple[bool, Any]:
+        if not self._has_val or self._key != key or len(self._refs) != len(objs):
+            return False, None
+        for ref, obj in zip(self._refs, objs, strict=True):
+            if obj is None:
+                if ref is not None:
+                    return False, None
+            elif ref is None or ref() is not obj:
+                return False, None
+        return True, self._val
+
+    def put(self, key: tuple[Any, ...], objs: tuple[Any, ...], val: Any) -> Any:
+        self._key = key
+        self._refs = tuple(_try_weakref(o) if o is not None else None for o in objs)
+        self._val = val
+        self._has_val = True
+        return val
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _TensorVersionCache:
+        _ = memo
+        return _TensorVersionCache()

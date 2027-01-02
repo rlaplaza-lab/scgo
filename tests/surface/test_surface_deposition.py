@@ -13,6 +13,7 @@ from numpy.random import default_rng
 
 from scgo.algorithms.ga_operators import create_ga_pairing
 from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
+from scgo.cluster_adsorbate.sites import unwrap_core_for_hull_sites
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.initialization_config import (
@@ -29,8 +30,6 @@ from scgo.surface.deposition import (
     _try_place_cluster_above_slab,
     create_deposited_cluster,
     create_deposited_cluster_batch,
-    slab_surface_extreme,
-    unwrap_core_for_hull_sites,
 )
 from scgo.surface.presets import (
     make_graphene_surface_config,
@@ -39,6 +38,7 @@ from scgo.surface.presets import (
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition
+from scgo.utils.combine_atoms import slab_surface_extreme
 from tests.helpers import adsorbates_oh, blmin_for_atoms, make_pt111_surface_config
 
 
@@ -51,11 +51,6 @@ def _build_surface_template(slab: Atoms, composition: list[str]) -> Atoms:
         cell=slab.cell,
         pbc=slab.pbc,
     )
-
-
-def test_slab_surface_extreme(pt_slab_small: Atoms) -> None:
-    zmax = slab_surface_extreme(pt_slab_small, 2, upper=True)
-    assert zmax == pytest.approx(np.max(pt_slab_small.get_positions()[:, 2]))
 
 
 def test_create_deposited_cluster_len_and_order() -> None:
@@ -568,10 +563,10 @@ def test_place_adsorbates_primary_cell_shift_exposed_sites_and_seeded_batch() ->
     """Cover #55 primary-cell COM shift after unwrap and #118 exposed_deposited_core_sites / run_core_seeded_fragment_batch."""
     from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
     from scgo.cluster_adsorbate.hierarchical import run_core_seeded_fragment_batch
+    from scgo.cluster_adsorbate.sites import exposed_deposited_core_sites
     from scgo.surface.deposition import (
         _build_slab_deposition_context,
         _place_adsorbates_on_deposited_core,
-        exposed_deposited_core_sites,
     )
 
     cfg = make_pt111_surface_config(size=(4, 4, 3), vacuum=12.0)

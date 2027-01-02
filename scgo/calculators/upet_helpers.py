@@ -27,7 +27,7 @@ from scgo.constants import DEFAULT_UPET_MODEL, DEFAULT_UPET_VERSION
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
-    ensure_mace_uma_not_both_installed,
+    ensure_single_mlip_stack_installed,
     missing_mlip_extra_msg,
     package_version_at_least,
 )
@@ -64,9 +64,19 @@ def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
 
         pos_indices: tuple[int, ...] = (0, 2, 3)
         try:
-            sig_params = list(inspect.signature(orig_nl).parameters)
+            pos_params = [
+                p.name
+                for p in inspect.signature(orig_nl).parameters.values()
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
             found = tuple(
-                i for i, p in enumerate(sig_params) if p in ("positions", "cell", "pbc")
+                i
+                for i, name in enumerate(pos_params)
+                if name in ("positions", "cell", "pbc")
             )
             if found:
                 pos_indices = found
@@ -273,7 +283,7 @@ class UPET(InnerDelegatingCalculator):
         non_conservative: bool = False,
         **kwargs: Any,
     ) -> None:
-        ensure_mace_uma_not_both_installed()
+        ensure_single_mlip_stack_installed()
         ensure_metatomic_torchsim_compat()
         try:
             from upet.ase import UPETCalculator
@@ -341,19 +351,18 @@ class UPET(InnerDelegatingCalculator):
         return compute_metatomic_analytical_hessian(self._hessian_mm, clean)
 
 
-def _unwrap_metatomic_ase_calculator(calc: object) -> object | None:
-    """Return the first calculator in the chain that exposes a ``model``."""
-    from scgo.utils.torchsim_policy import _iter_wrapped_calculators
-
-    for current in _iter_wrapped_calculators(calc):
-        if getattr(current, "model", None) is not None:
-            return current
-    return None
-
-
 def _extract_upet_atomistic_model(inner: object) -> tuple[object | None, object | None]:
     """Return ``(meta_calc, atomistic_model)`` from an inner UPET calculator."""
-    meta_calc = _unwrap_metatomic_ase_calculator(inner)
+    from scgo.utils.torchsim_policy import _iter_wrapped_calculators
+
+    meta_calc = next(
+        (
+            cur
+            for cur in _iter_wrapped_calculators(inner)
+            if getattr(cur, "model", None) is not None
+        ),
+        None,
+    )
     if meta_calc is None:
         return None, None
     atomistic = getattr(meta_calc, "model", None)
