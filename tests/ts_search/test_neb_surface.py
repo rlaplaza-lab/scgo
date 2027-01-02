@@ -302,11 +302,11 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
             side_effect=lambda x, y, _cfg: (x.copy(), y.copy()),
         ),
         patch(
-            "scgo.ts_search.parallel_neb.interpolate_path",
+            "scgo.ts_search.neb_interpolation.interpolate_path",
             side_effect=_fake_interpolate,
         ),
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path"),
-        patch("scgo.ts_search.neb_execution.save_neb_result"),
+        patch("scgo.ts_search.neb_interpolation.validate_initial_neb_path"),
+        patch("scgo.ts_search.neb_checkpoint.save_neb_result"),
     ):
         results, _meta = run_parallel_neb_search(
             [(0, 1)],
@@ -717,7 +717,7 @@ def test_finite_difference_hessian_and_imaginary_modes_exclude_fixatoms():
     """FixAtoms at indices >= n_slab must be excluded from FD Hessian and imaginary-mode count."""
     from ase.constraints import FixAtoms
 
-    from scgo.ts_search.neb_surface import finite_difference_hessian
+    from scgo.utils.vibrations import finite_difference_hessian
 
     # 3 atoms, n_slab=1: atom 1 is FixAtoms (with unstable -50 eV/A^2 curvature
     # if displaced!), atom 2 is mobile with x saddle (-10 eV/A^2) and y,z wells (+10 eV/A^2).

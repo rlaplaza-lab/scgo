@@ -861,7 +861,7 @@ def test_cpu_backfill_forwards_reference_energies_to_veto_drifted_symmetry_copy(
             return -8.5
 
     monkeypatch.setattr(
-        "scgo.ts_search.neb_execution.save_neb_result", lambda *_a, **_k: None
+        "scgo.ts_search.neb_checkpoint.save_neb_result", lambda *_a, **_k: None
     )
     neb_cfg = _gas_neb_cfg(
         neb_n_images=1,

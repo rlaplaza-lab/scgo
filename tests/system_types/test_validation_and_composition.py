@@ -335,7 +335,7 @@ def test_adsorbate_effective_lengths_and_mobile_tag_validation() -> None:
     atoms4 = Atoms(
         "Pt2OH", positions=[[0, 0, 0], [2.5, 0, 0], [0, 0, 2.0], [0, 0, 3.0]]
     )
-    with pytest.raises(SCGOValidationError, match="> 0"):
+    with pytest.raises(SCGOValidationError, match="positive integer"):
         apply_mobile_core_ads_tags(atoms4, 0, 2, [-1, 3])
 
 

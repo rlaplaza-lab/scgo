@@ -449,7 +449,7 @@ def test_is_true_minimum_prefers_analytical_get_hessian_and_mass_scales_auto(
         )
 
     monkeypatch.setattr(
-        "scgo.ts_search.neb_surface.finite_difference_hessian", _forbid_fd_hessian
+        "scgo.utils.helpers.finite_difference_hessian", _forbid_fd_hessian
     )
 
     class _AnalyticalCalc:

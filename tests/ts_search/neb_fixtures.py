@@ -143,6 +143,10 @@ def make_ts_result_stub(
         "neb_converged": neb_converged,
         "n_images": 3,
         "spring_constant": 0.1,
+        "interpolation_method": "idpp",
+        "climb": False,
+        "neb_tangent_method": "improvedtangent",
+        "use_torchsim": False,
         "reactant_energy": -1.0,
         "product_energy": -0.9,
         "ts_energy": ts_energy,
@@ -194,7 +198,7 @@ def stub_ts_search_run(
     monkeypatch.setattr(ts_run_mod, "find_transition_state", find_ts or _default_find)
     if stub_io:
         monkeypatch.setattr(
-            "scgo.ts_search.neb_execution.save_neb_result", lambda *_a, **_k: None
+            "scgo.ts_search.neb_checkpoint.save_neb_result", lambda *_a, **_k: None
         )
         monkeypatch.setattr(
             ts_run_mod, "save_transition_state_results", lambda *_a, **_k: None

@@ -895,12 +895,15 @@ def test_select_structure_pairs_physics_ranking_and_mismatch_gate(
         (1, 2): (0.25, 0.15, False),
     }
 
-    def _fake_sim(a_i: Atoms, a_j: Atoms, **_kw: object) -> tuple[float, float, bool]:
+    from scgo.utils.comparators import PureInteratomicDistanceComparator
+
+    def _fake_diffs(_self: Any, a_i: Atoms, a_j: Atoms) -> tuple[float, float]:
         i0, j0 = round(a_i.get_positions()[0, 0]), round(a_j.get_positions()[0, 0])
-        return table[(min(i0, j0), max(i0, j0))]
+        cum_d, max_d, _ = table[(min(i0, j0), max(i0, j0))]
+        return cum_d, max_d
 
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_io.calculate_structure_similarity", _fake_sim
+        PureInteratomicDistanceComparator, "get_differences", _fake_diffs
     )
     assert select_structure_pairs(minima, max_pairs=2, use_mic=False) == [
         (1, 2),
@@ -1505,8 +1508,7 @@ def test_idpp_priority_screen_forwards_clash_distance(
         lambda a, b, _cfg: (a.copy(), b.copy()),
     )
     monkeypatch.setattr(
-        ts_run_mod,
-        "validate_initial_neb_path",
+        "scgo.ts_search.neb_interpolation.validate_initial_neb_path",
         lambda _imgs, *, clash_distance, **_u: captured.update(
             clash_distance=clash_distance
         ),
@@ -1515,7 +1517,8 @@ def test_idpp_priority_screen_forwards_clash_distance(
         ts_run_mod, "evaluate_bands_single_point", lambda *a, **k: [[0.0, 0.0, 0.0]]
     )
     monkeypatch.setattr(
-        ts_run_mod, "validate_initial_neb_energy_profile", lambda *a, **k: None
+        "scgo.ts_search.neb_execution.validate_initial_neb_energy_profile",
+        lambda *a, **k: None,
     )
 
     ts_run_mod._prioritize_adsorbate_pairs_by_idpp(

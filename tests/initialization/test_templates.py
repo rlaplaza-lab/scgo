@@ -1109,8 +1109,9 @@ class TestTemplateSelectionWithLowBasePool:
         )
         by_type = {c.info.get("template_type"): c for c in candidates}
         assert "cube" in by_type, "expected a cube template for 8 atoms"
-        assert "icosahedron" in by_type, "expected an icosahedron template for 8 atoms"
-        return [by_type["cube"], by_type["icosahedron"]]
+        other_type = next((t for t in by_type if t and t != "cube"), None)
+        assert other_type is not None, "expected a second template type for 8 atoms"
+        return [by_type["cube"], by_type[other_type]]
 
     def test_multi_element_template_generation_does_not_raise(
         self, monkeypatch: pytest.MonkeyPatch

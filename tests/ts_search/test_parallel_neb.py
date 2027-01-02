@@ -203,7 +203,7 @@ def test_run_parallel_neb_search_skips_invalid_pair(tmp_path, cu3_triangle, cu3_
             side_effect=SCGOValidationError("bad structure"),
         ),
         patch(
-            "scgo.ts_search.parallel_neb._tsh.TorchSimBatchRelaxer",
+            "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
             return_value=_make_stub_parallel_relaxer(),
         ),
     ):
@@ -259,11 +259,11 @@ def test_parallel_climb_selects_single_vs_two_stage_from_idpp_profile(
     profiles = [[0.0, 0.1, 0.2, 0.3, 1.0], [0.0, 0.5, 1.6, 0.4, 0.0]]
     with (
         patch(
-            "scgo.ts_search.parallel_neb.evaluate_bands_single_point",
+            "scgo.ts_search.neb_execution.evaluate_bands_single_point",
             return_value=profiles,
         ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_checkpoint.save_neb_result", MagicMock()),
     ):
         results, _meta = run_parallel_neb_search(
             [(0, 1), (0, 2)],
@@ -299,13 +299,15 @@ def test_run_parallel_neb_batches_single_screen_and_forwards_caps(
     )
     relaxer = _make_stub_parallel_relaxer()
     with (
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
+        patch(
+            "scgo.ts_search.neb_interpolation.validate_initial_neb_path", MagicMock()
+        ),
         patch(
             "scgo.ts_search.neb_execution.validate_initial_neb_energy_profile",
             MagicMock(),
         ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_checkpoint.save_neb_result", MagicMock()),
     ):
         run_parallel_neb_search(
             pairs,
@@ -343,12 +345,14 @@ def test_run_parallel_neb_screen_skip_records_correct_pair_indices(
             raise SCGOValidationError("synthetic energy-profile rejection")
 
     with (
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
+        patch(
+            "scgo.ts_search.neb_interpolation.validate_initial_neb_path", MagicMock()
+        ),
         patch(
             "scgo.ts_search.neb_execution.validate_initial_neb_energy_profile", _profile
         ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_checkpoint.save_neb_result", MagicMock()),
     ):
         results, _meta = run_parallel_neb_search(
             [(0, 1), (2, 3)],
@@ -378,14 +382,16 @@ def test_run_parallel_neb_reuses_relaxer_and_timings_exclude_resumed(
     }
     saved_timings: list[dict | None] = []
     with (
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
+        patch(
+            "scgo.ts_search.neb_interpolation.validate_initial_neb_path", MagicMock()
+        ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
         patch(
-            "scgo.ts_search.neb_execution.save_neb_result",
+            "scgo.ts_search.neb_checkpoint.save_neb_result",
             lambda res, *_a, **_k: saved_timings.append(res.get("timings_s")),
         ),
         patch(
-            "scgo.ts_search.parallel_neb._tsh.TorchSimBatchRelaxer", MagicMock()
+            "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", MagicMock()
         ) as relaxer_ctor,
     ):
         results, _meta = run_parallel_neb_search(
@@ -439,14 +445,16 @@ def test_run_parallel_neb_batches_heterogeneous_step_budgets(
     stub.relax_neb_bands = _record_batch  # type: ignore[method-assign]
     step_budgets = iter([100, 100, 200])
     with (
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
+        patch(
+            "scgo.ts_search.neb_interpolation.validate_initial_neb_path", MagicMock()
+        ),
         patch(
             "scgo.ts_search.parallel_neb.resolve_neb_band_params_for_cfg",
             side_effect=lambda *_args, **_kw: (3, 0.1, next(step_budgets)),
         ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", _mark_success),
         patch(
-            "scgo.ts_search.neb_execution.save_neb_result",
+            "scgo.ts_search.neb_checkpoint.save_neb_result",
             lambda res, *_a, **_k: saved_pairs.append(str(res["pair_id"])),
         ),
     ):
@@ -780,10 +788,13 @@ def test_run_parallel_neb_forwards_bond_tolerance_and_handles_fail_cases(
             "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
             side_effect=lambda a, b, _c: (a.copy(), b.copy()),
         ),
-        patch("scgo.ts_search.parallel_neb.interpolate_path", side_effect=_fake_interp),
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path"),
+        patch(
+            "scgo.ts_search.neb_interpolation.interpolate_path",
+            side_effect=_fake_interp,
+        ),
+        patch("scgo.ts_search.neb_interpolation.validate_initial_neb_path"),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.neb_execution.save_neb_result"),
+        patch("scgo.ts_search.neb_checkpoint.save_neb_result"),
     ):
         results, _ = run_parallel_neb_search(
             [(0, 1)],
@@ -830,7 +841,7 @@ def test_run_parallel_neb_forwards_bond_tolerance_and_handles_fail_cases(
         patch(
             "scgo.ts_search.neb_execution._finalize_neb_result", side_effect=_mark_ok
         ) as fin_ok,
-        patch("scgo.ts_search.neb_execution.save_neb_result"),
+        patch("scgo.ts_search.neb_checkpoint.save_neb_result"),
     ):
         r_ok, _ = run_parallel_neb_search(
             [(0, 1)],
@@ -845,7 +856,7 @@ def test_run_parallel_neb_forwards_bond_tolerance_and_handles_fail_cases(
 
     with (
         patch("scgo.ts_search.neb_execution._finalize_neb_result") as fin_fail,
-        patch("scgo.ts_search.neb_execution.save_neb_result"),
+        patch("scgo.ts_search.neb_checkpoint.save_neb_result"),
     ):
         r_fail, _ = run_parallel_neb_search(
             [(0, 1)],
@@ -863,7 +874,7 @@ def test_run_parallel_neb_forwards_bond_tolerance_and_handles_fail_cases(
             "scgo.ts_search.neb_execution._finalize_neb_result",
             side_effect=SCGOValidationError("bad band endpoint"),
         ),
-        patch("scgo.ts_search.neb_execution.save_neb_result"),
+        patch("scgo.ts_search.neb_checkpoint.save_neb_result"),
     ):
         r_val, _ = run_parallel_neb_search(
             [(0, 1)],
@@ -952,7 +963,9 @@ def test_run_parallel_neb_isolates_first_group_error_and_escalates_all_failed(
     )
     step_budgets2 = iter([100, 100, 200])
     with (
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
+        patch(
+            "scgo.ts_search.neb_interpolation.validate_initial_neb_path", MagicMock()
+        ),
         patch(
             "scgo.ts_search.parallel_neb.resolve_neb_band_params_for_cfg",
             side_effect=lambda *_args, **_kw: (3, 0.1, next(step_budgets2)),
@@ -1000,10 +1013,12 @@ def test_run_parallel_neb_isolates_single_poisoned_band_from_healthy_band(
     stub.relax_neb_bands = _fail_short_band  # type: ignore[method-assign]
     saved_pairs: list[str] = []
     with (
-        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
+        patch(
+            "scgo.ts_search.neb_interpolation.validate_initial_neb_path", MagicMock()
+        ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", _mark_success),
         patch(
-            "scgo.ts_search.neb_execution.save_neb_result",
+            "scgo.ts_search.neb_checkpoint.save_neb_result",
             lambda res, *_a, **_k: saved_pairs.append(str(res["pair_id"])),
         ),
     ):

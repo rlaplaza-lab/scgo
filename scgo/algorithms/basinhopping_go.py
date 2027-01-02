@@ -491,7 +491,6 @@ def _project_bh_geometry(st: _BHState, candidate: Atoms) -> None:
     if (
         st.policy.uses_surface
         and not st.policy.slab_is_search_target
-        and not st.freeze_core_geometry
         and slab_prefix is not None
     ):
         proj_mob = seat_positions_onto_slab(

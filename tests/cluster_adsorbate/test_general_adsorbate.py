@@ -263,12 +263,12 @@ def test_parse_positive_fragment_lengths_strict_validation() -> None:
         ("21", "sequence of positive ints"),
         (b"21", "sequence of positive ints"),
         ([], "must contain positive integers"),
-        ([True], r"adsorbate_fragment_lengths\[0\] must be a positive int"),
-        ([2, False], r"adsorbate_fragment_lengths\[1\] must be a positive int"),
-        ([2, 0], r"adsorbate_fragment_lengths\[1\] must be > 0"),
-        ([2, -1], r"adsorbate_fragment_lengths\[1\] must be > 0"),
-        ([2, 1.5], r"adsorbate_fragment_lengths\[1\] must be a positive int"),
-        (["2"], r"adsorbate_fragment_lengths\[0\] must be a positive int"),
+        ([True], r"adsorbate_fragment_lengths\[0\] must be a positive integer"),
+        ([2, False], r"adsorbate_fragment_lengths\[1\] must be a positive integer"),
+        ([2, 0], r"adsorbate_fragment_lengths\[1\] must be a positive integer"),
+        ([2, -1], r"adsorbate_fragment_lengths\[1\] must be a positive integer"),
+        ([2, 1.5], r"adsorbate_fragment_lengths\[1\] must be a positive integer"),
+        (["2"], r"adsorbate_fragment_lengths\[0\] must be a positive integer"),
     ):
         with pytest.raises(SCGOValidationError, match=match):
             parse_positive_fragment_lengths(bad)

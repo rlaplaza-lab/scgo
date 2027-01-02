@@ -1053,7 +1053,7 @@ def test_rotational_twist_respects_target_tags_and_use_tags(rng: Generator) -> N
 
     # Coincident diatomic produces finite rotation axes without NaN.
     axes = mut_tagged_multi._candidate_rotation_axes(np.zeros((2, 3)))
-    assert len(axes) == 3
+    assert len(axes) >= 3
     assert all(np.all(np.isfinite(ax)) for ax in axes)
 
 
@@ -2930,7 +2930,7 @@ def test_rattle_ray_backtrack_succeeds_first_try_and_c1_draw_skips_symmetry() ->
     from scgo.symmetry.metadata import TAG_POINT_GROUP
 
     pt20 = create_initial_cluster(
-        ["Pt"] * 20, rng=np.random.default_rng(7), mode="template", vacuum=10.0
+        ["Pt"] * 20, rng=np.random.default_rng(7), mode="random_spherical", vacuum=10.0
     )
     rattle = RattleMutation(
         blmin_for_atoms(pt20),

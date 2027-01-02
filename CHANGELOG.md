@@ -150,8 +150,7 @@
     `grow_template_via_facets`, `ga_go` `surface_adsorbate` deposit composition
     forwarding, `run_go_campaign` cluster+adsorbate targeting preflight,
     gas-phase `allow_cluster_fragmentation` handling, `BreathingMutation`
-    adsorbate drag on core-subset breathing, Basin Hopping
-    `freeze_core_geometry` slab seating, `clean=False` incremental
+    adsorbate drag on core-subset breathing, `clean=False` incremental
     `mark_final_minima_in_db` zero-warning accounting (`rows_already_current`),
     `grow_template_via_facets` `<4`-atom `blmin_ratio` forwarding,
     `MAGIC_NUMBERS` exact-only filtering (`include_near=False`),

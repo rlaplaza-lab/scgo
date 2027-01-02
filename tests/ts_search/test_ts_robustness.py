@@ -83,7 +83,7 @@ def test_pairwise_cleanup_even_without_errors(tmp_path, monkeypatch):
         "scgo.ts_search.transition_state_run.find_transition_state", _fake_find
     )
     monkeypatch.setattr(
-        "scgo.ts_search.neb_execution.save_neb_result", lambda *_a, **_k: None
+        "scgo.ts_search.neb_checkpoint.save_neb_result", lambda *_a, **_k: None
     )
 
     results = run_transition_state_search(
